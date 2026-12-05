@@ -179,6 +179,8 @@ pub(crate) struct PcmSource {
     consumed: u64,
     phase: usize,
     silence_remaining: usize,
+    refill_blocks: usize,
+    initial_blocks: usize,
 }
 impl Shared {
     fn position_samples(&self) -> u64 {
@@ -202,6 +204,10 @@ impl PcmController {
         input: PlaybackInput,
         duration_ms: u64,
     ) -> Result<(Self, PcmSource), PlaybackError> {
+        let initial_blocks = match &input {
+            PlaybackInput::Cached(_) => 1,
+            PlaybackInput::Remote(_) => 2,
+        };
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 seek: Some(0),
@@ -234,6 +240,8 @@ impl PcmController {
             consumed: 0,
             phase: 0,
             silence_remaining: 0,
+            refill_blocks: initial_blocks,
+            initial_blocks,
         };
         Ok((
             Self {
@@ -349,6 +357,7 @@ impl Iterator for PcmSource {
             self.current = None;
             self.epoch = epoch;
             self.consumed = 0;
+            self.refill_blocks = self.initial_blocks;
             self.shared.consumed_samples.store(0, Ordering::Relaxed);
             self.shared.buffering.store(true, Ordering::Relaxed);
             self.shared.consumed_epoch.store(epoch, Ordering::Release);
@@ -362,6 +371,16 @@ impl Iterator for PcmSource {
             return Some(0.0);
         }
         if self.current.is_none() {
+            // Start local tracks immediately; remote tracks accumulate a
+            // small reserve. After starvation, resume only when enough PCM
+            // is available to avoid repeated short bursts of audio.
+            let available = self.shared.ring.len();
+            if self.shared.buffering.load(Ordering::Acquire)
+                && available < self.refill_blocks
+                && self.shared.terminal_epoch.load(Ordering::Acquire) != epoch
+            {
+                return Some(self.underrun());
+            }
             // A seek can invalidate slots during acquisition. Retry on the
             // next frame; no mutex, condition variable, allocation or free.
             {
@@ -437,6 +456,7 @@ impl PcmSource {
     fn underrun(&mut self) -> f32 {
         if !self.shared.buffering.swap(true, Ordering::AcqRel) {
             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+            self.refill_blocks = (self.refill_blocks * 2).min(BLOCKS);
         }
         self.advance_phase();
         self.silence_remaining = (usize::from(CHANNELS) - self.phase) % usize::from(CHANNELS);
@@ -715,6 +735,36 @@ mod tests {
         assert!(controller.seek(1001).is_err());
         controller.stop();
         assert!(source.next().is_none());
+    }
+    #[test]
+    fn adaptive_refill_waits_for_reserve_and_drains_short_terminal_tail() {
+        let (_dir, _cache, input) = input();
+        let (controller, mut source) = PcmController::start(input, 1000).unwrap();
+        let _queue = controller.shared.queue.lock().unwrap();
+        let ring = &controller.shared.ring;
+        ring.discard();
+        ring.push(0, &[0.25, 0.5]);
+        assert_eq!(source.next(), Some(0.25));
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(controller.underruns(), 1);
+        ring.push(0, &[0.75, 0.5]);
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(0.0));
+        ring.push(0, &[0.25, 0.5]);
+        assert_eq!(source.next(), Some(0.75));
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.25));
+        assert_eq!(source.next(), Some(0.5));
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(controller.underruns(), 2);
+        ring.push(0, &[0.125, 0.25]);
+        controller.shared.terminal_epoch.store(0, Ordering::Release);
+        assert_eq!(source.next(), Some(0.125));
+        assert_eq!(source.next(), Some(0.25));
+        assert_eq!(source.next(), None);
     }
     #[test]
     fn callback_does_not_wait_for_decoder_lock_or_advance_position_on_silence() {

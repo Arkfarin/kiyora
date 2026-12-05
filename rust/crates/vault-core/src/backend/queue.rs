@@ -169,8 +169,14 @@ fn persist_local_directory(
 ) -> Result<(), ApiError> {
     use std::io::Write;
     let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, value).map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    file.flush()?;
+    {
+        // Serde emits many tiny writes for large UUID arrays. Buffer them
+        // before the atomic checkpoint's single file sync.
+        let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, &mut file);
+        serde_json::to_writer(&mut buffered, value)
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        buffered.flush()?;
+    }
     file.as_file().sync_all()?;
     file.persist(directory.join(name))
         .map_err(|e| ApiError::from(e.error))?;
