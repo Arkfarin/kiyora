@@ -20,11 +20,13 @@ messages and raw JSON protocol-1 markers remain readable.
 2. If this profile has a saved binding, fetch its chat, verify ownership/privacy
    and re-read its VaultInit. Validate both its owner and saved vault UUID. A
    valid saved vault is returned immediately, even if renamed or archived.
-3. Otherwise call `searchChats` and `searchChatsOnServer` for `kiyora.<user-id>`,
-   with `searchChatTypeFilterChannel` and a limit of 20 for each call. Deduplicate
-   by chat ID; inspect at most 40 search results. Local title filtering accepts
-   case/separator differences and suffixes (`KIYORA . 42.backup`), but not a
-   different user ID (`kiyora.420`). No history is read before this filter and
+3. Otherwise call `searchChats` and `searchChatsOnServer` for both
+   `kiyora.<user-id>` and the current default title `Kiyora Music Vault`, with
+   `searchChatTypeFilterChannel` and a limit of 20 for each call. Deduplicate
+   by chat ID; inspect at most 40 search results per title. Local title
+   filtering accepts the default title and legacy case/separator differences
+   and suffixes (`KIYORA . 42.backup`), but not a different user ID
+   (`kiyora.420`). No history is read before this filter and
    channel/ownership/privacy validation pass.
 4. Find and validate VaultInit in this order: saved `getMessage` ID, newest
    `getChatPinnedMessage`, `searchChatMessages` for the text `VAULT_INIT` (20
@@ -39,8 +41,8 @@ no retries and no rejected candidates, request counts are:
 | Path | TDLib calls |
 | --- | ---: |
 | Saved binding and message ID | 5 |
-| No saved binding, no search matches | 3 |
-| One named channel, no pin, indexed marker | 9 |
+| No saved binding, no search matches | 5 |
+| One named channel, no pin, indexed marker | 11 |
 
 These are TDLib method calls, not Telegram network round trips: some methods use
 TDLib's cache. Profile startup/authentication and any separate sync activity
@@ -66,7 +68,8 @@ first checks this cache, then calls `loadChats` in pages of at most 100 for main
 and archive. Each page updates the cache before its request reply. This also
 covers previously loaded chats and repeated discoveries without dependence on
 a lossy broadcast consumer. A 404 from `loadChats` means that list is exhausted.
-Chat IDs are deduplicated. An exhausted budget, malformed update or failed
+Known ordinary chat types are excluded from the candidate cache; unknown types
+are still checked. Chat IDs are deduplicated. An exhausted budget, malformed update or failed
 request makes the report incomplete, rather than claiming the scan succeeded.
 
 Personal chats and groups are excluded before reading history. Only private
@@ -90,6 +93,16 @@ protocol context and rejects multiple Init records or mixed vault UUIDs.
 These are upper bounds, not goals. Very large or slow legacy vaults may exceed
 them. A user can pin the original valid VaultInit in Telegram and retry a manual
 attach. Discovery does not alter pins or the VaultInit wire format.
+
+### Application onboarding
+
+The automatic application search also performs a bounded title-independent
+enumeration (up to 32 loads per list, 400 possible channel IDs, 60 seconds).
+Ordinary chats no longer consume the candidate budget. If the main list
+reaches its page limit, the archive is still checked. Incomplete reports never
+claim that no vault exists. If no candidate was returned, the application may
+offer a separate empty vault only with explicit confirmation; discovery itself
+remains read-only, and connection failures do not authorize creation.
 
 ## Progress, cancellation and JSON
 

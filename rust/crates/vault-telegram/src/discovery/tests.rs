@@ -57,6 +57,9 @@ struct Fake {
     me: i64,
     local: Vec<i64>,
     server: Vec<i64>,
+    default_local: Vec<i64>,
+    default_server: Vec<i64>,
+    typed_updates: bool,
     chats: BTreeMap<i64, Chat>,
     lists: BTreeMap<String, Vec<i64>>,
     loaded: BTreeMap<String, usize>,
@@ -74,6 +77,9 @@ impl Default for Fake {
             me: OWNER,
             local: vec![],
             server: vec![],
+            default_local: vec![],
+            default_server: vec![],
+            typed_updates: false,
             chats: BTreeMap::from([(CHAT, Chat::default())]),
             lists: BTreeMap::new(),
             loaded: BTreeMap::new(),
@@ -103,13 +109,14 @@ impl Fake {
             return Ok(json!({"id":self.me}));
         }
         if method == "searchChats" || method == "searchChatsOnServer" {
-            assert_eq!(r["query"], "kiyora.42");
             assert_eq!(r["type_filter"]["@type"], "searchChatTypeFilterChannel");
             assert_eq!(r["limit"], SEARCH_LIMIT);
-            let ids = if method == "searchChats" {
-                &self.local
-            } else {
-                &self.server
+            let ids = match (r["query"].as_str(), method) {
+                (Some("kiyora.42"), "searchChats") => &self.local,
+                (Some("kiyora.42"), _) => &self.server,
+                (Some(DEFAULT_VAULT_TITLE), "searchChats") => &self.default_local,
+                (Some(DEFAULT_VAULT_TITLE), _) => &self.default_server,
+                _ => panic!("unexpected search query"),
             };
             return Ok(json!({"chat_ids":ids}));
         }
@@ -131,9 +138,15 @@ impl Fake {
             }
             let end = (*loaded + 100).min(ids.len());
             for id in &ids[*loaded..end] {
-                updates
-                    .send(json!({"@type":"updateNewChat","chat":{"id":id}}))
-                    .unwrap();
+                let mut update = json!({"@type":"updateNewChat","chat":{"id":id}});
+                if self.typed_updates {
+                    update["chat"]["type"] = if self.chats.get(id).is_some_and(|c| c.channel) {
+                        json!({"@type":"chatTypeSupergroup","is_channel":true})
+                    } else {
+                        json!({"@type":"chatTypePrivate"})
+                    };
+                }
+                updates.send(update).unwrap();
             }
             *loaded = end;
             return Ok(json!({"@type":"ok"}));
@@ -304,8 +317,8 @@ async fn fast_search_with_15000_chats_only_checks_named_channels_including_archi
         0
     );
     assert_eq!(calls.count("getChat"), 1);
-    assert_eq!(calls.calls.len(), 9);
-    assert_eq!(report.stats.tdlib_requests, 9);
+    assert_eq!(calls.calls.len(), 11);
+    assert_eq!(report.stats.tdlib_requests, 11);
 }
 
 #[tokio::test]
@@ -622,11 +635,11 @@ async fn stale_saved_chat_falls_back_and_account_mismatch_never_inspects_it() {
 }
 
 #[tokio::test]
-async fn no_results_uses_only_identity_and_two_targeted_requests() {
+async fn no_results_uses_only_identity_and_four_targeted_requests() {
     let (t, calls) = mock(Fake::default());
     let report = discover(&t, false).await;
     assert!(report.complete && report.candidates.is_empty());
-    assert_eq!(calls.lock().unwrap().calls.len(), 3);
+    assert_eq!(calls.lock().unwrap().calls.len(), 5);
 }
 
 #[tokio::test]
@@ -924,4 +937,47 @@ async fn bounded_search_cap_does_not_hide_complete_chat_enumeration() {
     assert!(report.complete);
     assert!(report.candidates.is_empty());
     assert!(report.failure.is_none());
+}
+
+#[tokio::test]
+async fn current_default_title_is_found_and_validated_by_targeted_search() {
+    let mut f = Fake {
+        default_local: vec![CHAT],
+        default_server: vec![CHAT],
+        ..Default::default()
+    };
+    f.chats.get_mut(&CHAT).unwrap().title = DEFAULT_VAULT_TITLE.into();
+    let (t, calls) = mock(f);
+    let report = discover(&t, false).await;
+    assert!(report.complete);
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.candidates[0].channel.title, DEFAULT_VAULT_TITLE);
+    assert_eq!(calls.lock().unwrap().count("getChat"), 1);
+}
+
+#[tokio::test]
+async fn bounded_discovery_skips_ordinary_chats_and_reaches_renamed_archive() {
+    let mut f = Fake {
+        typed_updates: true,
+        ..Default::default()
+    };
+    f.chats.get_mut(&CHAT).unwrap().title = "Renamed vault".into();
+    f.lists
+        .insert("chatListMain".into(), (-2000..-1400).collect());
+    f.lists.insert("chatListArchive".into(), vec![CHAT]);
+    let (t, calls) = mock(f);
+    let report = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.stats.chats_enumerated, 1);
+    assert_eq!(calls.lock().unwrap().count("getChat"), 1);
 }

@@ -152,6 +152,44 @@ class _OnboardingState extends State<Onboarding> {
     });
   }
 
+  Future<void> _confirmSeparateVault() async {
+    final session = b.sessionId;
+    final epoch = _discoveryEpoch;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Создать отдельное хранилище?'),
+        content: const Text(
+          'Поиск не завершён. Возможно, у вас уже есть хранилище. '
+          'Новое будет пустым, а существующая музыка останется в Telegram.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Создать новое'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        confirmed != true ||
+        epoch != _discoveryEpoch ||
+        b.session?.sessionId != session ||
+        b.busy ||
+        b.hasLibrary ||
+        b.details?.creation != null ||
+        b.authorization is! auth.Authorization_Ready) {
+      return;
+    }
+    await b.operate((op) async {
+      await vault.create(sessionId: session, operation: op);
+    });
+  }
+
   List<Widget> _step(BuildContext context) {
     if (b.session == null)
       return [
@@ -307,6 +345,13 @@ class _OnboardingState extends State<Onboarding> {
             onPressed: b.busy ? null : () => _discover(extended: true),
             child: const Text('Расширенный поиск'),
           ),
+          if (_candidates?.isEmpty == true) ...[
+            const SizedBox(height: 12),
+            TextButton(
+              onPressed: b.busy ? null : _confirmSeparateVault,
+              child: const Text('Создать отдельное хранилище'),
+            ),
+          ],
         ],
       ];
     }

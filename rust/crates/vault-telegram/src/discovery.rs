@@ -133,12 +133,14 @@ pub struct DiscoveryReport {
     pub failure: Option<TelegramError>,
 }
 
+const DEFAULT_VAULT_TITLE: &str = "Kiyora Music Vault";
 const SEARCH_LIMIT: usize = 20;
 const MAX_CANDIDATES: usize = 40;
 const FAST_HISTORY_PAGES: usize = 3;
 const DEEP_HISTORY_PAGES: usize = 1000;
 const MAX_DEEP_CHATS: usize = 20_000;
 const MAX_LOAD_PAGES: usize = 1000;
+const BOUNDED_LOAD_PAGES: usize = 32;
 const FAST_DEADLINE: Duration = Duration::from_secs(120);
 const DEEP_DEADLINE: Duration = Duration::from_secs(900);
 const FAST_CANDIDATE_DEADLINE: Duration = Duration::from_secs(30);
@@ -268,6 +270,9 @@ async fn inspect_verified_vault<T: Telegram>(
 }
 
 fn title_matches(title: &str, owner: UserId) -> bool {
+    if title.trim().eq_ignore_ascii_case(DEFAULT_VAULT_TITLE) {
+        return true;
+    }
     // TDLib does token/prefix matching. Accept case and separator variations but
     // never let owner 42 match 420; a suffix such as .backup is allowed.
     let words = title
@@ -301,6 +306,7 @@ impl DiscoveryRun<'_> {
             TelegramError::IncompleteHistory
                 | TelegramError::Timeout
                 | TelegramError::Protocol
+                | TelegramError::InvalidResponse
                 | TelegramError::Request { .. }
         ) {
             self.report.complete = false;
@@ -403,6 +409,7 @@ impl DiscoveryRun<'_> {
                 | TelegramError::Protocol
                 | TelegramError::IncompleteHistory
                 | TelegramError::Timeout
+                | TelegramError::InvalidResponse
                 | TelegramError::Request {
                     code: 400 | 403 | 404,
                 }),
@@ -438,25 +445,32 @@ impl DiscoveryRun<'_> {
                 self.diagnostic(Some(saved.chat_id), TelegramError::AuthRequired);
             }
         }
-        self.state.phase = DiscoveryPhase::Search;
-        self.state.query = Some(format!("kiyora.{}", self.owner));
-        self.state.current_chat = None;
-        self.publish();
-        let mut ids = BTreeSet::new();
-        // Both calls are needed: local results do not establish server coverage.
-        for method in ["searchChats", "searchChatsOnServer"] {
-            let value = self.transport.client().read(json!({"@type":method,
-                "query":self.state.query,"type_filter":{"@type":"searchChatTypeFilterChannel"},"limit":SEARCH_LIMIT}), cancel).await?;
-            let page = chat_ids(&value)?;
-            if page.len() >= SEARCH_LIMIT && !self.options.deep && !self.bounded {
-                self.diagnostic(None, TelegramError::IncompleteHistory);
+        let mut all_ids = BTreeSet::new();
+        // Search both the legacy owner-specific title and the title used by
+        // current clients. Neither title is a substitute for marker validation.
+        for query in [format!("kiyora.{}", self.owner), DEFAULT_VAULT_TITLE.into()] {
+            self.state.phase = DiscoveryPhase::Search;
+            self.state.query = Some(query);
+            self.state.current_chat = None;
+            self.publish();
+            let mut ids = BTreeSet::new();
+            // Both calls are needed: local results do not establish server coverage.
+            for method in ["searchChats", "searchChatsOnServer"] {
+                let value = self.transport.client().read(json!({"@type":method,
+                    "query":self.state.query,"type_filter":{"@type":"searchChatTypeFilterChannel"},"limit":SEARCH_LIMIT}), cancel).await?;
+                let page = chat_ids(&value)?;
+                if page.len() >= SEARCH_LIMIT && !self.options.deep && !self.bounded {
+                    self.diagnostic(None, TelegramError::IncompleteHistory);
+                }
+                ids.extend(page.into_iter().take(SEARCH_LIMIT));
             }
-            ids.extend(page.into_iter().take(SEARCH_LIMIT));
-        }
-        self.state.stats.candidates_found = ids.len();
-        self.publish();
-        for chat in ids.into_iter().take(MAX_CANDIDATES) {
-            self.check(chat, None, true, cancel).await?;
+            for chat in ids.into_iter().take(MAX_CANDIDATES) {
+                if all_ids.insert(chat) {
+                    self.state.stats.candidates_found = all_ids.len();
+                    self.publish();
+                    self.check(chat, None, true, cancel).await?;
+                }
+            }
         }
         if self.options.deep || self.bounded {
             self.deep(cancel).await?;
@@ -475,7 +489,11 @@ impl DiscoveryRun<'_> {
         self.deep_page(known, &mut enumerated, cancel).await?;
         for kind in ["chatListMain", "chatListArchive"] {
             let mut exhausted = false;
-            for _ in 0..if self.bounded { 4 } else { MAX_LOAD_PAGES } {
+            for _ in 0..if self.bounded {
+                BOUNDED_LOAD_PAGES
+            } else {
+                MAX_LOAD_PAGES
+            } {
                 self.state.phase = DiscoveryPhase::Deep;
                 self.publish();
                 match self
@@ -500,7 +518,11 @@ impl DiscoveryRun<'_> {
                 }
             }
             if !exhausted {
-                return Err(TelegramError::IncompleteHistory);
+                if !self.bounded {
+                    return Err(TelegramError::IncompleteHistory);
+                }
+                // An unfinished main list must not prevent checking the archive.
+                self.diagnostic(None, TelegramError::IncompleteHistory);
             }
         }
         Ok(())
@@ -666,7 +688,7 @@ impl TdTransport {
         // A human-facing name is not the protocol identity of a Vault.
         // Existing legacy `kiyora.<owner>` channels remain discoverable by
         // owner identity and validated initialization metadata.
-        let title = title.unwrap_or_else(|| "Kiyora Music Vault".to_owned());
+        let title = title.unwrap_or_else(|| DEFAULT_VAULT_TITLE.to_owned());
         if title.trim().is_empty() || title.chars().count() > 128 || title.contains('\0') {
             return Err(TelegramError::InvalidInput);
         }

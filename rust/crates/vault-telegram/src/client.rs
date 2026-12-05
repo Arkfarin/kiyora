@@ -19,6 +19,7 @@ use vault_domain::ChatId;
 #[derive(Default)]
 struct KnownChats {
     ids: BTreeSet<ChatId>,
+    non_channels: BTreeSet<ChatId>,
     invalid: bool,
 }
 impl KnownChats {
@@ -33,6 +34,21 @@ impl KnownChats {
         {
             Ok(id) => {
                 self.ids.insert(id);
+                if update["@type"] == "updateNewChat" {
+                    let kind = &update["chat"]["type"];
+                    match kind["@type"].as_str() {
+                        Some("chatTypePrivate" | "chatTypeBasicGroup" | "chatTypeSecret") => {
+                            self.non_channels.insert(id);
+                        }
+                        Some("chatTypeSupergroup") if kind["is_channel"] == false => {
+                            self.non_channels.insert(id);
+                        }
+                        _ => {
+                            // Unknown types are still checked by getChat.
+                            self.non_channels.remove(&id);
+                        }
+                    }
+                }
             }
             Err(_) => self.invalid = true,
         }
@@ -135,7 +151,13 @@ impl TdClient {
         if known.invalid {
             return Err(TelegramError::InvalidResponse);
         }
-        Ok(known.ids.iter().take(limit).copied().collect())
+        Ok(known
+            .ids
+            .iter()
+            .filter(|id| !known.non_channels.contains(*id))
+            .take(limit)
+            .copied()
+            .collect())
     }
     pub(crate) fn without_read_retries(&self) -> Self {
         Self {

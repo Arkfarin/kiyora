@@ -32,6 +32,17 @@ class LoginApi extends TestApi {
     return discoveryResult;
   }
 
+  int creations = 0;
+  @override
+  Future<vault.Status> crateApiVaultCreate({
+    required String sessionId,
+    String? title,
+    required auth.Operation operation,
+  }) async {
+    creations++;
+    return vault.Status(session: TestApi.session, mode: runtimeMode);
+  }
+
   int connections = 0;
   late Completer<auth.Authorization> connection;
   auth.Login? lastInput;
@@ -218,6 +229,33 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('empty partial discovery allows only confirmed separate creation', (
+    tester,
+  ) async {
+    native.discoveryResult = const vault.DiscoveryResult(
+      candidates: [],
+      complete: false,
+    );
+    await showStep(tester, const auth.Authorization.ready());
+    expect(find.text('Создать хранилище'), findsNothing);
+    final separate = find.text('Создать отдельное хранилище');
+    expect(separate, findsOneWidget);
+    await tester.ensureVisible(separate);
+    await tester.tap(separate);
+    await tester.pumpAndSettle();
+    expect(find.text('Создать отдельное хранилище?'), findsOneWidget);
+    expect(native.creations, 0);
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    expect(native.creations, 0);
+    await tester.tap(separate);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Создать новое'));
+    await tester.pumpAndSettle();
+    expect(native.creations, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'authorization loss in the same profile invalidates completed discovery',
