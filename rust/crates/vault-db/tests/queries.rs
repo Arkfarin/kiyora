@@ -108,6 +108,14 @@ fn downloaded_filter_and_sort_apply_before_pagination() {
         [ids[3], ids[1], ids[2]]
     );
     assert!(list(Some("\" OR *"), Some(&keys), TrackSort::Album, 0, 5).is_empty());
+    let present = db
+        .existing_track_ids(&[ids[0], ids[2], ids[2], Uuid::new_v4()])
+        .unwrap();
+    assert_eq!(
+        present.into_iter().collect::<Vec<_>>(),
+        vec![ids[0], ids[2]]
+    );
+    assert!(db.existing_track_ids(&[]).unwrap().is_empty());
 }
 
 #[test]
@@ -218,6 +226,10 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
         [a, c, b]
     );
     assert_eq!(detail.total, 3);
+    assert_eq!(
+        db.playlist_track_ids(playlist).unwrap().unwrap(),
+        [track, track, track]
+    );
     assert_eq!(detail.items[0].track.metadata.title, "Song");
     assert_eq!(detail.items[2].position, 2);
     assert_eq!(detail.items[2].move_up_after, Some(a));
@@ -244,6 +256,7 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
         c
     );
     assert!(db.playlist_detail(Uuid::new_v4(), 0, 1).unwrap().is_none());
+    assert!(db.playlist_track_ids(Uuid::new_v4()).unwrap().is_none());
     assert_eq!(db.favorite_sets(0, 5).unwrap(), ["liked"]);
     assert_eq!(
         db.favorites("liked", 0, 5).unwrap().tracks[0].track_id,
@@ -311,4 +324,53 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
     assert_eq!(searched.total, 1);
     assert_eq!(searched.items[0].track.track_id, other);
     assert_eq!(searched.items[0].position, 3);
+    assert_eq!(
+        db.playlist_track_ids(playlist).unwrap().unwrap(),
+        [track, track, track, other]
+    );
+}
+
+#[test]
+fn catalog_search_matches_cyrillic_case_independently() {
+    let binding = Binding {
+        vault_id: Uuid::new_v4(),
+        owner_id: UserId::new(42).unwrap(),
+        chat_id: ChatId::new(-100).unwrap(),
+    };
+    let mut db = Database::memory(binding).unwrap();
+    let track_id = Uuid::new_v4();
+    let record = Record::Event(Box::new(Event {
+        vault_id: binding.vault_id,
+        op_id: Uuid::new_v4(),
+        device_id: "test".into(),
+        base_generation: 0,
+        entity_id: track_id,
+        action: Action::TrackRegister {
+            metadata: Metadata {
+                title: "Песня".into(),
+                performer: "МУЗЫКАНТ".into(),
+                album: "Тихий Город".into(),
+                album_artist: "МУЗЫКАНТ".into(),
+                ..Default::default()
+            },
+            source: Source {
+                source_id: Uuid::new_v4(),
+                chat_id: binding.chat_id,
+                message_id: MessageId::new(100).unwrap(),
+                sha256: None,
+                size_bytes: None,
+            },
+        },
+    }));
+    db.apply_record(MessageId::new(101).unwrap(), &record)
+        .unwrap();
+
+    assert_eq!(db.albums("тихий", 0, 5).unwrap()[0].title, "Тихий Город");
+    assert_eq!(db.artists("музы", 0, 5).unwrap()[0].name, "МУЗЫКАНТ");
+    assert_eq!(
+        db.catalog_tracks(Some("Тихий Город"), "МУЗЫКАНТ", 0, 5)
+            .unwrap()[0]
+            .track_id,
+        track_id
+    );
 }

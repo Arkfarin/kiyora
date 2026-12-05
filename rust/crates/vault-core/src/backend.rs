@@ -715,10 +715,11 @@ impl Backend {
                 session.service.clone(),
             )
         };
-        let state = reader.state().await.map_err(ApiError::from)?;
-        let track = state
-            .tracks
-            .get(&track_id)
+        // Playback only needs one track. Rebuilding the full SQLite projection
+        // on every Next/Previous stalls the player on large mobile libraries.
+        let track = reader
+            .track(track_id)
+            .await?
             .filter(|track| track.sources.contains_key(&source_id))
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         let key = format!("{track_id}:{source_id}");
@@ -1022,19 +1023,20 @@ impl Backend {
         {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
-        if action == PlaybackAction::Previous && session.playback_id.is_some() {
-            if let Some(engine) = &session.playback {
-                let state = engine.state();
-                if let vault_media::PlaybackState::Playing { position_ms, .. }
-                | vault_media::PlaybackState::Paused { position_ms, .. }
-                | vault_media::PlaybackState::Buffering { position_ms, .. } = state
-                    && (position_ms > 3000
-                        || (session.queue.info().position == Some(0)
-                            && session.queue.info().repeat != RepeatMode::Queue))
-                {
-                    engine.seek(0)?;
-                    return Ok(None);
-                }
+        if action == PlaybackAction::Previous
+            && session.playback_id.is_some()
+            && let Some(engine) = &session.playback
+        {
+            let state = engine.state();
+            if let vault_media::PlaybackState::Playing { position_ms, .. }
+            | vault_media::PlaybackState::Paused { position_ms, .. }
+            | vault_media::PlaybackState::Buffering { position_ms, .. } = state
+                && (position_ms > 3000
+                    || (session.queue.info().position == Some(0)
+                        && session.queue.info().repeat != RepeatMode::Queue))
+            {
+                engine.seek(0)?;
+                return Ok(None);
             }
         }
         let expected = session.playback_ticket;

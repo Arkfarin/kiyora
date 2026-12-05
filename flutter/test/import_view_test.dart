@@ -15,32 +15,39 @@ import 'import_selection_test.dart' show MemoryDraftStore;
 
 class _ReviewApi extends EditorApi {
   bool showReview = false;
+  int jobReads = 0;
+  List<jobs.Job>? largeJobs;
+  Completer<List<jobs.Job>>? pendingJobs;
 
   @override
-  Future<List<jobs.Job>> crateApiJobsList({required String sessionId}) async =>
-      showReview
-      ? [
-          jobs.Job(
-            id: 'job-1',
-            state: jobs.JobState.succeeded,
-            completed: BigInt.one,
-            total: BigInt.one,
-            files: [
-              jobs.FileResult(
-                operationId: 'review-1',
-                review: jobs.ImportReview(
-                  title: 'Existing song',
-                  artist: 'Artist',
-                  album: 'Album',
-                  sizeBytes: BigInt.from(1200),
-                  duplicateTrackIds: ['existing-id'],
-                  possibleDuplicateTrackIds: [],
+  Future<List<jobs.Job>> crateApiJobsList({required String sessionId}) async {
+    jobReads++;
+    if (pendingJobs != null) return pendingJobs!.future;
+    if (largeJobs != null) return largeJobs!;
+    return showReview
+        ? [
+            jobs.Job(
+              id: 'job-1',
+              state: jobs.JobState.succeeded,
+              completed: BigInt.one,
+              total: BigInt.one,
+              files: [
+                jobs.FileResult(
+                  operationId: 'review-1',
+                  review: jobs.ImportReview(
+                    title: 'Existing song',
+                    artist: 'Artist',
+                    album: 'Album',
+                    sizeBytes: BigInt.from(1200),
+                    duplicateTrackIds: ['existing-id'],
+                    possibleDuplicateTrackIds: [],
+                  ),
                 ),
-              ),
-            ],
-          ),
-        ]
-      : super.crateApiJobsList(sessionId: sessionId);
+              ],
+            ),
+          ]
+        : super.crateApiJobsList(sessionId: sessionId);
+  }
 }
 
 void main() {
@@ -151,6 +158,56 @@ void main() {
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('job updates are coalesced while a read is pending', (
+    tester,
+  ) async {
+    final mock = native as _ReviewApi;
+    final initial = Completer<List<jobs.Job>>();
+    mock.pendingJobs = initial;
+    await tester.pumpWidget(page());
+    await tester.pump();
+    expect(mock.jobReads, 1);
+    for (var i = 0; i < 100; i++) backend.jobRevision.value++;
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(mock.jobReads, 1);
+    mock.pendingJobs = null;
+    initial.complete([]);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(mock.jobReads, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('large import jobs build at most one file page', (tester) async {
+    final mock = native as _ReviewApi;
+    mock.largeJobs = [
+      jobs.Job(
+        id: 'large-job',
+        state: jobs.JobState.succeeded,
+        completed: BigInt.from(1000),
+        total: BigInt.from(1000),
+        files: [
+          for (var i = 0; i < 1000; i++)
+            jobs.FileResult(operationId: 'file-$i'),
+        ],
+      ),
+    ];
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(find.text('Файл 1'), findsNothing);
+    await click(tester, find.text('Обработка завершена'));
+    expect(find.text('Файл 1'), findsOneWidget);
+    expect(find.text('Файл 25'), findsOneWidget);
+    expect(find.text('Файл 26'), findsNothing);
+    await click(tester, find.byTooltip('Следующие файлы'));
+    expect(find.text('Файл 1'), findsNothing);
+    expect(find.text('Файл 26'), findsOneWidget);
+    expect(find.text('Файл 50'), findsOneWidget);
+    expect(find.text('Файл 51'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets('cancelled wait keeps retry request and displays the error', (

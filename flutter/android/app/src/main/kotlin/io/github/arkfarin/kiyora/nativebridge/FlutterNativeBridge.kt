@@ -45,7 +45,7 @@ object FlutterNativeBridge {
         try { secrets.set(key, value) } finally { value.fill(0) }
     }
 
-    private fun onMain(owner: String, closeOnTimeout: Boolean = false, stopOnTimeout: Boolean = true, action: (done: (Boolean) -> Unit) -> Unit): Boolean {
+    private fun onMain(owner: String, closeOnTimeout: Boolean = false, stopOnTimeout: Boolean = true, acceptTimeout: Boolean = false, action: (done: (Boolean) -> Unit) -> Unit): Boolean {
         check(Looper.myLooper() != Looper.getMainLooper())
         val latch = CountDownLatch(1)
         val settled = AtomicBoolean(false)
@@ -61,17 +61,28 @@ object FlutterNativeBridge {
             }
         }
         if (!latch.await(10, TimeUnit.SECONDS)) {
-            settled.set(true)
-            if (stopOnTimeout) main.post {
-                try {
-                    if (closeOnTimeout) NativePlayback.close(owner) else NativePlayback.stop(owner)
-                } catch (_: Exception) {}
+            if (!settled.compareAndSet(false, true)) return result.get()
+            if (stopOnTimeout) {
+                main.post {
+                    try {
+                        if (closeOnTimeout) NativePlayback.close(owner) else NativePlayback.stop(owner)
+                    } catch (_: Exception) {}
+                }
             }
-            return false
+            // Rust treats a failed state update as an audio-device failure and
+            // stops decoding. Periodic state/queue-handoff notices are best-effort:
+            // an overloaded main looper must not turn one missed notification
+            // into a hard playback stop. Later updates refresh the service.
+            return acceptTimeout
         }
         return result.get()
     }
-    fun mediaCall(owner: String, action: String, payload: String): Boolean = onMain(owner, action == "open" || action == "close") { done ->
+    fun mediaCall(owner: String, action: String, payload: String): Boolean = onMain(
+        owner,
+        closeOnTimeout = action == "open" || action == "close",
+        stopOnTimeout = action != "update" && action != "ended",
+        acceptTimeout = action == "update" || action == "ended",
+    ) { done ->
         when (action) {
             "open" -> {
                 NativePlayback.open(application, owner) { control, position ->
@@ -106,5 +117,12 @@ object FlutterNativeBridge {
         finally { copies.remove(id, control) }
     }
     fun cancelDocument(id: String): String { copies[id]?.cancel(); return "" }
-    fun releaseDocument(id: String): String { documents.release(id); return "" }
+    fun releaseDocument(id: String): String {
+        // Release can arrive while the content provider is still copying.
+        // Cancel the active stream first so release() doesn't wait for an entire
+        // multi-gigabyte import before it can remove the temporary file.
+        copies[id]?.cancel()
+        documents.release(id)
+        return ""
+    }
 }

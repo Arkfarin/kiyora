@@ -3044,9 +3044,11 @@ async fn raw_import_preserves_embedded_lyrics_and_prepared_clear_stays_cleared()
                 "logical removal must not recover embedded lyrics"
             );
         } else {
-            let reference = reference
-                .as_ref()
-                .expect("raw import must publish embedded lyrics");
+            assert!(
+                reference.is_some(),
+                "raw import must publish embedded lyrics"
+            );
+            let reference = reference.as_ref().unwrap();
             let transport = server.client().unwrap();
             let file = transport
                 .message(binding.chat_id, reference.source.message_id, &token)

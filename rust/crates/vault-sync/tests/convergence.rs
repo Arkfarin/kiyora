@@ -44,6 +44,38 @@ async fn setup() -> (FakeServer, SyncEngine<FakeTelegram>) {
     first.initialize(&CancellationToken::new()).await.unwrap();
     (server, first)
 }
+
+#[tokio::test]
+async fn polled_status_reports_current_projection_metadata() {
+    let (_server, mut client) = setup().await;
+    let initial = client.status().await.unwrap();
+    let initial_state = client.state().await.unwrap();
+    assert_eq!(initial.mode, RuntimeMode::OnlineReady);
+    assert_eq!(initial.generation, initial_state.generation);
+    assert_eq!(
+        initial.cursor,
+        client.reader().cursor().await.unwrap().to_string()
+    );
+    assert!(initial.verified_commit_id.is_some());
+
+    let playlist_id = Uuid::new_v4();
+    let command = execute(
+        &mut client,
+        playlist_id,
+        Action::PlaylistCreate {
+            title: "Test".into(),
+        },
+    )
+    .await;
+    assert_eq!(command.status, CommandStatus::Applied);
+    let after = client.status().await.unwrap();
+    assert_eq!(after.generation, initial.generation);
+    assert!(after.cursor.parse::<i64>().unwrap() > initial.cursor.parse::<i64>().unwrap());
+    assert_eq!(
+        after.cursor,
+        client.reader().cursor().await.unwrap().to_string()
+    );
+}
 async fn execute(
     engine: &mut SyncEngine<FakeTelegram>,
     entity: Uuid,

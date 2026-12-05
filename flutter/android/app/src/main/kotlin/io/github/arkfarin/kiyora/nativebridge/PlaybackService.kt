@@ -49,6 +49,7 @@ class PlaybackService : Service() {
     internal val isForeground: Boolean get() = foreground
     private var receiverRegistered = false
     private var pausedAt: Long? = null
+    private var lastPublishedState: String? = null
     private var wakeRenewedAt = 0L
     private val pendingIntents = mutableListOf<PendingIntent>()
     private val watchdog = object : Runnable {
@@ -240,17 +241,26 @@ class PlaybackService : Service() {
         // Attaching for a notification command must not repeat pause/stop side
         // effects before that command has even reached the Rust player.
         if (!publishNotification) return
+        val stateChanged = lastPublishedState != kind
+        lastPublishedState = kind
         when (kind) {
             "playing", "buffering" -> {
                 if (focused) renewWakeLock()
-                if (foreground) promote()
+                // MediaSession already receives the new playback position above.
+                // Reposting an identical foreground notification every second
+                // forces ActivityManager/NotificationManager work on the main
+                // thread while the user is scrolling through the library.
+                // prepare(), resume(), focus regain and artwork changes publish
+                // a fresh notification when its visible content changes.
+                if (!foreground) promote()
             }
-            "paused" -> pausePlayback()
-            "idle", "failed" -> stopPlayback()
+            "paused" -> if (stateChanged) pausePlayback()
+            "idle", "failed" -> if (stateChanged) stopPlayback()
         }
     }
 
     internal fun pausePlayback() {
+        lastPublishedState = "paused"
         if (pausedAt == null) pausedAt = SystemClock.elapsedRealtime()
         if (!resumeOnFocusGain) releaseFocus()
         if (wake.isHeld) wake.release()
@@ -276,6 +286,7 @@ class PlaybackService : Service() {
     }
 
     internal fun stopPlayback() {
+        lastPublishedState = "idle"
         NativePlayback.retiring(this)
         releaseFocus()
         if (wake.isHeld) wake.release()

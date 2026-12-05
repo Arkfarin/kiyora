@@ -194,7 +194,14 @@ internal object NativePlayback {
         checkMain()
         if (registration !== active) return
         try { active.send(action, positionMs) }
-        catch (_: Exception) { active.service?.stopPlayback() }
+        catch (_: Exception) {
+            // Rust's bounded navigation/seek queues can reject rapid controls.
+            // Dropping one click must not destroy an otherwise healthy session;
+            // failure to pause/resume/stop still requires safe teardown.
+            if (action != "seek" && action != "next" && action != "previous") {
+                active.service?.stopPlayback()
+            }
+        }
     }
 
     fun destroyed(service: PlaybackService) {

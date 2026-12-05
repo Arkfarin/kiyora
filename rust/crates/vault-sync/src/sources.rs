@@ -29,15 +29,25 @@ pub struct SourceHealth {
 
 impl ProjectionReader {
     pub async fn source_health(&self, track_id: Uuid) -> Result<Vec<SourceHealth>, SyncError> {
-        let state = self.state().await?;
-        let track = state
-            .tracks
-            .get(&track_id)
+        // One indexed track read and one DB-worker job, independent of the
+        // library's size. Avoid reconstructing all receipts/tracks and starting
+        // a blocking task for each source when showing health on mobile.
+        let saved = self
+            .read(move |db| {
+                let Some(track) = db.track(track_id)? else {
+                    return Ok(None);
+                };
+                let mut saved = Vec::with_capacity(track.sources.len());
+                for source in track.sources.values() {
+                    let key = format!("source.health.v1:{track_id}:{}", source.source_id);
+                    saved.push((source.clone(), db.local_setting(&key)?));
+                }
+                Ok(Some(saved))
+            })
+            .await?
             .ok_or(SyncError::MediaSourceMissing)?;
-        let mut result = Vec::new();
-        for source in track.sources.values() {
-            let key = format!("source.health.v1:{track_id}:{}", source.source_id);
-            let raw = self.read(move |db| db.local_setting(&key)).await?;
+        let mut result = Vec::with_capacity(saved.len());
+        for (source, raw) in saved {
             let saved = raw
                 .map(|raw| serde_json::from_str::<SourceHealth>(&raw))
                 .transpose()
@@ -151,5 +161,105 @@ impl<T: Telegram> SyncEngine<T> {
             result.extend(self.reader().source_health(*id).await?);
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use vault_db::{Binding, Database};
+    use vault_domain::{Action, Event, Metadata, Outcome, UserId};
+    use vault_protocol::Record;
+
+    #[tokio::test]
+    async fn source_health_reads_saved_sources_and_ignores_stale_metadata() {
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let mut db = Database::memory(binding).unwrap();
+        let track_id = Uuid::new_v4();
+        let sources: Vec<_> = (0..3)
+            .map(|i| Source {
+                source_id: Uuid::from_u128(100 + i),
+                chat_id: binding.chat_id,
+                message_id: MessageId::new(100 + i as i64).unwrap(),
+                sha256: None,
+                size_bytes: None,
+            })
+            .collect();
+        for (i, source) in sources.iter().enumerate() {
+            let action = if i == 0 {
+                Action::TrackRegister {
+                    metadata: Metadata {
+                        title: "Test".into(),
+                        ..Default::default()
+                    },
+                    source: source.clone(),
+                }
+            } else {
+                Action::SourceRelink {
+                    source: source.clone(),
+                }
+            };
+            let record = Record::Event(Box::new(Event {
+                vault_id: binding.vault_id,
+                op_id: Uuid::new_v4(),
+                device_id: "test".into(),
+                base_generation: 0,
+                entity_id: track_id,
+                action,
+            }));
+            assert_eq!(
+                db.apply_record(MessageId::new(200 + i as i64).unwrap(), &record)
+                    .unwrap(),
+                Some(Outcome::Applied)
+            );
+        }
+
+        for (index, availability) in [
+            SourceAvailability::Available,
+            SourceAvailability::Unavailable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = &sources[index];
+            let health = SourceHealth {
+                track_id,
+                source_id: source.source_id,
+                chat_id: binding.chat_id,
+                message_id: if index == 0 {
+                    source.message_id
+                } else {
+                    MessageId::new(999).unwrap() // stale source identity
+                },
+                availability,
+            };
+            db.set_local_setting(
+                &format!("source.health.v1:{track_id}:{}", source.source_id),
+                &serde_json::to_string(&health).unwrap(),
+            )
+            .unwrap();
+        }
+        let reader = ProjectionReader::new(db);
+        let result = reader.source_health(track_id).await.unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0].availability, SourceAvailability::Available);
+        assert_eq!(result[1].availability, SourceAvailability::Unknown);
+        assert_eq!(result[2].availability, SourceAvailability::Unknown);
+        assert_eq!(
+            reader
+                .existing_track_ids(vec![track_id, Uuid::new_v4(), track_id])
+                .await
+                .unwrap(),
+            std::collections::BTreeSet::from([track_id])
+        );
+        assert!(matches!(
+            reader.source_health(Uuid::new_v4()).await,
+            Err(SyncError::MediaSourceMissing)
+        ));
     }
 }

@@ -20,6 +20,12 @@ keystore.properties
 
 tmp_*
 
+# Local test screenshots, fixtures, logs, and captured QA artifacts.
+/qa-results/
+
+# Local skill archive.
+/.agents/skills/Архив.zip
+
 # Flutter local build outputs (generated bindings remain tracked).
 /flutter/.dart_tool/
 /flutter/build/

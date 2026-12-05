@@ -138,6 +138,21 @@ impl Database {
                 .flat_map(char::to_lowercase)
                 .cmp(b.chars().flat_map(char::to_lowercase))
         })?;
+        // SQLite's built-in lower() folds only ASCII. Catalog substring searches
+        // need the same Unicode casing as the track sorting collation.
+        connection.create_scalar_function(
+            "KIYORA_FOLD",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let text: String = ctx.get(0)?;
+                Ok(text
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .collect::<String>())
+            },
+        )?;
         // Refuse a future schema before changing journal mode or any disk data.
         migrations::version(&connection)?;
         connection.execute_batch(
@@ -234,6 +249,18 @@ impl Database {
             [self.binding.vault_id.to_string()],
             |r| r.get(0),
         )?)
+    }
+    /// Read lightweight status metadata without deserializing the entire library.
+    pub fn generation_and_cursor(&self) -> Result<(u64, i64), DbError> {
+        let (generation, cursor): (i64, i64) = self.connection.query_row(
+            "SELECT generation,cursor FROM vaults JOIN sync_state USING(vault_id) WHERE vault_id=?1",
+            [self.binding.vault_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((
+            u64::try_from(generation).map_err(|_| DbError::Schema)?,
+            cursor,
+        ))
     }
     pub fn apply_wire(&mut self, mid: MessageId, bytes: &[u8]) -> Result<Option<Outcome>, DbError> {
         self.apply_record(mid, &vault_protocol::decode(bytes)?)

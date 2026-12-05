@@ -9,6 +9,7 @@ import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/widgets/artwork.dart';
+import '../../core/widgets/selected_builder.dart';
 import '../library/track_actions.dart';
 
 String musicTime(int milliseconds) {
@@ -183,6 +184,17 @@ class _PlaybackProgressState extends State<PlaybackProgress> {
   );
 }
 
+// Transport buttons depend on intent/status, not the advancing playhead.
+Object _transportSelection(BackendController backend) => (
+  backend.queue.value?.total != null &&
+      backend.queue.value!.total > BigInt.zero,
+  backend.queue.value?.shuffle,
+  backend.queue.value?.repeat,
+  backend.busy,
+  playbackWantsAudio(backend.playback.value),
+  backend.playback.value is api.Playback_Buffering,
+);
+
 class TransportControls extends StatelessWidget {
   const TransportControls({
     super.key,
@@ -192,8 +204,9 @@ class TransportControls extends StatelessWidget {
   final BackendController backend;
   final bool large;
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
+  Widget build(BuildContext context) => SelectedBuilder(
     listenable: Listenable.merge([backend.playback, backend.queue, backend]),
+    select: () => _transportSelection(backend),
     builder: (context, _) {
       final q = backend.queue.value;
       final state = backend.playback.value;
@@ -344,10 +357,14 @@ class PlayerBar extends StatelessWidget {
   final bool mobile;
   final VoidCallback openPlayer, openQueue, openLyrics;
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
+  Widget build(BuildContext context) => SelectedBuilder(
     listenable: mobile
         ? Listenable.merge([backend.currentTrack, backend.playback])
         : backend.currentTrack,
+    select: () => (
+      backend.currentTrack.value,
+      mobile && playbackTrackId(backend.playback.value) != null,
+    ),
     builder: (context, _) {
       final track = backend.currentTrack.value;
       if (mobile && playbackTrackId(backend.playback.value) == null)
@@ -402,12 +419,13 @@ class PlayerBar extends StatelessWidget {
                     child: Row(
                       children: [
                         Expanded(child: identity),
-                        ListenableBuilder(
+                        SelectedBuilder(
                           listenable: Listenable.merge([
                             backend.playback,
                             backend.queue,
                             backend,
                           ]),
+                          select: () => _transportSelection(backend),
                           builder: (context, _) => IconButton(
                             tooltip: playbackWantsAudio(backend.playback.value)
                                 ? 'Пауза'
@@ -686,14 +704,14 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
           ],
         ),
         const SizedBox(height: 12),
-        ValueListenableBuilder(
-          valueListenable: b.playback,
-          builder: (context, state, _) {
-            final status = switch (state) {
-              api.Playback_Buffering() => 'Буферизация…',
-              api.Playback_Failed() => 'Не удалось воспроизвести композицию',
-              _ => null,
-            };
+        SelectedBuilder(
+          listenable: b.playback,
+          select: () => switch (b.playback.value) {
+            api.Playback_Buffering() => 'Буферизация…',
+            api.Playback_Failed() => 'Не удалось воспроизвести композицию',
+            _ => null,
+          },
+          builder: (context, status) {
             return status == null
                 ? const SizedBox.shrink()
                 : Padding(

@@ -13,10 +13,9 @@ impl Backend {
         cancel: &CancellationToken,
     ) -> Result<Option<ArtworkData>, ApiError> {
         let reader = self.local_reader(session_id).await?;
-        let state = reader.state().await?;
-        let track = state
-            .tracks
-            .get(&track_id)
+        let track = reader
+            .track(track_id)
+            .await?
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         self.load_artwork(
             session_id,
@@ -33,15 +32,14 @@ impl Backend {
         cancel: &CancellationToken,
     ) -> Result<Option<ArtworkData>, ApiError> {
         let reader = self.local_reader(session_id).await?;
-        let state = reader.state().await?;
-        let playlist = state
-            .playlists
-            .get(&playlist_id)
+        let playlist = reader
+            .playlist_detail(playlist_id, 0, 1)
+            .await?
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         self.load_artwork(
             session_id,
             reader.binding().chat_id,
-            playlist.artwork.clone(),
+            playlist.playlist.artwork,
             cancel,
         )
         .await

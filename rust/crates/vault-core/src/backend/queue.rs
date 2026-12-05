@@ -170,8 +170,12 @@ impl Backend {
         {
             return Err(ApiError::new(ErrorCode::InvalidInput));
         }
-        let state = self.local_reader(session_id).await?.state().await?;
-        if tracks.iter().any(|id| !state.tracks.contains_key(id)) {
+        let existing = self
+            .local_reader(session_id)
+            .await?
+            .existing_track_ids(tracks.clone())
+            .await?;
+        if tracks.iter().any(|id| !existing.contains(id)) {
             return Err(ApiError::new(ErrorCode::InvalidInput));
         }
         let (info, context, pending) = {
@@ -216,22 +220,12 @@ impl Backend {
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
         let expected = self.playback_generation(session_id).await?;
-        let state = self.local_reader(session_id).await?.state().await?;
-        if !state.playlists.contains_key(&playlist_id) {
-            return Err(ApiError::new(ErrorCode::InvalidInput));
-        }
-        let tracks = state
-            .playlist_order(playlist_id)
-            .map_err(|_| ApiError::new(ErrorCode::Integrity))?
-            .into_iter()
-            .map(|id| {
-                state
-                    .entries
-                    .get(&id)
-                    .map(|entry| entry.track_id)
-                    .ok_or_else(|| ApiError::new(ErrorCode::Integrity))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let tracks = self
+            .local_reader(session_id)
+            .await?
+            .playlist_track_ids(playlist_id)
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         self.set_queue_fenced(session_id, tracks, position, autoplay, expected)
             .await
     }
@@ -287,10 +281,9 @@ impl Backend {
                     s.cache.clone(),
                 )
             };
-            let state = reader.state().await?;
-            let track = state
-                .tracks
-                .get(&track_id)
+            let track = reader
+                .track(track_id)
+                .await?
                 .ok_or_else(|| ApiError::new(ErrorCode::MediaSourceMissing))?;
             let mut sources = track.sources.keys().copied().collect::<Vec<_>>();
             if let Some(preferred) = track.preferred_source_id
@@ -369,8 +362,22 @@ impl Backend {
             Some(generation) => generation,
             None => self.playback_generation(session_id).await?,
         };
-        let reader = self.local_reader(session_id).await?;
-        let state = reader.state().await?;
+        let (reader, queued_tracks, queue_id, queue_revision) = {
+            let guard = self.session.lock().await;
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            (
+                s.reader
+                    .clone()
+                    .ok_or_else(|| ApiError::new(ErrorCode::NoVault))?,
+                s.queue.tracks.clone(),
+                s.queue.id,
+                s.queue.revision,
+            )
+        };
+        let existing = reader.existing_track_ids(queued_tracks).await?;
         let (info, context, pending) = {
             let mut guard = self.session.lock().await;
             let s = guard
@@ -378,11 +385,16 @@ impl Backend {
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
             s.check_playback_generation(expected)?;
+            // Queue edits can happen while the indexed lookup is running.
+            // Never use membership from an older queue revision.
+            if s.queue.id != queue_id || s.queue.revision != queue_revision {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
             if ended.is_some() && s.playback_id != ended {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
             let next = next_position(&s.queue, forward, ended.is_some(), |id| {
-                state.tracks.contains_key(id)
+                existing.contains(id)
             });
             s.queue.position = next;
             s.queue.revision = s.queue.revision.wrapping_add(1);
@@ -591,8 +603,12 @@ impl Backend {
             if track_ids.len() > 100_000 {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
-            let state = self.local_reader(session_id).await?.state().await?;
-            if track_ids.iter().any(|id| !state.tracks.contains_key(id)) {
+            let existing = self
+                .local_reader(session_id)
+                .await?
+                .existing_track_ids(track_ids.clone())
+                .await?;
+            if track_ids.iter().any(|id| !existing.contains(id)) {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
         }

@@ -22,6 +22,8 @@ class MainActivity : FlutterActivity() {
                             result.success(null)
                         } catch (_: ActivityNotFoundException) {
                             result.error("NO_BROWSER", "No browser available", null)
+                        } catch (_: SecurityException) {
+                            result.error("NO_BROWSER", "Browser cannot be opened", null)
                         }
                     }
                     else -> result.notImplemented()

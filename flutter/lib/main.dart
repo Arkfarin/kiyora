@@ -12,6 +12,7 @@ import 'core/bridge/generated/api.dart' as api;
 import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
 import 'core/theme/kiyora_theme.dart';
+import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
 
 void main() {
@@ -257,8 +258,13 @@ class _KiyoraAppState extends State<KiyoraApp> {
               ),
             ),
           )
-        : ListenableBuilder(
+        : SelectedBuilder(
             listenable: widget.backend,
+            select: () => (
+              widget.backend.session?.sessionId,
+              widget.backend.session?.profileId,
+              widget.backend.hasLibrary,
+            ),
             builder: (context, _) {
               final profileId = widget.backend.session?.profileId;
               return widget.backend.hasLibrary

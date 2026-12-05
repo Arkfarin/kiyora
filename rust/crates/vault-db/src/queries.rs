@@ -47,6 +47,27 @@ pub struct ArtistSummary {
 }
 
 impl Database {
+    /// Resolve queue membership with the composite (vault_id, track_id) index.
+    /// No tracks or receipts are deserialized, and duplicate IDs are returned once.
+    pub fn existing_track_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<std::collections::BTreeSet<Uuid>, DbError> {
+        if ids.is_empty() {
+            return Ok(std::collections::BTreeSet::new());
+        }
+        let encoded = serde_json::to_string(ids)?;
+        let mut statement = self.connection.prepare(
+            "SELECT track_id FROM tracks WHERE vault_id=?1 AND track_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = statement
+            .query_map(params![self.binding.vault_id.to_string(), encoded], |row| {
+                row.get::<_, String>(0)
+            })?;
+        rows.map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
+            .collect()
+    }
+
     /// Exact catalog membership, distinct from full-text search. Filtering before
     /// pagination keeps albums and artists complete in large libraries.
     pub fn catalog_tracks(
@@ -63,10 +84,17 @@ impl Database {
         };
         let mut statement = self.connection.prepare(sql)?;
         let rows = statement.query_map(
-            params![self.binding.vault_id.to_string(), album, artist, limit.clamp(1, 500), offset],
+            params![
+                self.binding.vault_id.to_string(),
+                album,
+                artist,
+                limit.clamp(1, 500),
+                offset
+            ],
             |row| row.get::<_, String>(0),
         )?;
-        rows.map(|row| serde_json::from_str(&row?).map_err(DbError::from)).collect()
+        rows.map(|row| serde_json::from_str(&row?).map_err(DbError::from))
+            .collect()
     }
 
     /// Indexed lookup for player/editor details; never loads the whole projection.
@@ -112,6 +140,50 @@ impl Database {
         limit: u32,
     ) -> Result<Option<PlaylistDetail>, DbError> {
         self.playlist_search(id, "", offset, limit)
+    }
+    /// Read one playlist's complete ordered track IDs, including duplicate
+    /// occurrences, without materializing every unrelated track or receipt in
+    /// the vault. This is the source for Play Playlist queue creation.
+    pub fn playlist_track_ids(&self, id: Uuid) -> Result<Option<Vec<Uuid>>, DbError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let vault = self.binding.vault_id.to_string();
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT json FROM playlists WHERE vault_id=?1 AND playlist_id=?2",
+                params![vault, id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let playlist: Playlist = serde_json::from_str(&raw)?;
+        if playlist.playlist_id != id {
+            return Err(DbError::Schema);
+        }
+        let mut ordering = State::new(self.binding.vault_id);
+        let mut statement =
+            tx.prepare("SELECT json FROM playlist_entries WHERE vault_id=?1 AND playlist_id=?2")?;
+        for row in statement.query_map(params![vault, id.to_string()], |row| {
+            row.get::<_, String>(0)
+        })? {
+            let entry: PlaylistEntry = serde_json::from_str(&row?)?;
+            ordering.entries.insert(entry.entry_id, entry);
+        }
+        drop(statement);
+        let order = ordering.playlist_order(id)?;
+        let tracks = order
+            .into_iter()
+            .map(|entry_id| {
+                ordering
+                    .entries
+                    .get(&entry_id)
+                    .map(|entry| entry.track_id)
+                    .ok_or(DbError::Schema)
+            })
+            .collect::<Result<_, _>>()?;
+        tx.commit()?;
+        Ok(Some(tracks))
     }
     pub fn playlist_search(
         &self,
@@ -260,7 +332,7 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<AlbumSummary>, DbError> {
-        let mut stmt = self.connection.prepare("SELECT album, COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer) AS artist, count(*) FROM tracks WHERE vault_id=?1 AND album<>'' AND instr(lower(album),lower(?2))>0 GROUP BY album,artist ORDER BY album,artist LIMIT ?3 OFFSET ?4")?;
+        let mut stmt = self.connection.prepare("SELECT album, COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer) AS artist, count(*) FROM tracks WHERE vault_id=?1 AND album<>'' AND instr(KIYORA_FOLD(album),KIYORA_FOLD(?2))>0 GROUP BY album,artist ORDER BY album,artist LIMIT ?3 OFFSET ?4")?;
         Ok(stmt
             .query_map(
                 params![
@@ -285,7 +357,7 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<ArtistSummary>, DbError> {
-        let mut stmt = self.connection.prepare("SELECT performer,count(*) FROM tracks WHERE vault_id=?1 AND performer<>'' AND instr(lower(performer),lower(?2))>0 GROUP BY performer ORDER BY performer LIMIT ?3 OFFSET ?4")?;
+        let mut stmt = self.connection.prepare("SELECT performer,count(*) FROM tracks WHERE vault_id=?1 AND performer<>'' AND instr(KIYORA_FOLD(performer),KIYORA_FOLD(?2))>0 GROUP BY performer ORDER BY performer LIMIT ?3 OFFSET ?4")?;
         Ok(stmt
             .query_map(
                 params![

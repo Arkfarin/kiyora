@@ -15,6 +15,15 @@ impl ProjectionReader {
         self.read(move |db| db.track(id)).await
     }
 
+    /// Validate all queue references in one indexed SQLite query without
+    /// loading the library projection or allocating a Track per match.
+    pub async fn existing_track_ids(
+        &self,
+        ids: Vec<Uuid>,
+    ) -> Result<std::collections::BTreeSet<Uuid>, SyncError> {
+        self.read(move |db| db.existing_track_ids(&ids)).await
+    }
+
     pub async fn listening_history(&self) -> Result<Vec<vault_db::ListeningEntry>, SyncError> {
         self.read(Database::listening_history).await
     }
@@ -106,6 +115,9 @@ impl ProjectionReader {
     ) -> Result<Option<vault_db::PlaylistDetail>, SyncError> {
         self.read(move |db| db.playlist_detail(id, offset, limit))
             .await
+    }
+    pub async fn playlist_track_ids(&self, id: Uuid) -> Result<Option<Vec<Uuid>>, SyncError> {
+        self.read(move |db| db.playlist_track_ids(id)).await
     }
     pub async fn shared_settings(&self) -> Result<vault_domain::SharedSettings, SyncError> {
         self.read(Database::shared_settings).await

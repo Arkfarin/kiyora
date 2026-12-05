@@ -111,6 +111,59 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets(
+    'playhead ticks rebuild progress without rebuilding mini player identity',
+    (tester) async {
+      backend.playback.value = playing('first');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PlayerBar(
+              backend: backend,
+              mobile: true,
+              openPlayer: () {},
+              openQueue: () {},
+              openLyrics: () {},
+            ),
+          ),
+        ),
+      );
+      final identity = find.text('Загрузка композиции…');
+      final initialTitle = tester.widget<Text>(identity);
+      final pause = find.byWidgetPredicate(
+        (widget) => widget is IconButton && widget.tooltip == 'Пауза',
+      );
+      final initialButton = tester.widget<IconButton>(pause);
+      for (var i = 2; i < 9; i++) {
+        backend.playback.value = api.Playback.playing(
+          trackId: 'first',
+          positionMs: BigInt.from(i * 1000),
+          durationMs: BigInt.from(10000),
+        );
+        await tester.pump();
+        expect(tester.widget<Text>(identity), same(initialTitle));
+        expect(tester.widget<IconButton>(pause), same(initialButton));
+        expect(
+          tester
+              .widget<LinearProgressIndicator>(
+                find.byType(LinearProgressIndicator),
+              )
+              .value,
+          closeTo(i / 10, 0.0001),
+        );
+      }
+      backend.playback.value = api.Playback.paused(
+        trackId: 'first',
+        positionMs: BigInt.from(8000),
+        durationMs: BigInt.from(10000),
+      );
+      await tester.pump();
+      expect(find.byTooltip('Воспроизвести'), findsOneWidget);
+      expect(tester.widget<Text>(identity), same(initialTitle));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   for (final size in [const Size(320, 600), const Size(800, 360)]) {
     testWidgets('full player remains usable at $size with large text', (
       tester,

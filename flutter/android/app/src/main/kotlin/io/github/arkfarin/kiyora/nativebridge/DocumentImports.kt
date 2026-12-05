@@ -59,6 +59,8 @@ internal class DocumentImports(private val context: Context,
         val destination = File(root, "$id-$uriHash.$extension")
         val temporary = File(root, "$id-$uriHash.$extension.part")
         check(temporary.createNewFile())
+        var renamed = false
+        var published = false
         try {
             var total = 0L
             context.contentResolver.openAssetFileDescriptor(uri, "r", control.signal).use { descriptor ->
@@ -80,13 +82,22 @@ internal class DocumentImports(private val context: Context,
                     output.fd.sync()
                 }
             }
-            check(!control.cancelled.get() && !destination.exists() && temporary.renameTo(destination))
+            check(!control.cancelled.get() && !destination.exists())
+            check(temporary.renameTo(destination))
+            renamed = true
             val fd = android.system.Os.open(root.path, android.system.OsConstants.O_RDONLY, 0)
             try { android.system.Os.fsync(fd) } finally { android.system.Os.close(fd) }
+            check(!control.cancelled.get())
+            published = true
             return destination
         } finally {
-            try { control.input.getAndSet(null)?.close() }
-            finally { temporary.delete() }
+            // The descriptor's use block also owns this stream. Closing an
+            // already-closed provider stream must not turn a synced copy into
+            // a failed import, and an error after rename must not leave an
+            // untracked final file behind.
+            try { control.input.getAndSet(null)?.close() } catch (_: Exception) { }
+            temporary.delete()
+            if (renamed && !published) destination.delete()
         }
     }
     @Synchronized

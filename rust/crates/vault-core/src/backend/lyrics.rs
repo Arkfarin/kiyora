@@ -11,11 +11,8 @@ impl Backend {
     ) -> Result<Option<vault_domain::LyricsDocument>, ApiError> {
         let reader = self.local_reader(session_id).await?;
         let track = reader
-            .state()
+            .track(track_id)
             .await?
-            .tracks
-            .get(&track_id)
-            .cloned()
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         let source_id = track
             .preferred_source_id
@@ -65,10 +62,9 @@ impl Backend {
         cancel: &CancellationToken,
     ) -> Result<Option<vault_domain::LyricsDocument>, ApiError> {
         let reader = self.local_reader(session_id).await?;
-        let state = reader.state().await?;
-        let track = state
-            .tracks
-            .get(&track_id)
+        let track = reader
+            .track(track_id)
+            .await?
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         let Some(artwork) = track.metadata.lyrics.clone() else {
             return Ok(None);

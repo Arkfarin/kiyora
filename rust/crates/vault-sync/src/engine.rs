@@ -196,12 +196,13 @@ impl<T: Telegram> SyncEngine<T> {
     }
     pub async fn status(&mut self) -> Result<RuntimeStatus, SyncError> {
         self.invalidate_from_updates();
-        let state = self.state().await?;
-        let cursor = self.database(|db| db.cursor()).await?;
+        // UI status can be polled frequently; a projection rebuild allocates
+        // every track, playlist and receipt even though only two numbers matter.
+        let (generation, cursor) = self.database(|db| db.generation_and_cursor()).await?;
         Ok(RuntimeStatus {
             mode: self.mode,
             vault_id: self.binding.vault_id,
-            generation: state.generation,
+            generation,
             cursor: cursor.to_string(),
             verified_commit_id: self.verified.as_ref().map(|r| r.commit_id),
         })

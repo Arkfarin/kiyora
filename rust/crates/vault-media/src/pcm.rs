@@ -220,6 +220,10 @@ impl Iterator for PcmSource {
             };
             if let Some(block) = queue.blocks.pop_front() {
                 self.current = block.into_iter();
+                // Change only at a block boundary. The audio callback pulls
+                // 96,000 interleaved samples/sec; a release store per sample
+                // needlessly burns CPU on mobile devices.
+                self.shared.buffering.store(false, Ordering::Release);
                 self.shared.wake.notify_one();
             } else if queue.eof || queue.failure.is_some() {
                 return None;
@@ -230,8 +234,8 @@ impl Iterator for PcmSource {
             }
         }
         let sample = self.current.next()?;
-        self.shared.buffering.store(false, Ordering::Release);
-        self.shared.position_samples.fetch_add(1, Ordering::AcqRel);
+        // Position is a standalone counter; no data is published through it.
+        self.shared.position_samples.fetch_add(1, Ordering::Relaxed);
         Some(sample)
     }
 }

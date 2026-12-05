@@ -51,6 +51,19 @@ For an x86_64 emulator:
 KIYORA_ANDROID_ABIS=x86_64 bash flutter/tool/package_android.sh --debug
 ```
 
+For Android performance testing on a connected phone, use Flutter's AOT
+profile mode instead of its slower debug runtime. Profile APKs are
+development-only and should not be distributed as production releases:
+
+```sh
+KIYORA_ANDROID_ABIS=arm64-v8a bash flutter/tool/package_android.sh --profile
+adb install -r flutter/build/app/outputs/flutter-apk/app-profile.apk
+```
+
+The resulting profile APK uses a development signing identity, includes
+Flutter profiling support, and can be measured with DevTools. An actual
+release APK still requires the private signing configuration below.
+
 For a release APK and AAB with both ABIs:
 
 ```sh
