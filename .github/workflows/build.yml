@@ -103,7 +103,7 @@ jobs:
           wrapper="$RUNNER_TEMP/flutter-sdk/bin/cache/artifacts/gradle_wrapper"
           install -m 755 "$wrapper/gradlew" flutter/android/gradlew
           install -m 644 "$wrapper/gradle/wrapper/gradle-wrapper.jar" flutter/android/gradle/wrapper/gradle-wrapper.jar
-          printf '\ndistributionSha256Sum=a3c4ba4aca8f0075688b9c5b18939fd28e8cb4357c227da5c1d9f3834379143985\n' >> flutter/android/gradle/wrapper/gradle-wrapper.properties
+          printf '\ndistributionSha256Sum=a3c4ba4aca8f0075688b9c5b18939fd28e8cb4357c227da5c1d9f38343791439\n' >> flutter/android/gradle/wrapper/gradle-wrapper.properties
       - name: Flutter analysis and tests
         if: matrix.platform == 'linux-x64'
         working-directory: flutter
