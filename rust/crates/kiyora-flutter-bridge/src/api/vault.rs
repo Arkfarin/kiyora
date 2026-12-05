@@ -122,8 +122,9 @@ pub async fn discover_all(
         )
         .await?;
     if let Some(error) = report.failure {
-        if report.candidates.is_empty()
-            && !matches!(error, vault_telegram::TelegramError::IncompleteHistory)
+        if matches!(error, vault_telegram::TelegramError::Cancelled)
+            || (report.candidates.is_empty()
+                && !matches!(error, vault_telegram::TelegramError::IncompleteHistory))
         {
             return Err(vault_core::ApiError::from(error).into());
         }

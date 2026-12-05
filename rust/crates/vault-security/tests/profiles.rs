@@ -140,3 +140,26 @@ fn interrupted_deletion_retries_secret_cleanup() {
             .is_none()
     );
 }
+
+#[test]
+fn tombstone_cannot_remove_credentials_of_live_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::at(dir.path()).unwrap();
+    let p = store.create("Live".into()).unwrap();
+    let secrets = TestSecrets::default();
+    let lease = store.acquire(p.profile_id).unwrap();
+    lease.database_key(&secrets).unwrap();
+    let marker = lease
+        .directory()
+        .with_file_name(format!("deleted-{}", p.profile_id));
+    std::fs::create_dir(&marker).unwrap();
+    assert!(store.resume_deletions(&secrets).is_err());
+    assert!(store.delete(p.profile_id, &secrets).is_err());
+    assert!(
+        secrets
+            .get(&format!("{}:tdlib-key", p.profile_id))
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(store.list().unwrap(), vec![p]);
+}

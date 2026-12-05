@@ -901,3 +901,27 @@ async fn bounded_discovery_is_partial_and_explicit_deep_finds_renamed_vault() {
     assert_eq!(deep.candidates.len(), 1);
     assert_eq!(deep.candidates[0].channel.title, "Renamed personal music");
 }
+
+#[tokio::test]
+async fn bounded_search_cap_does_not_hide_complete_chat_enumeration() {
+    let ids = (-1000..-980).collect::<Vec<_>>();
+    let mut f = Fake {
+        local: ids.clone(),
+        ..Default::default()
+    };
+    f.lists.insert("chatListMain".into(), ids);
+    let (t, _) = mock(f);
+    let report = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.complete);
+    assert!(report.candidates.is_empty());
+    assert!(report.failure.is_none());
+}

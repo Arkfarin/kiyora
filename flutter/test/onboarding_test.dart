@@ -14,6 +14,12 @@ import 'backend_controller_test.dart' show TestApi;
 
 class LoginApi extends TestApi {
   int discoveries = 0;
+  final discoveryScopes = <bool>[];
+  vault.DiscoveryResult discoveryResult = const vault.DiscoveryResult(
+    candidates: [],
+    complete: true,
+  );
+  Object? discoveryError;
   @override
   Future<vault.DiscoveryResult> crateApiVaultDiscoverAll({
     required String sessionId,
@@ -21,7 +27,9 @@ class LoginApi extends TestApi {
     required auth.Operation operation,
   }) async {
     discoveries++;
-    return const vault.DiscoveryResult(candidates: [], complete: true);
+    discoveryScopes.add(extended);
+    if (discoveryError != null) throw discoveryError!;
+    return discoveryResult;
   }
 
   int connections = 0;
@@ -170,6 +178,69 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  testWidgets(
+    'failed and partial discovery cannot create a Vault; extended recovery can',
+    (tester) async {
+      native.discoveryError = const api.BridgeError(
+        code: 'Network',
+        message: 'private details',
+        retryable: true,
+      );
+      await showStep(tester, const auth.Authorization.ready());
+      expect(find.text('Создать хранилище'), findsNothing);
+      expect(find.text('Или создать новое'), findsNothing);
+      expect(find.text('Нет подключения к интернету'), findsOneWidget);
+      expect(find.text('private details'), findsNothing);
+      native.discoveryError = null;
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(vaultId: 'v', chatId: 'c', title: 'Renamed Vault'),
+        ],
+        complete: false,
+      );
+      await tester.tap(find.text('Повторить поиск'));
+      await tester.pumpAndSettle();
+      expect(find.text('Renamed Vault'), findsOneWidget);
+      expect(find.text('Подключить хранилище'), findsOneWidget);
+      expect(find.text('Или создать новое'), findsNothing);
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(vaultId: 'v', chatId: 'c', title: 'Renamed Vault'),
+        ],
+        complete: true,
+      );
+      await tester.ensureVisible(find.text('Расширенный поиск'));
+      await tester.tap(find.text('Расширенный поиск'));
+      await tester.pumpAndSettle();
+      expect(native.discoveryScopes, [false, false, true]);
+      expect(find.text('Или создать новое'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'authorization loss in the same profile invalidates completed discovery',
+    (tester) async {
+      await showStep(tester, const auth.Authorization.ready());
+      expect(find.text('Создать хранилище'), findsOneWidget);
+      backend.authorization = const auth.Authorization.closed();
+      backend.notifyListeners();
+      await tester.pumpAndSettle();
+      native.discoveryError = const api.BridgeError(
+        code: 'Cancelled',
+        message: 'cancelled',
+        retryable: false,
+      );
+      backend.authorization = const auth.Authorization.ready();
+      backend.notifyListeners();
+      await tester.pumpAndSettle();
+      expect(native.discoveries, 2);
+      expect(find.text('Создать хранилище'), findsNothing);
+      expect(find.text('Расширенный поиск'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'phone and QR actions are separated and code entry can switch methods',

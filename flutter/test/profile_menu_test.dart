@@ -32,6 +32,36 @@ class ProfileActionsApi extends TestApi {
     return profile;
   }
 
+  final deletedProfiles = <String>[];
+  Object? deletionError;
+  @override
+  Future<api.Profile> crateApiRenameProfile({
+    required String profileId,
+    required String label,
+  }) async {
+    final index = savedProfiles.indexWhere((p) => p.id == profileId);
+    final profile = api.Profile(id: profileId, label: label);
+    savedProfiles[index] = profile;
+    return profile;
+  }
+
+  @override
+  Future<api.Session?> crateApiDeleteProfile({
+    required String profileId,
+  }) async {
+    if (deletionError != null) throw deletionError!;
+    deletedProfiles.add(profileId);
+    savedProfiles.removeWhere((p) => p.id == profileId);
+    if (active.profileId == profileId) {
+      if (savedProfiles.isEmpty) return null;
+      active = api.Session(
+        profileId: savedProfiles.first.id,
+        sessionId: 'session-${savedProfiles.first.id}',
+      );
+    }
+    return active;
+  }
+
   @override
   Future<api.Session> crateApiSwitchProfile({required String profileId}) async {
     switched.add(profileId);
@@ -180,6 +210,62 @@ void main() {
     expect(find.text('Рабочий'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('rename preserves session and deletion requires confirmation', (
+    tester,
+  ) async {
+    await mountMenu(tester);
+    await tester.tap(find.byTooltip('Сменить профиль или выйти'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Переименовать профиль'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'Переименованный');
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    expect(backend.session, TestApi.session);
+    expect(find.text('Переименованный'), findsOneWidget);
+    await tester.tap(find.byTooltip('Сменить профиль или выйти'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Удалить профиль'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Хранилище и музыка в Telegram сохранятся'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    expect(native.deletedProfiles, isEmpty);
+    await tester.tap(find.byTooltip('Сменить профиль или выйти'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Удалить профиль'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Удалить'));
+    await tester.pumpAndSettle();
+    expect(native.deletedProfiles, ['profile']);
+    expect(backend.session?.profileId, 'second');
+    expect(backend.profiles, hasLength(1));
+    expect(find.text('Второй'), findsOneWidget);
+    expect(backend.error, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  test(
+    'failed deletion preserves backend error and restores current profile',
+    () async {
+      final failure = const api.BridgeError(
+        code: 'ProfileBusy',
+        message: 'private detail',
+        retryable: true,
+      );
+      native.deletionError = failure;
+      await backend.deleteProfile('profile');
+      expect(backend.error, failure);
+      expect(backend.session, TestApi.session);
+      expect(backend.profiles, hasLength(2));
+      expect(native.deletedProfiles, isEmpty);
+      expect(backend.busy, isFalse);
+    },
+  );
 
   testWidgets('profile menu stays available without an attached library', (
     tester,

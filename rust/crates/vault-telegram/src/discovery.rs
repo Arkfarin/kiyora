@@ -448,7 +448,7 @@ impl DiscoveryRun<'_> {
             let value = self.transport.client().read(json!({"@type":method,
                 "query":self.state.query,"type_filter":{"@type":"searchChatTypeFilterChannel"},"limit":SEARCH_LIMIT}), cancel).await?;
             let page = chat_ids(&value)?;
-            if page.len() >= SEARCH_LIMIT && !self.options.deep {
+            if page.len() >= SEARCH_LIMIT && !self.options.deep && !self.bounded {
                 self.diagnostic(None, TelegramError::IncompleteHistory);
             }
             ids.extend(page.into_iter().take(SEARCH_LIMIT));

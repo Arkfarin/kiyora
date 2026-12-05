@@ -92,6 +92,8 @@ impl ProfileStore {
                 self.clear_active_profile()?;
             }
             fs::rename(lease.directory(), &tombstone)?;
+            #[cfg(unix)]
+            File::open(self.root.join("profiles"))?.sync_all()?;
             drop(lease);
         }
         self.finish_deletion(id, secrets)
@@ -102,7 +104,10 @@ impl ProfileStore {
         secrets: &(impl SecretStore + ?Sized),
     ) -> Result<(), SecurityError> {
         let tombstone = self.root.join("profiles").join(format!("deleted-{id}"));
-        if id.is_nil() || !fs::symlink_metadata(&tombstone)?.file_type().is_dir() {
+        if id.is_nil()
+            || !fs::symlink_metadata(&tombstone)?.file_type().is_dir()
+            || self.root.join("profiles").join(id.to_string()).exists()
+        {
             return Err(SecurityError::InvalidProfile);
         }
         // Keep the durable marker until both credential removals succeed. A crash
@@ -110,6 +115,8 @@ impl ProfileStore {
         secrets.delete(&format!("{id}:tdlib-key"))?;
         secrets.delete(&format!("{id}:api-hash"))?;
         fs::remove_dir_all(&tombstone)?;
+        #[cfg(unix)]
+        File::open(self.root.join("profiles"))?.sync_all()?;
         Ok(())
     }
     pub fn resume_deletions(
@@ -192,10 +199,6 @@ impl ProfileStore {
         if id.is_nil() || fs::symlink_metadata(&dir)?.file_type().is_symlink() {
             return Err(SecurityError::InvalidProfile);
         }
-        let profile = read_profile(&dir)?;
-        if profile.profile_id != id {
-            return Err(SecurityError::InvalidProfile);
-        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -206,6 +209,12 @@ impl ProfileStore {
         let lock = options.open(dir.join("profile.lock"))?;
         lock.try_lock_exclusive()
             .map_err(|_| SecurityError::ProfileBusy)?;
+        // A concurrent removal can rename the directory before this lock is acquired.
+        // Re-read under the lock and never recreate a removed profile directory.
+        let profile = read_profile(&dir)?;
+        if profile.profile_id != id {
+            return Err(SecurityError::InvalidProfile);
+        }
         for name in ["tdlib", "files", "cache"] {
             secure_dir(&dir.join(name))?;
         }

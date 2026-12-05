@@ -27,6 +27,7 @@ class _OnboardingState extends State<Onboarding> {
   Type? _lastAuth;
   bool _editingPhone = false;
   String? _lastSession;
+  int _discoveryEpoch = 0;
   BackendController get b => widget.backend;
 
   @override
@@ -44,13 +45,12 @@ class _OnboardingState extends State<Onboarding> {
     builder: (context, _) {
       if (_lastSession != b.session?.sessionId) {
         _lastSession = b.session?.sessionId;
-        _candidates = null;
-        _attempted = false;
-        _complete = false;
+        _resetDiscovery();
         _input.clear();
       }
       if (_lastAuth != b.authorization.runtimeType) {
         _lastAuth = b.authorization.runtimeType;
+        _resetDiscovery();
         _editingPhone = false;
         _input.clear();
       }
@@ -89,7 +89,7 @@ class _OnboardingState extends State<Onboarding> {
                     child: const Text('Отменить'),
                   ),
               ],
-              if (b.error != null) ...[
+              if (b.error != null && !isSilentError(b.error)) ...[
                 const SizedBox(height: 20),
                 Semantics(
                   liveRegion: true,
@@ -113,6 +113,13 @@ class _OnboardingState extends State<Onboarding> {
     },
   );
 
+  void _resetDiscovery() {
+    _discoveryEpoch++;
+    _candidates = null;
+    _attempted = false;
+    _complete = false;
+  }
+
   Future<void> _discover({bool extended = false}) async {
     if (!mounted ||
         b.busy ||
@@ -121,7 +128,9 @@ class _OnboardingState extends State<Onboarding> {
         b.authorization is! auth.Authorization_Ready)
       return;
     final session = b.sessionId;
+    final epoch = ++_discoveryEpoch;
     setState(() {
+      _candidates = null;
       _attempted = true;
       _complete = false;
     });
@@ -131,7 +140,10 @@ class _OnboardingState extends State<Onboarding> {
         extended: extended,
         operation: op,
       );
-      if (mounted && b.session?.sessionId == session) {
+      if (mounted &&
+          epoch == _discoveryEpoch &&
+          b.session?.sessionId == session &&
+          b.authorization is auth.Authorization_Ready) {
         setState(() {
           _candidates = result.candidates;
           _complete = result.complete;
