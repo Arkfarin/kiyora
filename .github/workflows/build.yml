@@ -53,6 +53,28 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-sdk"
           test "$(git -C "$RUNNER_TEMP/flutter-sdk" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          # Flutter's included Gradle build has no pluginManagement repositories.
+          # Gradle 9.5 can otherwise search only the Plugin Portal for the
+          # kotlin-dsl transitive Kotlin 2.3.20 artifacts, missing Maven Central.
+          python3 - "$RUNNER_TEMP/flutter-sdk/packages/flutter_tools/gradle/settings.gradle.kts" <<'PY'
+          from pathlib import Path
+          import sys
+
+          settings = Path(sys.argv[1])
+          original = settings.read_text(encoding="utf-8")
+          if not original.startswith("dependencyResolutionManagement {\n"):
+              raise SystemExit("Unexpected Flutter Gradle settings; review the pinned SDK")
+          settings.write_text(
+              "pluginManagement {\n"
+              "    repositories {\n"
+              "        google()\n"
+              "        mavenCentral()\n"
+              "        gradlePluginPortal()\n"
+              "    }\n"
+              "}\n\n" + original,
+              encoding="utf-8",
+          )
+          PY
           echo "$RUNNER_TEMP/flutter-sdk/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter-sdk/bin/flutter" --version
       - name: Install pinned Rust
