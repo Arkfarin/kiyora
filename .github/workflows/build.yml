@@ -1,0 +1,215 @@
+name: Build
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+env:
+  FLUTTER_REVISION: ab2912035e160d9cad6306df307576da6128ebdb
+  RUST_VERSION: '1.99.1'
+  KIYORA_BUILD_JOBS: '2'
+  CARGO_BUILD_JOBS: '2'
+  CI: 'true'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [linux-x64, android-arm64]
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' && 'release' || 'ci' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config build-essential gperf perl curl libgtk-3-dev libasound2-dev libdbus-1-dev libssl-dev libsecret-1-dev dbus-x11 gnome-keyring xvfb xauth x11-utils openbox wmctrl
+      - name: Install pinned Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-sdk"
+          test "$(git -C "$RUNNER_TEMP/flutter-sdk" rev-parse HEAD)" = "$FLUTTER_REVISION"
+          echo "$RUNNER_TEMP/flutter-sdk/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter-sdk/bin/flutter" --version
+      - name: Install pinned Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup component add rustfmt clippy
+      - name: Cache public package downloads
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            ~/.pub-cache/hosted
+          key: packages-ubuntu24-${{ matrix.platform }}-${{ env.RUST_VERSION }}-${{ env.FLUTTER_REVISION }}-${{ hashFiles('rust/Cargo.lock', 'flutter/pubspec.lock') }}
+      - name: Cache checksummed native source archives
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: rust/target/native/*.tar.gz
+          key: native-sources-${{ hashFiles('rust/scripts/native-sources.json') }}
+      - name: Set up Java
+        if: matrix.platform == 'android-arm64'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Set up Android SDK and Gradle wrapper
+        if: matrix.platform == 'android-arm64'
+        run: |
+          sdkmanager --install 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          rustup target add aarch64-linux-android
+          flutter precache --android
+          wrapper="$RUNNER_TEMP/flutter-sdk/bin/cache/artifacts/gradle_wrapper"
+          install -m 755 "$wrapper/gradlew" flutter/android/gradlew
+          install -m 644 "$wrapper/gradle/wrapper/gradle-wrapper.jar" flutter/android/gradle/wrapper/gradle-wrapper.jar
+          printf '\ndistributionSha256Sum=a3c4ba4aca8f0075688b9c5b18939fd28e8cb4357c227da5c1d9f3834379143985\n' >> flutter/android/gradle/wrapper/gradle-wrapper.properties
+      - name: Flutter analysis and tests
+        if: matrix.platform == 'linux-x64'
+        working-directory: flutter
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+      - name: Rust and packaging tests
+        if: matrix.platform == 'linux-x64'
+        run: |
+          (cd rust && cargo fmt --all --check)
+          (cd rust && cargo clippy --workspace --all-targets --locked)
+          (cd rust && cargo test --workspace --locked)
+          python3 -m unittest discover -s flutter/tool -p test_android_package.py
+          python3 flutter/tool/test_build_config.py
+      - name: Validate generated Flutter/Rust bridge bindings
+        if: matrix.platform == 'linux-x64'
+        run: |
+          cargo install flutter_rust_bridge_codegen --version 2.13.0 --locked
+          cargo install cargo-expand --version 1.0.127 --locked
+          (cd flutter && flutter_rust_bridge_codegen generate)
+          (cd flutter && dart format lib/core/bridge/generated)
+          rustfmt --edition 2024 rust/crates/kiyora-flutter-bridge/src/frb_generated.rs
+          git diff --exit-code -- flutter/lib/core/bridge/generated flutter/pubspec.lock rust/crates/kiyora-flutter-bridge/src/frb_generated.rs rust/Cargo.lock
+          test -z "$(git ls-files --others --exclude-standard -- flutter/lib/core/bridge/generated)"
+      - name: Prepare native build configuration
+        env:
+          RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' }}
+          TELEGRAM_JSON: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.KIYORA_TELEGRAM_CONFIG_JSON || '' }}
+        run: |
+          umask 077
+          config="$RUNNER_TEMP/kiyora-telegram.json"
+          if [[ "$RELEASE_BUILD" == true ]]; then
+            test -n "$TELEGRAM_JSON" || { echo 'Missing release Telegram configuration' >&2; exit 1; }
+            printf '%s' "$TELEGRAM_JSON" > "$config"
+          else
+            printf '%s\n' '{"api_id":1,"api_hash":"00000000000000000000000000000000"}' > "$config"
+          fi
+          echo "KIYORA_TELEGRAM_CONFIG=$config" >> "$GITHUB_ENV"
+      - name: Validate version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          app_version=$(awk '/^version: / {print $2; exit}' flutter/pubspec.yaml)
+          test "$RELEASE_TAG" = "v${app_version%%+*}" || {
+            echo "Tag $RELEASE_TAG does not match pubspec version ${app_version%%+*}" >&2
+            exit 1
+          }
+      - name: Prepare Android signing
+        if: matrix.platform == 'android-arm64' && startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+        env:
+          KEYSTORE_B64: ${{ secrets.KIYORA_ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_PROPERTIES_B64: ${{ secrets.KIYORA_ANDROID_SIGNING_PROPERTIES_BASE64 }}
+        run: |
+          umask 077
+          test -n "$KEYSTORE_B64" && test -n "$SIGNING_PROPERTIES_B64" || { echo 'Missing Android signing secrets' >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/kiyora-signing"
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/kiyora-signing/release.p12"
+          printf '%s' "$SIGNING_PROPERTIES_B64" | base64 --decode > "$RUNNER_TEMP/kiyora-signing/keystore.properties"
+          echo "KIYORA_ANDROID_SIGNING_PROPERTIES=$RUNNER_TEMP/kiyora-signing/keystore.properties" >> "$GITHUB_ENV"
+      - name: Build and verify Android
+        if: matrix.platform == 'android-arm64'
+        env:
+          KIYORA_ANDROID_ABIS: arm64-v8a
+          RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' }}
+        run: |
+          mkdir -p dist
+          if [[ "$RELEASE_BUILD" == true ]]; then
+            bash flutter/tool/package_android.sh
+            jarsigner -verify flutter/build/app/outputs/bundle/release/app-release.aab | tee "$RUNNER_TEMP/aab-signature.txt"
+            grep -Fx 'jar verified.' "$RUNNER_TEMP/aab-signature.txt"
+            cp flutter/build/app/outputs/flutter-apk/app-release.apk dist/kiyora-android-arm64.apk
+            cp flutter/build/app/outputs/bundle/release/app-release.aab dist/kiyora-android-arm64.aab
+          else
+            bash flutter/tool/package_android.sh --profile
+            cp flutter/build/app/outputs/flutter-apk/app-profile.apk dist/kiyora-android-arm64-ci-profile.apk
+          fi
+      - name: Build and verify Linux
+        if: matrix.platform == 'linux-x64'
+        env:
+          RELEASE_BUILD: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request' }}
+        run: |
+          python3 flutter/tool/package_desktop.py
+          archive=flutter/build/packages/kiyora-flutter-linux-x64-release.tar.gz
+          python3 flutter/tool/verify_linux_package.py "$archive"
+          xvfb-run -a -s '-screen 0 1280x800x24' python3 flutter/tool/smoke_linux_ci.py "$archive"
+          mkdir -p dist
+          if [[ "$RELEASE_BUILD" == true ]]; then
+            cp "$archive" dist/kiyora-linux-x64.tar.gz
+          else
+            cp "$archive" dist/kiyora-linux-x64-ci.tar.gz
+          fi
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: sha256sum kiyora-* > SHA256SUMS
+      - name: Upload verified artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kiyora-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Remove private build configuration
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/kiyora-telegram.json"
+          rm -rf "$RUNNER_TEMP/kiyora-signing"
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: kiyora-*
+          path: incoming
+      - name: Verify artifacts and create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          for platform in linux-x64 android-arm64; do
+            (cd "incoming/kiyora-$platform" && sha256sum --check SHA256SUMS)
+          done
+          cp incoming/kiyora-linux-x64/kiyora-linux-x64.tar.gz dist/
+          cp incoming/kiyora-android-arm64/kiyora-android-arm64.{apk,aab} dist/
+          (cd dist && sha256sum kiyora-* > SHA256SUMS)
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes dist/*
