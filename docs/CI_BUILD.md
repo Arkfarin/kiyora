@@ -21,14 +21,37 @@ lifecycle test and runs an X11 launch/close smoke using Xvfb and Openbox.
 Linux also checks `cargo fmt`, `cargo clippy` and regenerates bridge bindings
 with the pinned code generator. Generated Dart/Rust is formatted consistently
 before comparison, and the build fails when the result differs from Git.
-Android packages ARM64 only and checks native libraries, ELF/ZIP alignment
+By default Android packages ARM64 only and checks native libraries, ELF/ZIP alignment
 and the APK signature. The profile APK is for test use; it uses debug signing.
 The Linux CI tar and profile APK contain deliberately synthetic Telegram
 application credentials; they are not production distributions.
 
-Download platform artifacts and SHA256SUMS from the workflow run. Artifacts
+Download versioned platform artifacts and SHA256SUMS from the workflow run.
+Artifact names include the full pubspec version (for example,
+`kiyora-0.1.0+1-android-arm64`), and CI package filenames include that version,
+platform and architecture. Artifacts
 are retained for 14 days. Superseded branch/PR runs are cancelled; tagged runs
 are not cancelled.
+
+### Optional Android emulator APK
+
+In Actions → Build → Run workflow, choose a branch and enable
+`android_x86_64` (disabled by default). Alternatively:
+
+```sh
+gh workflow run build.yml --ref master -f android_x86_64=true
+```
+
+This adds a third matrix job, `android-x86_64`, with the Rust
+`x86_64-linux-android` target. It builds and verifies a profile APK with the
+same packaging script, SDK and native dependency checks as ARM64. Download
+the `kiyora-0.1.0+1-android-x86_64` Actions artifact containing
+`kiyora-0.1.0+1-android-x86_64-ci-profile.apk` and its own `SHA256SUMS`
+(using the actual pubspec version).
+It uses synthetic Telegram credentials and development signing; no emulator
+runtime test is performed. The default branch/PR builds and tagged releases
+retain their two-platform matrix. Even manual dispatch on a tag cannot add
+the emulator APK to a release.
 
 ## Release configuration (repository administrators)
 
@@ -57,9 +80,9 @@ against `pubspec.yaml`. Both platforms must pass before the separate release
 job (the only job with contents:write) checks checksums and
 creates a GitHub Release. Assets are:
 
-- kiyora-linux-x64.tar.gz
-- kiyora-android-arm64.apk
-- kiyora-android-arm64.aab
+- kiyora-v0.1.0-linux-x64.tar.gz
+- kiyora-v0.1.0-android-arm64.apk
+- kiyora-v0.1.0-android-arm64.aab
 - SHA256SUMS
 
 A missing secret or invalid signature fails the tag build. The release job
