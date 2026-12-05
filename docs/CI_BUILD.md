@@ -4,6 +4,9 @@ The Build workflow runs on pushes to master, pull requests targeting master,
 manual dispatch and v* tags. Both jobs use Ubuntu 24.04 x86_64, Flutter 3.50.0
 at the reviewed SDK revision, Rust 1.99.1 and locked application dependencies.
 Android uses JDK 21, SDK 36, NDK 28.2.13676358 and Gradle 9.5.0.
+The pinned setup-android action installs command-line tools build 15859902,
+accepts SDK licenses and sets the SDK environment and PATH explicitly, so the
+build does not depend on Android tools preinstalled on the runner.
 Native source archives are cached by their pinned manifest and rehashed by the
 existing preparation scripts. Package download caches are keyed by toolchains
 and lockfiles; no compiled Rust artifacts, signing files, private JSON, or
