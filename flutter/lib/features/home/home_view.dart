@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
+import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/widgets/artwork.dart';
@@ -80,7 +81,7 @@ class _HomeViewState extends State<HomeView> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(snapshot.error.toString()),
+                Text(userErrorMessage(snapshot.error)),
                 TextButton(
                   onPressed: _refresh,
                   child: const Text('Повторить загрузку'),

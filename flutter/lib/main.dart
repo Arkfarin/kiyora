@@ -13,6 +13,8 @@ import 'core/bridge/generated/api.dart' as api;
 import 'core/bridge/generated/api/auth.dart' as auth;
 import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
+import 'core/notifications/diagnostics.dart';
+import 'core/notifications/user_error.dart';
 import 'core/performance/frame_monitor.dart';
 import 'core/theme/kiyora_theme.dart';
 import 'core/widgets/selected_builder.dart';
@@ -204,6 +206,9 @@ class _KiyoraAppState extends State<KiyoraApp> {
         _preferences = UiPreferencesStore.linux();
       }
       await _preferences!.load();
+      await KiyoraDiagnostics.instance.configure(
+        File('${_preferences!.file.parent.path}/diagnostics.jsonl'),
+      );
       _theme = ThemeMode.values.byName(_preferences!.value.theme);
     } catch (_) {
       _reportPreferencesError('Не удалось восстановить настройки интерфейса.');
@@ -278,6 +283,22 @@ class _KiyoraAppState extends State<KiyoraApp> {
     theme: kiyoraTheme(Brightness.light),
     darkTheme: kiyoraTheme(Brightness.dark),
     themeMode: _theme,
+    builder: (context, child) {
+      final theme = Theme.of(context);
+      final dark = theme.brightness == Brightness.dark;
+      return AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle(
+          statusBarColor: theme.scaffoldBackgroundColor,
+          statusBarIconBrightness: dark ? Brightness.light : Brightness.dark,
+          statusBarBrightness: theme.brightness,
+          systemNavigationBarColor: theme.scaffoldBackgroundColor,
+          systemNavigationBarIconBrightness: dark
+              ? Brightness.light
+              : Brightness.dark,
+        ),
+        child: child ?? const SizedBox.shrink(),
+      );
+    },
     home: _loading
         ? const Scaffold(body: Center(child: CircularProgressIndicator()))
         : _startupError != null
@@ -299,7 +320,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
                           ),
                         ),
                         const SizedBox(height: 16),
-                        SelectableText(_startupError.toString()),
+                        Text(userErrorMessage(_startupError)),
                         const SizedBox(height: 24),
                         FilledButton(
                           onPressed: _initialize,

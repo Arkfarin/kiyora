@@ -4,6 +4,7 @@ import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
+import '../../core/notifications/user_error.dart';
 import '../../core/state/backend_controller.dart';
 import '../library/track_actions.dart';
 import 'import_selection.dart';
@@ -143,7 +144,7 @@ class _ImportViewState extends State<ImportView> {
                     'Выберите файлы. Загрузка продолжится, пока приложение открыто; состояние операций сохраняет KIYORA.',
                   ),
                   const SizedBox(height: 16),
-                  if (b.error != null) Text(b.error.toString()),
+                  if (b.error != null) Text(userErrorMessage(b.error)),
                   if (_selection.saveError != null) ...[
                     const Text(
                       'Не удалось сохранить черновики на диске. Не закрывайте приложение до повторного сохранения.',
@@ -325,7 +326,8 @@ class _ImportViewState extends State<ImportView> {
                 ? null
                 : (job.completed.toDouble() / job.total.toDouble()).clamp(0, 1),
           ),
-        if (job.error != null) ListTile(title: Text(job.error!.message)),
+        if (job.error != null)
+          ListTile(title: Text(userErrorMessage(job.error))),
         _JobFiles(
           files: job.files,
           buildFile: (file, index) => ListTile(
@@ -338,7 +340,7 @@ class _ImportViewState extends State<ImportView> {
             ),
             title: Text(_fileTitle(file, index, draftTitles)),
             subtitle: Text(
-              file.error?.message ??
+              (file.error == null ? null : userErrorMessage(file.error)) ??
                   (file.review != null
                       ? 'Возможный дубликат. Выберите тот же файл снова и откройте редактор (значок карандаша), чтобы подтвердить импорт.'
                       : file.command != null

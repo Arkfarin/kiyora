@@ -6,9 +6,11 @@ import 'package:flutter/services.dart';
 
 import '../core/bridge/generated/api/edits.dart' as edits;
 import '../core/routing/navigation.dart';
+import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/theme/kiyora_theme.dart';
 import '../core/widgets/artwork.dart';
+import '../core/widgets/kiyora_brand.dart';
 import '../features/home/home_view.dart';
 import '../features/imports/import_view.dart';
 import '../features/imports/import_selection.dart';
@@ -59,6 +61,7 @@ class _MusicShellState extends State<MusicShell> {
   final _navigation = _ShellNavigation();
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
+  final _notices = KiyoraNoticePresenter();
   final _storage = PageStorageBucket();
   double _leftWidth = 280;
   double _rightWidth = 320;
@@ -87,8 +90,11 @@ class _MusicShellState extends State<MusicShell> {
   void _command() {
     final command = b.commandResults.value;
     if (command == null || !mounted) return;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(commandMessage(command))));
+    _notices.show(
+      context,
+      code: 'command.${command.state}',
+      message: commandMessage(command),
+    );
     if (command.state == edits.CommandState.applied) b.libraryRevision.value++;
   }
 
@@ -96,12 +102,7 @@ class _MusicShellState extends State<MusicShell> {
   void _error() {
     if (b.error == null || identical(b.error, _lastError) || !mounted) return;
     _lastError = b.error;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(b.error.toString()),
-        action: SnackBarAction(label: 'Закрыть', onPressed: b.clearError),
-      ),
-    );
+    _notices.showError(context, b.error!);
   }
 
   @override
@@ -140,6 +141,7 @@ class _MusicShellState extends State<MusicShell> {
   @override
   void dispose() {
     _searchDelay?.cancel();
+    _notices.dispose();
     b.commandResults.removeListener(_command);
     b.removeListener(_error);
     _navigation.removeListener(_rememberMobileTab);
@@ -366,15 +368,17 @@ class _MusicShellState extends State<MusicShell> {
       Destination.library,
     ][index];
     if (_navigation.current.destination == destination) {
-      if (destination == Destination.search) _searchFocus.requestFocus();
+      if (destination == Destination.search && focusSearch) {
+        _searchFocus.requestFocus();
+      }
       return;
     }
+    _searchFocus.unfocus();
     // Root tabs replace the previous tab's history. Android Back then returns
     // to Home, while detail pages keep their normal local history.
     _navigation.reset();
     if (destination != Destination.home) _go(destination);
-    if (destination == Destination.search &&
-        (focusSearch || (_search.text.isEmpty && _searchHistory.isEmpty))) {
+    if (destination == Destination.search && focusSearch) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _navigation.current.destination == Destination.search) {
           _searchFocus.requestFocus();
@@ -528,12 +532,17 @@ class _MusicShellState extends State<MusicShell> {
         child: _content(location, mobile: mobile),
       );
       return PopScope(
-        canPop: !_navigation.canBack,
+        canPop: !_navigation.canBack && !keyboard,
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop) _navigation.back();
+          if (didPop) return;
+          if (keyboard) {
+            _searchFocus.unfocus();
+          } else {
+            _navigation.back();
+          }
         },
         child: Focus(
-          autofocus: true,
+          autofocus: !mobile,
           onKeyEvent: (node, event) {
             if (event is! KeyDownEvent) return KeyEventResult.ignored;
             if (HardwareKeyboard.instance.isControlPressed &&
@@ -573,10 +582,12 @@ class _MusicShellState extends State<MusicShell> {
                     leading: !mobileRoot && _navigation.canBack
                         ? BackButton(onPressed: _navigation.back)
                         : null,
-                    title: Text(
-                      _mobileTitle(location),
-                      style: const TextStyle(fontWeight: FontWeight.w800),
-                    ),
+                    title: location.destination == Destination.home
+                        ? const KiyoraBrand(size: 30)
+                        : Text(
+                            _mobileTitle(location),
+                            style: const TextStyle(fontWeight: FontWeight.w800),
+                          ),
                     bottom: location.destination == Destination.search
                         ? PreferredSize(
                             preferredSize: const Size.fromHeight(68),
@@ -644,14 +655,8 @@ class _MusicShellState extends State<MusicShell> {
                               children: [
                                 if (width >= 900)
                                   const SizedBox(
-                                    width: 130,
-                                    child: Text(
-                                      'KIYORA',
-                                      style: TextStyle(
-                                        fontSize: 24,
-                                        fontWeight: FontWeight.w900,
-                                      ),
-                                    ),
+                                    width: 140,
+                                    child: KiyoraBrand(size: 34),
                                   ),
                                 IconButton(
                                   tooltip: 'Назад',

@@ -237,7 +237,8 @@ void main() {
     expect(native.operation.cancelled, isTrue);
     native.pending!.complete();
     await tester.pumpAndSettle();
-    expect(find.textContaining('commit reply lost'), findsOneWidget);
+    expect(find.text('Не удалось выполнить действие'), findsOneWidget);
+    expect(find.textContaining('commit reply lost'), findsNothing);
     expect(selection.drafts.single.locked, isTrue);
     expect(find.text('Импорт подтверждён'), findsNothing);
     native.failCommit = false;

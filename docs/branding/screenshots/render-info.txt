@@ -1,0 +1,3 @@
+Flutter host widget render; Android target override; 390x844 logical px, 2x PNG capture, 24px simulated top/bottom safe areas; dark theme.
+Explicit mock profile, library, playback and synthetic covers; no device, emulator, Telegram or actual audio. Font: /usr/share/fonts/noto/NotoSans-Regular.ttf.
+Icons: bundled MaterialIcons font. Status/navigation safe areas are simulated, no OS system UI.

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
+import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
@@ -567,7 +568,7 @@ class _LibraryViewState extends State<LibraryView> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(_page.error.toString()),
+                          Text(userErrorMessage(_page.error)),
                           TextButton(
                             onPressed: _page.reset,
                             child: const Text('Повторить загрузку'),

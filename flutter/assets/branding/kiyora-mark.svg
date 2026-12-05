@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" role="img" aria-label="Kiyora Midnight Blue">
+  <rect width="108" height="108" rx="25" fill="#080D18"/>
+  <path d="M35 32v44" stroke="#F1F5FF" stroke-width="11" stroke-linecap="round"/>
+  <path d="M72 33 52 52a4 4 0 0 0 0 6l20 19" fill="none" stroke="#3B82F6" stroke-width="11" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="77" cy="27" r="4" fill="#82B1FF"/>
+</svg>

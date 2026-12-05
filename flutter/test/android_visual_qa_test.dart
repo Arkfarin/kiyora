@@ -315,6 +315,11 @@ void main() {
             primaryTextTheme: baseTheme.primaryTextTheme.apply(
               fontFamily: 'QA Sans',
             ),
+            chipTheme: baseTheme.chipTheme.copyWith(
+              labelStyle: baseTheme.chipTheme.labelStyle?.copyWith(
+                fontFamily: 'QA Sans',
+              ),
+            ),
           )
         : baseTheme;
     await tester.pumpWidget(

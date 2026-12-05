@@ -1,12 +1,14 @@
 <div align="center">
 
+<img src="flutter/assets/branding/kiyora-mark.svg" width="104" height="104" alt="Kiyora Midnight Blue icon" />
+
 # KIYORA
 
 **Your music. Your library. Your control.**
 
 A personal music player and library built around Telegram-backed storage.
 
-![Status](https://img.shields.io/badge/STATUS-UNDER_ACTIVE_DEVELOPMENT-e5484d?style=for-the-badge)
+![Status](https://img.shields.io/badge/STATUS-UNDER_ACTIVE_DEVELOPMENT-3B82F6?style=for-the-badge)
 ![Flutter](https://img.shields.io/badge/Flutter-02569B?style=for-the-badge&logo=flutter&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white)
 
@@ -30,6 +32,12 @@ A personal music player and library built around Telegram-backed storage.
 The goal is a clean, responsive listening experience backed by a native Rust engine — with control over your library, playlists, metadata, and locally cached music.
 
 Kiyora is being built with **Flutter** for the interface and **Rust** for core functionality.
+
+### Midnight Blue design
+
+The interface uses a unified dark navy palette (`#080D18`, `#101827`, `#19263B`) with focused blue accents (`#3B82F6`). Its light appearance uses the same identity. Shared theme, shape and interaction tokens live in [`kiyora_theme.dart`](flutter/lib/core/theme/kiyora_theme.dart). Album art is displayed in its original colours. The same Kiyora sound-mark is used by the application, Android adaptive icon and desktop branding.
+
+[View the Android-sized Midnight Blue interface screenshots](docs/branding/README.md) (Flutter widget fixtures, not device captures).
 
 ## Who Builds It and Why
 
@@ -82,6 +90,7 @@ For technical context, see the [Flutter migration notes](docs/FLUTTER_LINUX_MIGR
 The [performance architecture and verification report (2026-12-05)](docs/PERFORMANCE_ARCHITECTURE_2026-12-05.md) documents benchmark methodology, database/audio/UI changes, unverified performance budgets, and reproducible Linux/Android acceptance steps.
 
 For Android prerequisites, APK/AAB packaging and the device verification checklist, see [Android build and testing](docs/ANDROID_BUILD_AND_TESTING.md).
+For automatically tested Android/Linux packages, artifact downloads and the required release signing secrets, see [GitHub Actions build guide](docs/CI_BUILD.md).
 For actual Android 15 emulator installation results, screenshots, and remaining acceptance items, see [Android emulator QA (2026-11-29)](docs/ANDROID_EMULATOR_QA_2026-11-29.md).
 
 **No stable binaries or one-command setup are promised at this stage.**

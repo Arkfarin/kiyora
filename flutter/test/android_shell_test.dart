@@ -141,6 +141,40 @@ Finder _tab(String label) =>
     find.descendant(of: find.byType(NavigationBar), matching: find.text(label));
 
 void main() {
+  testWidgets('Android search opens without IME until the field is tapped', (
+    tester,
+  ) async {
+    await _mount(tester, const Size(390, 844));
+    final search = find.byKey(const ValueKey('mobile-global-search'));
+
+    await tester.tap(_tab('Поиск'));
+    await tester.pumpAndSettle();
+    expect(search, findsOneWidget);
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+
+    // Re-selecting the active tab must also leave the keyboard closed.
+    await tester.tap(_tab('Поиск'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+
+    await tester.tap(search);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isTrue);
+    expect(tester.testTextInput.isVisible, isTrue);
+
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isFalse);
+    await tester.tap(_tab('Медиатека'));
+    await tester.pumpAndSettle();
+    await tester.tap(_tab('Поиск'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isFalse);
+    expect(tester.testTextInput.isVisible, isFalse);
+  });
+
   testWidgets('Android home and search play actual library track IDs', (
     tester,
   ) async {

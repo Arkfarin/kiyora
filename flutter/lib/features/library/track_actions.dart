@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
+import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
@@ -441,7 +442,7 @@ class _MetadataEditorState extends State<_MetadataEditor> {
     if (mounted)
       setState(() {
         _saving = false;
-        _outcome ??= b.error?.toString();
+        _outcome ??= b.error == null ? null : userErrorMessage(b.error);
       });
   }
 
@@ -470,7 +471,7 @@ class _MetadataEditorState extends State<_MetadataEditor> {
     if (mounted)
       setState(() {
         _saving = false;
-        if (b.error != null) _outcome = b.error.toString();
+        if (b.error != null) _outcome = userErrorMessage(b.error);
       });
   }
 }
