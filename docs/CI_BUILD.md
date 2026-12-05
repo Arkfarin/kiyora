@@ -69,6 +69,26 @@ of secrets. Add these environment secrets to `release`:
 Use the existing release signing key for update compatibility. Encode files
 locally with `base64 -w0 FILE` and paste directly into GitHub environment secrets.
 Do not put credential values in Git, shell history, or workflow arguments.
+
+For this repository, prepare the three secrets in a **git-ignored local file**:
+
+```sh
+cp docs/release-secrets.env.example release-secrets.env
+chmod 600 release-secrets.env
+# Edit release-secrets.env with real values; never commit or upload this file.
+base64 -w0 /path/to/existing/release.p12 # copy into KEYSTORE_BASE64 entry
+base64 -w0 /path/to/existing/keystore.properties # copy into SIGNING_PROPERTIES_BASE64 entry
+python3 scripts/configure_release_secrets.py --check-only
+python3 scripts/configure_release_secrets.py
+```
+
+The script validates the JSON, Base64 data and required signing property names,
+then installs the values as **GitHub Environment secrets** in `release` (not `ci`).
+It never prints the values. The release environment must exist and allow the
+`v*` tags used by the build workflow; CI on `master` uses the `ci` environment
+with synthetic credentials and does not need these private values. A missing
+key must be supplied by the maintainer: never generate a replacement key for
+an existing Android application without planning signing-key migration.
 Build jobs restore private files outside the checkout with mode 0600 and delete
 them after completion. The Telegram API credentials are embedded in distributed
 native binaries by design and can be recovered by recipients; never supply

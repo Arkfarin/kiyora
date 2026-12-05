@@ -8,6 +8,7 @@ logs
 *.keystore
 *.p12
 keystore.properties
+/release-secrets.env
 
 # Editor directories and files
 .vscode/*
