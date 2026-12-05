@@ -71,6 +71,7 @@ pub struct SyncEngine<T: Telegram> {
     progress: broadcast::Sender<crate::OperationProgress>,
     pub(crate) transport: T,
     pub(crate) db: Arc<Mutex<Database>>,
+    pub(crate) readers: Option<Arc<crate::reader::ReadPool>>,
     pub(crate) binding: Binding,
     pub(crate) device_id: String,
     updates: broadcast::Receiver<Update>,
@@ -97,6 +98,7 @@ impl<T: Telegram> SyncEngine<T> {
             progress,
             transport,
             db: projection.db,
+            readers: projection.readers,
             binding,
             device_id,
             updates,
@@ -109,6 +111,7 @@ impl<T: Telegram> SyncEngine<T> {
     pub fn reader(&self) -> crate::ProjectionReader {
         crate::ProjectionReader {
             db: self.db.clone(),
+            readers: self.readers.clone(),
             binding: self.binding,
         }
     }

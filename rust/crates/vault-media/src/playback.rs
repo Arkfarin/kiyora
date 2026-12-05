@@ -50,6 +50,17 @@ pub enum PlaybackState {
     },
 }
 
+fn state_track_id(state: &PlaybackState) -> Option<Uuid> {
+    match state {
+        PlaybackState::Idle => None,
+        PlaybackState::Ended { track_id, .. }
+        | PlaybackState::Buffering { track_id, .. }
+        | PlaybackState::Playing { track_id, .. }
+        | PlaybackState::Paused { track_id, .. } => Some(*track_id),
+        PlaybackState::Failed { track_id, .. } => *track_id,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlaybackMetadata {
@@ -79,6 +90,41 @@ pub trait PlatformPlaybackSession: Send {
     /// Optional bounded thumbnail; callers fence late completion by track.
     fn artwork(&mut self, _track_id: Uuid, _bytes: &[u8]) -> Result<(), PlaybackError> {
         Ok(())
+    }
+}
+
+fn connect_optional_platform(
+    platform: Option<Arc<dyn PlaybackPlatform>>,
+    controls: PlaybackControls,
+) -> Option<Box<dyn PlatformPlaybackSession>> {
+    match platform
+        .map(|platform| platform.connect(controls))
+        .transpose()
+    {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(?error, "native media session unavailable");
+            None
+        }
+    }
+}
+
+/// A broken system media session is disabled, never promoted to an audio
+/// playback failure. The caller remains responsible for its actual audio I/O.
+fn optional_native_call(
+    platform: &mut Option<Box<dyn PlatformPlaybackSession>>,
+    operation: impl FnOnce(&mut dyn PlatformPlaybackSession) -> Result<(), PlaybackError>,
+) -> bool {
+    let failed = platform
+        .as_mut()
+        .is_some_and(|native| operation(native.as_mut()).is_err());
+    if failed {
+        if let Some(mut native) = platform.take() {
+            native.stop();
+        }
+        false
+    } else {
+        true
     }
 }
 
@@ -230,16 +276,9 @@ impl PlaybackEngine {
         let worker = std::thread::Builder::new()
             .name("kiyora-audio".into())
             .spawn(move || {
-                let mut platform = match platform
-                    .map(|platform| platform.connect(controls))
-                    .transpose()
-                {
-                    Ok(platform) => platform,
-                    Err(_) => {
-                        let _ = ready_tx.send(false);
-                        return;
-                    }
-                };
+                // A media session is optional. Its failure must never make
+                // an otherwise usable local audio device unavailable.
+                let mut platform = connect_optional_platform(platform, controls);
                 let device_failed = Arc::new(AtomicBool::new(false));
                 let mut stream = match open_output(device_failed.clone()) {
                     Ok(stream) => Some(stream),
@@ -257,6 +296,9 @@ impl PlaybackEngine {
                 let mut active: Option<(Uuid, PcmController, u64, Uuid)> = None;
                 let mut paused = false;
                 let mut volume = 1.0f32;
+                let mut reported_underruns = 0u64;
+                let mut native_state: Option<PlaybackState> = None;
+                let mut native_updated = std::time::Instant::now();
                 while !closed.load(Ordering::Acquire) {
                     match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                         Ok(Command::Play {
@@ -286,16 +328,10 @@ impl PlaybackEngine {
                                 });
                                 continue;
                             };
-                            if let Some(native) = &mut platform
-                                && native.prepare(&metadata).is_err()
-                            {
-                                native.stop();
-                                state_tx.send_replace(PlaybackState::Failed {
-                                    track_id: Some(track),
-                                    code: "NATIVE_PLAYBACK_UNAVAILABLE".into(),
-                                });
-                                continue;
+                            if !optional_native_call(&mut platform, |native| native.prepare(&metadata)) {
+                                tracing::warn!(track_id = %track, "native media session preparation failed");
                             }
+                            native_state = None;
                             if closed.load(Ordering::Acquire) {
                                 break;
                             }
@@ -307,6 +343,7 @@ impl PlaybackEngine {
                                     next.play();
                                     sink = Some(next);
                                     active = Some((track, controller, duration_ms, playback_id));
+                                    reported_underruns = 0;
                                     paused = false;
                                 }
                                 Err(_) => {
@@ -325,22 +362,15 @@ impl PlaybackEngine {
                             if let Some(current) = &sink {
                                 current.pause();
                                 paused = true;
-                                if let Some(native) = &mut platform {
-                                    // Audio is already paused even if the OS bridge fails.
-                                    if native.pause().is_err() {
-                                        native.stop();
-                                    }
+                                if !optional_native_call(&mut platform, |native| native.pause()) {
+                                    tracing::warn!("native media session pause failed");
                                 }
                             }
                         }
                         Ok(Command::Resume) => {
                             if let Some(current) = &sink {
-                                if let Some(native) = &mut platform
-                                    && native.resume().is_err()
-                                {
-                                    current.pause();
-                                    paused = true;
-                                    continue;
+                                if !optional_native_call(&mut platform, |native| native.resume()) {
+                                    tracing::warn!("native media session resume failed");
                                 }
                                 current.play();
                                 paused = false;
@@ -413,6 +443,17 @@ impl PlaybackEngine {
                     if let (Some(current), Some((track, controller, duration_ms, playback_id))) =
                         (&sink, &active)
                     {
+                        let starvation = controller.underruns();
+                        if starvation > reported_underruns {
+                            // Only the independent audio-control worker logs.
+                            // The device callback merely increments a counter.
+                            tracing::warn!(
+                                track_id = %track,
+                                underruns = starvation,
+                                "PCM playback starved"
+                            );
+                            reported_underruns = starvation;
+                        }
                         let position_ms = controller.position_ms();
                         if let Some(code) = controller.failure() {
                             let track_id = *track;
@@ -452,21 +493,20 @@ impl PlaybackEngine {
                                 duration_ms: *duration_ms,
                             }
                         };
-                        if let Some(native) = &mut platform
-                            && native.update(&value).is_err()
-                        {
-                            let track_id = *track;
-                            current.stop();
-                            sink = None;
-                            active = None;
-                            native.stop();
-                            state_tx.send_replace(PlaybackState::Failed {
-                                track_id: Some(track_id),
-                                code: "NATIVE_PLAYBACK_UNAVAILABLE".into(),
-                            });
-                            continue;
+                        let must_publish_native = native_state.as_ref().is_none_or(|previous| {
+                            std::mem::discriminant(previous) != std::mem::discriminant(&value)
+                                || state_track_id(previous) != state_track_id(&value)
+                        }) || native_updated.elapsed() >= std::time::Duration::from_secs(1);
+                        if must_publish_native {
+                            if !optional_native_call(&mut platform, |native| native.update(&value)) {
+                                tracing::warn!(track_id = %track, "native media session update failed");
+                            }
+                            native_state = Some(value.clone());
+                            native_updated = std::time::Instant::now();
                         }
-                        state_tx.send_replace(value);
+                        if *state_tx.borrow() != value {
+                            state_tx.send_replace(value);
+                        }
                         if current.empty() {
                             sink = None;
                             active = None;
@@ -665,6 +705,75 @@ pub fn decode_all(path: &Path) -> Result<(u64, u64), PlaybackError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn optional_native_failures_disable_only_system_integration() {
+        struct FailedConnect(Arc<AtomicUsize>);
+        impl PlaybackPlatform for FailedConnect {
+            fn connect(
+                &self,
+                _: PlaybackControls,
+            ) -> Result<Box<dyn PlatformPlaybackSession>, PlaybackError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(PlaybackError::DeviceUnavailable)
+            }
+        }
+        struct FailedNative(Arc<AtomicUsize>);
+        impl PlatformPlaybackSession for FailedNative {
+            fn prepare(&mut self, _: &PlaybackMetadata) -> Result<(), PlaybackError> {
+                Err(PlaybackError::DeviceUnavailable)
+            }
+            fn pause(&mut self) -> Result<(), PlaybackError> {
+                Err(PlaybackError::DeviceUnavailable)
+            }
+            fn resume(&mut self) -> Result<(), PlaybackError> {
+                Err(PlaybackError::DeviceUnavailable)
+            }
+            fn update(&mut self, _: &PlaybackState) -> Result<(), PlaybackError> {
+                Err(PlaybackError::DeviceUnavailable)
+            }
+            fn stop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let called = Arc::new(AtomicUsize::new(0));
+        let (commands, _) = std::sync::mpsc::sync_channel(1);
+        let (navigation, _) = tokio::sync::mpsc::channel(1);
+        let controls = PlaybackControls {
+            navigation: Arc::new(Mutex::new(navigation)),
+            commands,
+            managed_stop: false,
+        };
+        assert!(
+            connect_optional_platform(Some(Arc::new(FailedConnect(called.clone()))), controls,)
+                .is_none()
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+
+        let metadata = PlaybackMetadata {
+            track_id: Uuid::nil(),
+            title: String::new(),
+            performer: String::new(),
+            duration_ms: 1,
+        };
+        for operation in 0..4 {
+            let mut native: Option<Box<dyn PlatformPlaybackSession>> =
+                Some(Box::new(FailedNative(called.clone())));
+            let succeeded = match operation {
+                0 => optional_native_call(&mut native, |p| p.prepare(&metadata)),
+                1 => optional_native_call(&mut native, |p| p.pause()),
+                2 => optional_native_call(&mut native, |p| p.resume()),
+                _ => optional_native_call(&mut native, |p| p.update(&PlaybackState::Idle)),
+            };
+            assert!(!succeeded);
+            assert!(native.is_none());
+            // A missing registration is harmless for future native updates.
+            assert!(optional_native_call(&mut native, |p| p.pause()));
+        }
+        assert_eq!(called.load(Ordering::SeqCst), 5);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

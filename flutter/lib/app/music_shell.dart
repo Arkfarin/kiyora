@@ -561,7 +561,7 @@ class _MusicShellState extends State<MusicShell> {
                 null)
               return KeyEventResult.ignored;
             if (event.logicalKey == LogicalKeyboardKey.space) {
-              if (!b.busy) b.togglePlayback();
+              b.togglePlayback();
               return KeyEventResult.handled;
             }
             return KeyEventResult.ignored;

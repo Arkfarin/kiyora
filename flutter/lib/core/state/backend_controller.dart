@@ -26,6 +26,7 @@ class BackendController extends ChangeNotifier {
   final playback = ValueNotifier<api.Playback>(const api.Playback.idle());
   final queue = ValueNotifier<api.Queue?>(null);
   final currentTrack = ValueNotifier<content.TrackDetail?>(null);
+  final syncRunning = ValueNotifier<bool>(false);
   final libraryRevision = ValueNotifier<int>(0);
   final jobRevision = ValueNotifier<int>(0);
   final commandResults = ValueNotifier<edits.Command?>(null);
@@ -33,10 +34,14 @@ class BackendController extends ChangeNotifier {
   auth.Operation? _operation;
   int _epoch = 0;
   int _trackRequest = 0;
+  int _authRequest = 0;
   bool _closing = false;
   Future<void>? _starting;
   Future<void>? _switching;
   Future<void>? _closeFuture;
+  Future<void>? _interactiveTail;
+  int _interactivePending = 0;
+  static const int _maxInteractivePending = 16;
   bool _started = false;
   Timer? _refreshTimer;
 
@@ -67,6 +72,9 @@ class BackendController extends ChangeNotifier {
         windowHandle: windowHandle,
       );
       if (_closing) return;
+      // The local profile is already open. Let the UI render its local library
+      // while profile listing and the event-feed snapshot finish asynchronously.
+      notifyListeners();
       profiles = await api.profiles();
       if (_closing) return;
       await _attach();
@@ -115,18 +123,21 @@ class BackendController extends ChangeNotifier {
 
   void _clearSession() {
     _trackRequest++;
+    _authRequest++;
     authorization = null;
     details = null;
     runtime = null;
     playback.value = const api.Playback.idle();
     queue.value = null;
     currentTrack.value = null;
+    syncRunning.value = false;
     commandResults.value = null;
     notifyListeners();
   }
 
   Future<void> _detach({bool cancelOperation = true}) async {
     _epoch++;
+    _authRequest++;
     _refreshTimer?.cancel();
     _refreshTimer = null;
     final operation = cancelOperation ? _operation : null;
@@ -240,11 +251,9 @@ class BackendController extends ChangeNotifier {
             session = state.session;
             notifyListeners();
           case api.Change_AuthChanged():
-            final latest = await auth.status(sessionId: sessionId);
-            if (epoch == _epoch) {
-              authorization = latest;
-              notifyListeners();
-            }
+            // A slow Telegram authorization lookup must not pause consumption
+            // of playback/queue events from the same native event feed.
+            unawaited(_refreshAuthorization(epoch));
           case api.Change_Job():
             jobRevision.value++;
           case api.Change_Command(:final result):
@@ -257,8 +266,8 @@ class BackendController extends ChangeNotifier {
               _refreshTimer = null;
               if (epoch == _epoch) libraryRevision.value++;
             });
-          case api.Change_Sync():
-            notifyListeners();
+          case api.Change_Sync(:final running):
+            syncRunning.value = running;
           case api.Change_Refresh():
             await _resubscribe();
             return;
@@ -276,6 +285,27 @@ class BackendController extends ChangeNotifier {
       if (identical(_feed, feed)) _feed = null;
     }
     await _reconnectFeed(epoch);
+  }
+
+  Future<void> _refreshAuthorization(int epoch) async {
+    final request = ++_authRequest;
+    final profile = session?.sessionId;
+    if (profile == null || _closing) return;
+    try {
+      final latest = await auth.status(sessionId: profile);
+      if (!_closing &&
+          epoch == _epoch &&
+          request == _authRequest &&
+          session?.sessionId == profile) {
+        authorization = latest;
+        notifyListeners();
+      }
+    } catch (e) {
+      if (!_closing && epoch == _epoch && request == _authRequest) {
+        error = e;
+        notifyListeners();
+      }
+    }
   }
 
   Future<void> _reconnectFeed(int epoch) async {
@@ -334,7 +364,12 @@ class BackendController extends ChangeNotifier {
 
   /// User commands aren't automatically replayed after timeout.
   Future<void> action(Future<void> Function() command) async {
-    if (busy || _closing) return;
+    if (_closing) return;
+    if (busy) {
+      error = StateError('Another profile or library operation is in progress');
+      notifyListeners();
+      return;
+    }
     busy = true;
     error = null;
     notifyListeners();
@@ -369,7 +404,43 @@ class BackendController extends ChangeNotifier {
   }
 
   Future<void> refresh() => action(_resubscribe);
-  Future<void> transport(api.Transport command) => action(() async {
+
+  /// Ordered, bounded interactive commands use a separate lane from imports,
+  /// Telegram authentication, sync and other long-running cancellable work.
+  /// A command is never silently dropped due to a background busy flag.
+  Future<void> _interactive(Future<void> Function() command) {
+    if (_closing) return Future<void>.value();
+    if (_interactivePending >= _maxInteractivePending) {
+      error = StateError('Too many playback commands are pending');
+      notifyListeners();
+      return Future<void>.value();
+    }
+    final epoch = _epoch;
+    _interactivePending++;
+    Future<void> run() async {
+      if (_closing || epoch != _epoch || session == null) return;
+      try {
+        await command();
+      } catch (e) {
+        if (!_closing && epoch == _epoch) {
+          error = e;
+          notifyListeners();
+        }
+      }
+    }
+
+    // Begin the first control request immediately. A deferred first command
+    // adds latency and can stall a widget-test fake async clock.
+    final previous = _interactiveTail;
+    final next = previous == null ? run() : previous.then((_) => run());
+    _interactiveTail = next;
+    return next.whenComplete(() {
+      _interactivePending--;
+      if (identical(_interactiveTail, next)) _interactiveTail = null;
+    });
+  }
+
+  Future<void> transport(api.Transport command) => _interactive(() async {
     final epoch = _epoch;
     final state = await api.control(sessionId: sessionId, action: command);
     if (epoch == _epoch) _setPlayback(state);
@@ -379,7 +450,7 @@ class BackendController extends ChangeNotifier {
         ? const api.Transport.pause()
         : const api.Transport.resume(),
   );
-  Future<void> play(List<String> tracks, int index) => action(() async {
+  Future<void> play(List<String> tracks, int index) => _interactive(() async {
     final epoch = _epoch;
     final state = await api.play(
       sessionId: sessionId,
@@ -388,7 +459,7 @@ class BackendController extends ChangeNotifier {
     );
     if (epoch == _epoch) queue.value = state;
   });
-  Future<void> editQueue(api.QueueEdit edit) => action(() async {
+  Future<void> editQueue(api.QueueEdit edit) => _interactive(() async {
     final q = queue.value;
     if (q == null) return;
     final epoch = _epoch;

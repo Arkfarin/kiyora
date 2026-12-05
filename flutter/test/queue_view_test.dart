@@ -55,6 +55,7 @@ api.QueuePage page(int revision) => api.QueuePage(
   queue: queue(revision),
   offset: 0,
   trackIds: ['track-$revision'],
+  details: [null],
 );
 
 void main() {

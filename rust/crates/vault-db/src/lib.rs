@@ -9,7 +9,7 @@ mod queries;
 pub use listening::ListeningEntry;
 pub use migrations::SCHEMA_VERSION;
 pub use queries::*;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
@@ -126,10 +126,49 @@ impl Database {
     pub fn open(path: impl AsRef<Path>, binding: Binding) -> Result<Self, DbError> {
         Self::initialize(Connection::open(path)?, binding)
     }
+    /// Open a WAL snapshot reader without running migrations, changing the
+    /// journal mode or modifying the user database. The writer must finish
+    /// migration and binding validation before readers are created.
+    pub fn open_reader(path: impl AsRef<Path>, binding: Binding) -> Result<Self, DbError> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::register_query_functions(&connection)?;
+        connection.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
+        if migrations::version(&connection)? != SCHEMA_VERSION {
+            return Err(DbError::Schema);
+        }
+        let ready: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playlist_position_ready WHERE vault_id=?1)",
+            [binding.vault_id.to_string()],
+            |row| row.get(0),
+        )?;
+        if !ready {
+            return Err(DbError::Schema);
+        }
+        let stored: Option<(String, i64, i64)> = connection
+            .query_row(
+                "SELECT vault_id,telegram_user_id,chat_id FROM vaults LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if stored
+            != Some((
+                binding.vault_id.to_string(),
+                binding.owner_id.get(),
+                binding.chat_id.get(),
+            ))
+        {
+            return Err(DbError::Binding);
+        }
+        Ok(Self {
+            connection,
+            binding,
+        })
+    }
     pub fn memory(binding: Binding) -> Result<Self, DbError> {
         Self::initialize(Connection::open_in_memory()?, binding)
     }
-    fn initialize(mut connection: Connection, binding: Binding) -> Result<Self, DbError> {
+    fn register_query_functions(connection: &Connection) -> Result<(), DbError> {
         connection.busy_timeout(Duration::from_secs(5))?;
         // SQLite NOCASE only folds ASCII. Fold Unicode case for the
         // catalogue (including Cyrillic), with track ID as a stable tie-break.
@@ -153,6 +192,10 @@ impl Database {
                     .collect::<String>())
             },
         )?;
+        Ok(())
+    }
+    fn initialize(mut connection: Connection, binding: Binding) -> Result<Self, DbError> {
+        Self::register_query_functions(&connection)?;
         // Refuse a future schema before changing journal mode or any disk data.
         migrations::version(&connection)?;
         connection.execute_batch(
@@ -173,6 +216,21 @@ impl Database {
             {
                 return Err(DbError::Binding);
             }
+            let ready: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM playlist_position_ready WHERE vault_id=?1)",
+                [binding.vault_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if !ready {
+                let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let state = projection::read(&tx, binding.vault_id)?;
+                projection::rebuild_playlist_positions(&tx, &state)?;
+                tx.execute(
+                    "INSERT INTO playlist_position_ready(vault_id) VALUES (?1)",
+                    [binding.vault_id.to_string()],
+                )?;
+                tx.commit()?;
+            }
         } else {
             if binding.vault_id.is_nil() {
                 return Err(DbError::Binding);
@@ -189,6 +247,10 @@ impl Database {
             )?;
             tx.execute(
                 "INSERT INTO sync_state(vault_id) VALUES (?1)",
+                [binding.vault_id.to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO playlist_position_ready(vault_id) VALUES (?1)",
                 [binding.vault_id.to_string()],
             )?;
             tx.commit()?;
@@ -242,6 +304,19 @@ impl Database {
         let state = projection::read(&tx, self.binding.vault_id)?;
         tx.commit()?;
         Ok(state)
+    }
+    /// Both values come from one WAL snapshot. Two separately opened read
+    /// transactions could pair an old projection with a new replay cursor.
+    pub fn snapshot_with_cursor(&self) -> Result<(State, i64), DbError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let state = projection::read(&tx, self.binding.vault_id)?;
+        let cursor = tx.query_row(
+            "SELECT cursor FROM sync_state WHERE vault_id=?1",
+            [self.binding.vault_id.to_string()],
+            |row| row.get(0),
+        )?;
+        tx.commit()?;
+        Ok((state, cursor))
     }
     pub fn cursor(&self) -> Result<i64, DbError> {
         Ok(self.connection.query_row(

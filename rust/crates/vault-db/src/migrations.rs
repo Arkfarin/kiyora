@@ -3,7 +3,10 @@ use rusqlite::{Connection, TransactionBehavior};
 
 // Append migrations; never change a released migration or infer the version
 // from the presence of individual tables. user_version is the schema version.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/001_projection.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/001_projection.sql"),
+    include_str!("../migrations/002_playlist_positions.sql"),
+];
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
 pub(crate) fn version(connection: &Connection) -> Result<u32, DbError> {

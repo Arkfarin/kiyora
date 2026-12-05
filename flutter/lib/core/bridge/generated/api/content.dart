@@ -10,7 +10,7 @@ import 'auth.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `page`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
 
 Future<List<Track>> catalogTracks({
   required String sessionId,
@@ -43,6 +43,18 @@ Future<List<Track>> recentlyPlayed({
 }) => RustLib.instance.api.crateApiContentRecentlyPlayed(
   sessionId: sessionId,
   limit: limit,
+);
+
+Future<ArtworkPath?> artworkPath({
+  required String sessionId,
+  required String trackId,
+  required int side,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiContentArtworkPath(
+  sessionId: sessionId,
+  trackId: trackId,
+  side: side,
+  operation: operation,
 );
 
 Future<Artwork?> artwork({
@@ -206,6 +218,34 @@ class Artwork {
           mimeType == other.mimeType &&
           digest == other.digest &&
           bytes == other.bytes;
+}
+
+class ArtworkPath {
+  final String path;
+  final String digest;
+  final String mimeType;
+  final int side;
+
+  const ArtworkPath({
+    required this.path,
+    required this.digest,
+    required this.mimeType,
+    required this.side,
+  });
+
+  @override
+  int get hashCode =>
+      path.hashCode ^ digest.hashCode ^ mimeType.hashCode ^ side.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ArtworkPath &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          digest == other.digest &&
+          mimeType == other.mimeType &&
+          side == other.side;
 }
 
 class LyricLine {

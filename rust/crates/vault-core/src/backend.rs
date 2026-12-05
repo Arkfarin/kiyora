@@ -18,7 +18,8 @@ mod lyrics;
 mod queue;
 mod runtime;
 mod storage;
-pub use artwork::ArtworkData;
+mod thumbnail_disk;
+pub use artwork::{ArtworkData, ArtworkFile};
 pub use queue::{QueueAction, QueueInfo, QueuePage, RepeatMode};
 pub use runtime::{CreationInfo, SessionInfo};
 pub use storage::StorageUsage;
@@ -2417,6 +2418,7 @@ async fn close_session(mut session: Session) -> Result<(), ApiError> {
     if let Some(native) = session.native.take() {
         native.client.close().await.map_err(ApiError::from)?;
     }
+    session.queue.finish_checkpoint().await?;
     Ok(())
 }
 async fn close_playback(playback: Option<vault_media::PlaybackEngine>) -> Result<(), ApiError> {

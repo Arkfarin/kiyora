@@ -7,7 +7,7 @@ use vault_media::{
 };
 
 #[test]
-fn native_service_failure_prevents_starting_audio() {
+fn native_service_failure_is_independent_of_audio_device() {
     struct Unavailable(Arc<AtomicBool>);
     impl PlaybackPlatform for Unavailable {
         fn connect(
@@ -19,6 +19,10 @@ fn native_service_failure_prevents_starting_audio() {
         }
     }
     let called = Arc::new(AtomicBool::new(false));
-    assert!(PlaybackEngine::open_with_platform(Arc::new(Unavailable(called.clone()))).is_err());
+    // The machine may have no output device at all (headless CI); that is a
+    // separate error from a missing optional MPRIS/MediaSession integration.
+    if let Err(error) = PlaybackEngine::open_with_platform(Arc::new(Unavailable(called.clone()))) {
+        assert!(matches!(error, PlaybackError::DeviceUnavailable));
+    }
     assert!(called.load(Ordering::Acquire));
 }

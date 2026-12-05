@@ -3,12 +3,11 @@
 use crate::{CacheLease, PlaybackError, RemoteStream};
 use rodio::Source;
 use std::{
-    collections::VecDeque,
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -70,34 +69,133 @@ impl Source for PrimedDecoder {
         self.decoder.total_duration()
     }
 }
+// Preallocated SPSC slots. Atomics also make an in-flight sample read safe
+// when the control thread discards a generation and the producer reuses a slot.
+struct RingSlot {
+    samples: Box<[AtomicU32]>,
+    epoch: AtomicU64,
+    len: AtomicUsize,
+}
+struct PcmRing {
+    slots: Box<[RingSlot]>,
+    read: AtomicUsize,
+    write: AtomicUsize,
+}
+#[derive(Clone, Copy)]
+struct BlockCursor {
+    sequence: usize,
+    len: usize,
+    offset: usize,
+}
+impl PcmRing {
+    fn new() -> Self {
+        Self {
+            slots: (0..BLOCKS)
+                .map(|_| RingSlot {
+                    samples: (0..BLOCK_SAMPLES).map(|_| AtomicU32::new(0)).collect(),
+                    epoch: AtomicU64::new(0),
+                    len: AtomicUsize::new(0),
+                })
+                .collect(),
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
+        }
+    }
+    fn len(&self) -> usize {
+        let read = self.read.load(Ordering::Acquire);
+        self.write
+            .load(Ordering::Acquire)
+            .wrapping_sub(read)
+            .min(BLOCKS)
+    }
+    fn slot(&self, sequence: usize) -> &RingSlot {
+        &self.slots[sequence % BLOCKS]
+    }
+    // Only the producer publishes a block, under the control mutex. Release
+    // publishes all sample bits and metadata to the acquiring consumer.
+    fn push(&self, epoch: u64, block: &[f32]) {
+        let sequence = self.write.load(Ordering::Relaxed);
+        debug_assert!(self.len() < BLOCKS);
+        debug_assert!(!block.is_empty() && block.len() <= BLOCK_SAMPLES);
+        let slot = self.slot(sequence);
+        for (target, sample) in slot.samples.iter().zip(block) {
+            target.store(sample.to_bits(), Ordering::Release);
+        }
+        slot.len.store(block.len(), Ordering::Release);
+        slot.epoch.store(epoch, Ordering::Release);
+        self.write
+            .store(sequence.wrapping_add(1), Ordering::Release);
+    }
+    // The consumer advances the cursor with a CAS so a concurrent seek
+    // cannot be undone by a late release of the previous generation.
+    fn release(&self, sequence: usize) -> bool {
+        self.read
+            .compare_exchange(
+                sequence,
+                sequence.wrapping_add(1),
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+    fn discard(&self) {
+        // Serialized with producer publication. The consumer can advance only
+        // as far as write, so this cannot move the cursor backwards.
+        self.read
+            .store(self.write.load(Ordering::Relaxed), Ordering::Release);
+    }
+}
 struct Queue {
-    blocks: VecDeque<Vec<f32>>,
     seek: Option<u64>,
     cancel: CancellationToken,
     eof: bool,
     failure: Option<&'static str>,
+    position_base: u64,
 }
 struct Shared {
     queue: Mutex<Queue>,
+    ring: PcmRing,
     wake: Condvar,
     stopped: AtomicBool,
     epoch: AtomicU64,
-    position_samples: AtomicU64,
+    terminal_epoch: AtomicU64,
+    consumed_epoch: AtomicU64,
+    consumed_samples: AtomicU64,
+    underruns: AtomicU64,
     buffering: AtomicBool,
     duration_ms: u64,
     lifetime: CancellationToken,
 }
-/// Owning controller. Drop cancels network reads and joins the decoder worker.
-/// It must be dropped outside the OS audio callback.
+/// Owning controller. Drop cancels network reads and transfers decoder cleanup
+/// to a single bounded reaper, so Next/Previous never waits for a decoder join.
 pub(crate) struct PcmController {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 pub(crate) struct PcmSource {
     shared: Arc<Shared>,
-    current: std::vec::IntoIter<f32>,
+    current: Option<BlockCursor>,
     epoch: u64,
+    consumed: u64,
+    phase: usize,
     silence_remaining: usize,
+}
+impl Shared {
+    fn position_samples(&self) -> u64 {
+        // Only the non-realtime controller reads this. Serializing with seek
+        // keeps the requested base and generation consistent; an in-flight
+        // old callback can update its own counter but never the new position.
+        let Ok(queue) = self.queue.lock() else {
+            return 0;
+        };
+        let consumed =
+            if self.consumed_epoch.load(Ordering::Acquire) == self.epoch.load(Ordering::Acquire) {
+                self.consumed_samples.load(Ordering::Relaxed)
+            } else {
+                0
+            };
+        queue.position_base.saturating_add(consumed)
+    }
 }
 impl PcmController {
     pub fn start(
@@ -106,16 +204,20 @@ impl PcmController {
     ) -> Result<(Self, PcmSource), PlaybackError> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
-                blocks: VecDeque::new(),
                 seek: Some(0),
                 cancel: CancellationToken::new(),
                 eof: false,
                 failure: None,
+                position_base: 0,
             }),
+            ring: PcmRing::new(),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
-            position_samples: AtomicU64::new(0),
+            terminal_epoch: AtomicU64::new(u64::MAX),
+            consumed_epoch: AtomicU64::new(0),
+            consumed_samples: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
             buffering: AtomicBool::new(true),
             duration_ms,
             lifetime: CancellationToken::new(),
@@ -127,8 +229,10 @@ impl PcmController {
             .map_err(|_| PlaybackError::Closed)?;
         let source = PcmSource {
             shared: shared.clone(),
-            current: Vec::new().into_iter(),
+            current: None,
             epoch: 0,
+            consumed: 0,
+            phase: 0,
             silence_remaining: 0,
         };
         Ok((
@@ -140,11 +244,17 @@ impl PcmController {
         ))
     }
     pub fn position_ms(&self) -> u64 {
-        self.shared.position_samples.load(Ordering::Acquire) * 1000
-            / (u64::from(RATE) * u64::from(CHANNELS))
+        self.shared.position_samples() / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
     }
     pub fn buffering(&self) -> bool {
-        self.shared.buffering.load(Ordering::Acquire)
+        self.shared.consumed_epoch.load(Ordering::Acquire)
+            != self.shared.epoch.load(Ordering::Acquire)
+            || self.shared.buffering.load(Ordering::Acquire)
+    }
+    /// Count transitions from successfully decoded audio to PCM starvation.
+    /// Startup/seek buffering is excluded until the first decoded block.
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
     }
     pub fn failure(&self) -> Option<&'static str> {
         self.shared
@@ -168,14 +278,14 @@ impl PcmController {
             .map_err(|_| PlaybackError::Closed)?;
         queue.cancel.cancel();
         queue.seek = Some(position_ms);
-        queue.blocks.clear();
         queue.eof = false;
         queue.failure = None;
+        queue.position_base = samples;
         self.shared
-            .position_samples
-            .store(samples, Ordering::Release);
+            .terminal_epoch
+            .store(u64::MAX, Ordering::Release);
         self.shared.epoch.fetch_add(1, Ordering::AcqRel);
-        self.shared.buffering.store(true, Ordering::Release);
+        self.shared.ring.discard();
         self.shared.wake.notify_all();
         Ok(())
     }
@@ -188,11 +298,43 @@ fn stop(shared: &Shared) {
     shared.lifetime.cancel();
     shared.wake.notify_all();
 }
+
+/// Only one blocking reaper is created for the process. A full queue never
+/// holds the playback command path: the discarded handle is detached, while
+/// its decoder still has a cancellation token and owns its input lease.
+fn retire_decoder(worker: std::thread::JoinHandle<()>) {
+    static REAPER: OnceLock<Option<std::sync::mpsc::SyncSender<std::thread::JoinHandle<()>>>> =
+        OnceLock::new();
+    let sender = REAPER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<std::thread::JoinHandle<()>>(32);
+        std::thread::Builder::new()
+            .name("kiyora-decoder-reaper".to_string())
+            .spawn(move || {
+                while let Ok(thread) = receiver.recv() {
+                    let _ = thread.join();
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    match sender {
+        Some(sender) => match sender.try_send(worker) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::TrySendError::Full(_worker)) => {
+                tracing::warn!("decoder reaper saturated; cancelled decoder detached");
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_worker)) => {
+                tracing::warn!("decoder reaper stopped; cancelled decoder detached");
+            }
+        },
+        None => tracing::warn!("decoder reaper unavailable; cancelled decoder detached"),
+    }
+}
 impl Drop for PcmController {
     fn drop(&mut self) {
         self.stop();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            retire_decoder(worker);
         }
     }
 }
@@ -202,41 +344,103 @@ impl Iterator for PcmSource {
         if self.shared.stopped.load(Ordering::Acquire) {
             return None;
         }
-        if self.silence_remaining != 0 {
-            self.silence_remaining -= 1;
-            return Some(0.0);
-        }
         let epoch = self.shared.epoch.load(Ordering::Acquire);
         if epoch != self.epoch {
-            self.current = Vec::new().into_iter();
+            self.current = None;
             self.epoch = epoch;
+            self.consumed = 0;
+            self.shared.consumed_samples.store(0, Ordering::Relaxed);
+            self.shared.buffering.store(true, Ordering::Relaxed);
+            self.shared.consumed_epoch.store(epoch, Ordering::Release);
+            // Finish an interrupted interleaved frame with silence rather
+            // than treating the next generation's left sample as right.
+            self.silence_remaining = (usize::from(CHANNELS) - self.phase) % usize::from(CHANNELS);
         }
-        if self.current.len() == 0 {
-            // The callback never waits for a producer lock or for data.
-            let Ok(mut queue) = self.shared.queue.try_lock() else {
-                self.silence_remaining = usize::from(CHANNELS) - 1;
-                self.shared.buffering.store(true, Ordering::Release);
-                return Some(0.0);
-            };
-            if let Some(block) = queue.blocks.pop_front() {
-                self.current = block.into_iter();
-                // Change only at a block boundary. The audio callback pulls
-                // 96,000 interleaved samples/sec; a release store per sample
-                // needlessly burns CPU on mobile devices.
-                self.shared.buffering.store(false, Ordering::Release);
-                self.shared.wake.notify_one();
-            } else if queue.eof || queue.failure.is_some() {
-                return None;
-            } else {
-                self.shared.buffering.store(true, Ordering::Release);
-                self.silence_remaining = usize::from(CHANNELS) - 1;
-                return Some(0.0);
+        if self.silence_remaining != 0 {
+            self.silence_remaining -= 1;
+            self.advance_phase();
+            return Some(0.0);
+        }
+        if self.current.is_none() {
+            // A seek can invalidate slots during acquisition. Retry on the
+            // next frame; no mutex, condition variable, allocation or free.
+            {
+                let sequence = self.shared.ring.read.load(Ordering::Acquire);
+                if sequence == self.shared.ring.write.load(Ordering::Acquire) {
+                    if self.shared.terminal_epoch.load(Ordering::Acquire) == epoch
+                        && self.shared.ring.len() == 0
+                        && self.shared.epoch.load(Ordering::Acquire) == epoch
+                    {
+                        return None;
+                    }
+                    return Some(self.underrun());
+                }
+                let slot = self.shared.ring.slot(sequence);
+                let block_epoch = slot.epoch.load(Ordering::Acquire);
+                let len = slot.len.load(Ordering::Acquire);
+                if !self.valid(sequence) {
+                    return Some(self.underrun());
+                }
+                if block_epoch != epoch {
+                    // Do not consume a future generation. Seek itself
+                    // retires the previous slots, including when paused.
+                    return Some(self.underrun());
+                }
+                if len == 0 || len > BLOCK_SAMPLES {
+                    return Some(self.underrun());
+                }
+                self.current = Some(BlockCursor {
+                    sequence,
+                    len,
+                    offset: 0,
+                });
             }
         }
-        let sample = self.current.next()?;
-        // Position is a standalone counter; no data is published through it.
-        self.shared.position_samples.fetch_add(1, Ordering::Relaxed);
+        let Some(mut block) = self.current else {
+            return Some(self.underrun());
+        };
+        let sample = f32::from_bits(
+            self.shared.ring.slot(block.sequence).samples[block.offset].load(Ordering::Acquire),
+        );
+        if !self.valid(block.sequence) {
+            self.current = None;
+            return Some(self.underrun());
+        }
+        if block.offset == 0 {
+            self.shared.buffering.store(false, Ordering::Release);
+        }
+        block.offset += 1;
+        if block.offset == block.len {
+            self.current = None;
+            if !self.shared.ring.release(block.sequence) {
+                return Some(self.underrun());
+            }
+        } else {
+            self.current = Some(block);
+        }
+        self.consumed = self.consumed.saturating_add(1);
+        self.shared
+            .consumed_samples
+            .store(self.consumed, Ordering::Relaxed);
+        self.advance_phase();
         Some(sample)
+    }
+}
+impl PcmSource {
+    fn valid(&self, sequence: usize) -> bool {
+        self.shared.ring.read.load(Ordering::Acquire) == sequence
+            && self.shared.epoch.load(Ordering::Acquire) == self.epoch
+    }
+    fn advance_phase(&mut self) {
+        self.phase = (self.phase + 1) % usize::from(CHANNELS);
+    }
+    fn underrun(&mut self) -> f32 {
+        if !self.shared.buffering.swap(true, Ordering::AcqRel) {
+            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+        }
+        self.advance_phase();
+        self.silence_remaining = (usize::from(CHANNELS) - self.phase) % usize::from(CHANNELS);
+        0.0
     }
 }
 impl Source for PcmSource {
@@ -255,13 +459,16 @@ impl Source for PcmSource {
 }
 impl Drop for PcmSource {
     fn drop(&mut self) {
-        stop(&self.shared);
+        // Rodio may destroy a source on the mixer. Cancellation/waking and
+        // joining belong to the controller, not this realtime thread.
+        self.shared.stopped.store(true, Ordering::Release);
     }
 }
 
 fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let failed = Arc::new(AtomicBool::new(false));
     let mut decoder = None;
+    let mut block = Vec::with_capacity(BLOCK_SAMPLES);
     loop {
         let (seek, cancel, epoch) = {
             let Ok(mut queue) = shared.queue.lock() else {
@@ -269,10 +476,12 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             };
             while !shared.stopped.load(Ordering::Acquire)
                 && queue.seek.is_none()
-                && (queue.blocks.len() >= BLOCKS || queue.eof || queue.failure.is_some())
+                && (shared.ring.len() >= BLOCKS || queue.eof || queue.failure.is_some())
             {
-                queue = match shared.wake.wait(queue) {
-                    Ok(queue) => queue,
+                // Poll only on the producer. The mixer performs no OS wake
+                // operation when freeing a slot; eight blocks buffer 341 ms.
+                queue = match shared.wake.wait_timeout(queue, Duration::from_millis(5)) {
+                    Ok((queue, _)) => queue,
                     Err(_) => return,
                 };
             }
@@ -294,7 +503,8 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                 failed.store(false, Ordering::Release);
                 if position_ms != 0 && position_ms == shared.duration_ms {
                     decoder = None;
-                    return Ok(Vec::new());
+                    block.clear();
+                    return Ok(());
                 }
                 let (reader, size): (Box<dyn InputRead>, u64) = match &input {
                     PlaybackInput::Cached(lease) => (
@@ -337,7 +547,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                 ));
             }
             let decoder = decoder.as_mut().ok_or("DECODER_ERROR")?;
-            let mut block = Vec::with_capacity(BLOCK_SAMPLES);
+            block.clear();
             for _ in 0..BLOCK_SAMPLES {
                 if cancel.is_cancelled() {
                     break;
@@ -350,7 +560,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             if failed.load(Ordering::Acquire) {
                 return Err("STREAM_READ_ERROR");
             }
-            Ok(block)
+            Ok(())
         })();
         let Ok(mut queue) = shared.queue.lock() else {
             return;
@@ -359,15 +569,19 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             continue;
         }
         match result {
-            Ok(block) if block.is_empty() => queue.eof = true,
-            Ok(block) => queue.blocks.push_back(block),
+            Ok(()) if block.is_empty() => {
+                queue.eof = true;
+                shared.terminal_epoch.store(epoch, Ordering::Release);
+            }
+            Ok(()) => shared.ring.push(epoch, &block),
             Err(error) => {
                 queue.failure = Some(if failed.load(Ordering::Acquire) {
                     "STREAM_READ_ERROR"
                 } else {
                     error
                 });
-                queue.blocks.clear();
+                shared.ring.discard();
+                shared.terminal_epoch.store(epoch, Ordering::Release);
             }
         }
         shared.wake.notify_all();
@@ -380,6 +594,22 @@ mod tests {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::io::Write;
+
+    #[test]
+    fn decoder_reaper_returns_before_blocked_decoder_finishes() {
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (done, response) = std::sync::mpsc::sync_channel(1);
+        let old_decoder = std::thread::spawn(move || {
+            let _ = blocked.recv();
+        });
+        let observer = std::thread::spawn(move || {
+            retire_decoder(old_decoder);
+            done.send(()).unwrap();
+        });
+        assert!(response.recv_timeout(Duration::from_secs(2)).is_ok());
+        release.send(()).unwrap();
+        observer.join().unwrap();
+    }
 
     fn wav(frames: usize) -> Vec<u8> {
         let data: Vec<u8> = (0..frames).flat_map(|_| 8192i16.to_le_bytes()).collect();
@@ -421,7 +651,7 @@ mod tests {
             .shared
             .wake
             .wait_timeout_while(queue, Duration::from_secs(3), |q| {
-                q.blocks.is_empty() && q.failure.is_none() && !q.eof
+                controller.shared.ring.len() == 0 && q.failure.is_none() && !q.eof
             })
             .unwrap();
         assert!(!timeout.timed_out());
@@ -430,14 +660,14 @@ mod tests {
     fn next_audio(controller: &PcmController, source: &mut PcmSource) -> f32 {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let before = controller.shared.position_samples.load(Ordering::Acquire);
+            let before = controller.shared.position_samples();
             let sample = source.next().unwrap_or_else(|| {
                 panic!(
                     "early EOF: failure={:?}, consumed={before}",
                     controller.failure()
                 )
             });
-            if controller.shared.position_samples.load(Ordering::Acquire) != before {
+            if controller.shared.position_samples() != before {
                 return sample;
             }
             assert!(
@@ -453,11 +683,23 @@ mod tests {
         let (controller, mut source) = PcmController::start(input, 1000).unwrap();
         wait_block(&controller);
         assert_eq!(next_audio(&controller, &mut source), 0.25);
-        assert!(controller.shared.queue.lock().unwrap().blocks.len() <= BLOCKS);
+        assert!(controller.shared.ring.len() <= BLOCKS);
         assert_eq!(cache.clear_unpinned().unwrap(), 0);
         drop(source);
         drop(controller);
-        assert!(cache.clear_unpinned().unwrap() > 0);
+        // Decoder cleanup now runs on the bounded reaper so switching tracks
+        // doesn't block. The lease remains pinned until that worker exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if cache.clear_unpinned().unwrap() > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "decoder lease was not released"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     #[test]
     fn seek_discards_buffered_audio_and_updates_playback_position() {
@@ -478,8 +720,21 @@ mod tests {
     fn callback_does_not_wait_for_decoder_lock_or_advance_position_on_silence() {
         let (_dir, _cache, input) = input();
         let (controller, mut source) = PcmController::start(input, 1000).unwrap();
-        let _queue = controller.shared.queue.lock().unwrap();
+        let queue = controller.shared.queue.lock().unwrap();
+        controller.shared.ring.discard();
+        assert_eq!(controller.underruns(), 0);
         assert_eq!(source.next(), Some(0.0));
+        assert_eq!(controller.underruns(), 0);
+        controller.shared.buffering.store(false, Ordering::Release);
+        // A stereo underrun completes the current frame with silence. The
+        // first follow-up sample may be that zero-filled right channel.
+        for _ in 0..4 {
+            assert_eq!(source.next(), Some(0.0));
+        }
+        assert_eq!(controller.underruns(), 1);
+        assert_eq!(source.next(), Some(0.0));
+        assert_eq!(controller.underruns(), 1);
+        drop(queue);
         assert_eq!(controller.position_ms(), 0);
     }
     async fn remote_input(

@@ -110,21 +110,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(native.requests.last, ('', true, api.TrackSort.title, 0, 80));
       expect(find.text('Song 00'), findsOneWidget);
-      final more = find.text('Показать ещё');
       final scroll = find
           .descendant(
             of: find.byType(CustomScrollView),
             matching: find.byType(Scrollable),
           )
           .first;
-      await tester.scrollUntilVisible(
-        more,
-        500,
-        scrollable: scroll,
-        maxScrolls: 30,
-      );
-      await tester.tap(more);
+      // The next page is preloaded automatically near the end of the first
+      // virtualized window; there is no manual "Show more" control.
+      await tester.drag(scroll, const Offset(0, -5200));
       await tester.pumpAndSettle();
+      expect(find.text('Показать ещё'), findsNothing);
       expect(native.requests.last, ('', true, api.TrackSort.title, 80, 80));
       await tester.scrollUntilVisible(
         find.text('Song 83'),

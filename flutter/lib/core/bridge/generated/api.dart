@@ -3,6 +3,8 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
+import 'api/auth.dart';
+import 'api/content.dart';
 import 'api/edits.dart';
 import 'api/jobs.dart';
 import 'api/vault.dart';
@@ -108,10 +110,10 @@ Future<List<Track>> libraryFiltered({
   limit: limit,
 );
 
-/// The Flutter window owner consumes this request and raises its native window.
-/// The media callback itself never calls Flutter from the audio thread.
-Future<bool> takeWindowRaiseRequest() =>
-    RustLib.instance.api.crateApiTakeWindowRaiseRequest();
+/// Keep exactly one cancellable async waiter for the window owner instead of
+/// polling FRB every 500 ms. The native callback only sets a flag and notifies.
+Future<bool> waitWindowRaiseRequest({required Operation operation}) =>
+    RustLib.instance.api.crateApiWaitWindowRaiseRequest(operation: operation);
 
 /// Allocate once for a user action and retain this ID through uncertain retries.
 Future<String> newOperationId() =>
@@ -343,15 +345,18 @@ class QueuePage {
   final Queue queue;
   final int offset;
   final List<String> trackIds;
+  final List<TrackDetail?> details;
 
   const QueuePage({
     required this.queue,
     required this.offset,
     required this.trackIds,
+    required this.details,
   });
 
   @override
-  int get hashCode => queue.hashCode ^ offset.hashCode ^ trackIds.hashCode;
+  int get hashCode =>
+      queue.hashCode ^ offset.hashCode ^ trackIds.hashCode ^ details.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -360,7 +365,8 @@ class QueuePage {
           runtimeType == other.runtimeType &&
           queue == other.queue &&
           offset == other.offset &&
-          trackIds == other.trackIds;
+          trackIds == other.trackIds &&
+          details == other.details;
 }
 
 enum Repeat { off, all, one }

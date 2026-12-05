@@ -85,6 +85,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Artwork dco_decode_artwork(dynamic raw);
 
   @protected
+  ArtworkPath dco_decode_artwork_path(dynamic raw);
+
+  @protected
   Authorization dco_decode_authorization(dynamic raw);
 
   @protected
@@ -98,6 +101,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Artwork dco_decode_box_autoadd_artwork(dynamic raw);
+
+  @protected
+  ArtworkPath dco_decode_box_autoadd_artwork_path(dynamic raw);
 
   @protected
   BridgeError dco_decode_box_autoadd_bridge_error(dynamic raw);
@@ -232,6 +238,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LyricLine> dco_decode_list_lyric_line(dynamic raw);
 
   @protected
+  List<TrackDetail?> dco_decode_list_opt_box_autoadd_track_detail(dynamic raw);
+
+  @protected
   List<Playlist> dco_decode_list_playlist(dynamic raw);
 
   @protected
@@ -281,6 +290,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Artwork? dco_decode_opt_box_autoadd_artwork(dynamic raw);
+
+  @protected
+  ArtworkPath? dco_decode_opt_box_autoadd_artwork_path(dynamic raw);
 
   @protected
   BridgeError? dco_decode_opt_box_autoadd_bridge_error(dynamic raw);
@@ -445,6 +457,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Artwork sse_decode_artwork(SseDeserializer deserializer);
 
   @protected
+  ArtworkPath sse_decode_artwork_path(SseDeserializer deserializer);
+
+  @protected
   Authorization sse_decode_authorization(SseDeserializer deserializer);
 
   @protected
@@ -458,6 +473,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Artwork sse_decode_box_autoadd_artwork(SseDeserializer deserializer);
+
+  @protected
+  ArtworkPath sse_decode_box_autoadd_artwork_path(SseDeserializer deserializer);
 
   @protected
   BridgeError sse_decode_box_autoadd_bridge_error(SseDeserializer deserializer);
@@ -600,6 +618,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<LyricLine> sse_decode_list_lyric_line(SseDeserializer deserializer);
 
   @protected
+  List<TrackDetail?> sse_decode_list_opt_box_autoadd_track_detail(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<Playlist> sse_decode_list_playlist(SseDeserializer deserializer);
 
   @protected
@@ -651,6 +674,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Artwork? sse_decode_opt_box_autoadd_artwork(SseDeserializer deserializer);
+
+  @protected
+  ArtworkPath? sse_decode_opt_box_autoadd_artwork_path(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BridgeError? sse_decode_opt_box_autoadd_bridge_error(
@@ -833,6 +861,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_artwork(Artwork self, SseSerializer serializer);
 
   @protected
+  void sse_encode_artwork_path(ArtworkPath self, SseSerializer serializer);
+
+  @protected
   void sse_encode_authorization(Authorization self, SseSerializer serializer);
 
   @protected
@@ -846,6 +877,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_box_autoadd_artwork(Artwork self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_artwork_path(
+    ArtworkPath self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_bridge_error(
@@ -1019,6 +1056,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_opt_box_autoadd_track_detail(
+    List<TrackDetail?> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_playlist(List<Playlist> self, SseSerializer serializer);
 
   @protected
@@ -1075,6 +1118,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_opt_box_autoadd_artwork(
     Artwork? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_artwork_path(
+    ArtworkPath? self,
     SseSerializer serializer,
   );
 

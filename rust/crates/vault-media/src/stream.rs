@@ -63,6 +63,7 @@ impl RemoteStream {
             position: 0,
             chunk_start: 0,
             chunk: Vec::new(),
+            previous_chunk: None,
             prefetch: None,
         }
     }
@@ -83,6 +84,9 @@ pub struct RemoteReader {
     position: u64,
     chunk_start: u64,
     chunk: Vec<u8>,
+    // One already-consumed range is retained across short backward seeks.
+    // Together with current+prefetch, compressed buffering is <=768 KiB.
+    previous_chunk: Option<(u64, Vec<u8>)>,
     prefetch: Option<Prefetch>,
 }
 impl RemoteReader {
@@ -101,6 +105,36 @@ impl RemoteReader {
             return Err(cancelled());
         }
         let offset = self.position / STREAM_CHUNK_BYTES as u64 * STREAM_CHUNK_BYTES as u64;
+        if self.previous_chunk.as_ref().is_some_and(|(start, chunk)| {
+            self.position >= *start && self.position < *start + chunk.len() as u64
+        }) {
+            let Some((start, cached)) = self.previous_chunk.take() else {
+                return Err(io::Error::other("cached stream range disappeared"));
+            };
+            let old = std::mem::replace(&mut self.chunk, cached);
+            let old_start = std::mem::replace(&mut self.chunk_start, start);
+            if !old.is_empty() {
+                self.previous_chunk = Some((old_start, old));
+            }
+            let next = self.chunk_start + self.chunk.len() as u64;
+            if self
+                .prefetch
+                .as_ref()
+                .is_some_and(|request| request.offset != next)
+            {
+                self.prefetch = None;
+            }
+            if next < self.source.size
+                && self.prefetch.is_none()
+                && self
+                    .previous_chunk
+                    .as_ref()
+                    .is_none_or(|(start, _)| *start != next)
+            {
+                self.prefetch = Some(self.request(next));
+            }
+            return Ok(());
+        }
         let mut pending = match self.prefetch.take() {
             Some(pending) if pending.offset == offset => pending,
             _ => self.request(offset),
@@ -114,10 +148,19 @@ impl RemoteReader {
                     .map_err(|_| io::Error::other("stream range unavailable")),
             }
         });
-        self.chunk = result?;
-        self.chunk_start = offset;
+        let bytes = result?;
+        let old = std::mem::replace(&mut self.chunk, bytes);
+        let old_start = std::mem::replace(&mut self.chunk_start, offset);
+        if !old.is_empty() {
+            self.previous_chunk = Some((old_start, old));
+        }
         let next = offset + self.chunk.len() as u64;
-        if next < self.source.size {
+        if next < self.source.size
+            && self
+                .previous_chunk
+                .as_ref()
+                .is_none_or(|(start, _)| *start != next)
+        {
             self.prefetch = Some(self.request(next));
         }
         Ok(())
@@ -254,6 +297,53 @@ async fn fetch_range<T: Telegram>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn recently_read_ranges_are_reused_after_short_backward_seek() {
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = requested.clone();
+        let source = RemoteStream {
+            size: (STREAM_CHUNK_BYTES * 3) as u64,
+            runtime: tokio::runtime::Handle::current(),
+            lifetime: CancellationToken::new(),
+            fetch: Arc::new(move |offset, limit, _cancel| {
+                observed.lock().unwrap().push(offset);
+                Box::pin(
+                    async move { Ok(vec![(offset / STREAM_CHUNK_BYTES as u64) as u8 + 1; limit]) },
+                )
+            }),
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut reader = source.reader(CancellationToken::new());
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            reader
+                .seek(SeekFrom::Start(STREAM_CHUNK_BYTES as u64))
+                .unwrap();
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [2]);
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [1]);
+            reader
+                .seek(SeekFrom::Start(STREAM_CHUNK_BYTES as u64))
+                .unwrap();
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, [2]);
+        })
+        .await
+        .unwrap();
+        let requests = requested.lock().unwrap();
+        assert_eq!(requests.iter().filter(|&&offset| offset == 0).count(), 1);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|&&offset| offset == STREAM_CHUNK_BYTES as u64)
+                .count(),
+            1
+        );
+    }
 
     #[tokio::test]
     async fn distant_seek_cancels_stale_prefetch_before_another_read() {

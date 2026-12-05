@@ -329,17 +329,34 @@ pub struct QueuePage {
     pub queue: Queue,
     pub offset: u32,
     pub track_ids: Vec<String>,
+    pub details: Vec<Option<content::TrackDetail>>,
 }
 pub async fn queue(session_id: String, offset: u32, limit: u32) -> Result<QueuePage, BridgeError> {
-    let page = runtime()
-        .await?
+    let runtime = runtime().await?;
+    let session = id(&session_id)?;
+    let page = runtime
         .backend
-        .playback_queue(id(&session_id)?, offset, limit)
+        .playback_queue(session, offset, limit)
         .await?;
+    let details = if page.track_ids.is_empty() {
+        Vec::new()
+    } else {
+        runtime
+            .backend
+            .local_reader(session)
+            .await?
+            .tracks_by_ids(page.track_ids.clone())
+            .await
+            .map_err(ApiError::from)?
+            .into_iter()
+            .map(|track| track.map(Into::into))
+            .collect()
+    };
     Ok(QueuePage {
         queue: page.info.into(),
         offset: page.offset,
         track_ids: page.track_ids.into_iter().map(|v| v.to_string()).collect(),
+        details,
     })
 }
 pub async fn play(
@@ -554,15 +571,16 @@ pub async fn library_filtered(
     Ok(tracks.into_iter().map(Into::into).collect())
 }
 
-/// The Flutter window owner consumes this request and raises its native window.
-/// The media callback itself never calls Flutter from the audio thread.
-pub fn take_window_raise_request() -> bool {
+/// Keep exactly one cancellable async waiter for the window owner instead of
+/// polling FRB every 500 ms. The native callback only sets a flag and notifies.
+pub async fn wait_window_raise_request(operation: &auth::Operation) -> bool {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     {
-        crate::desktop::take_raise()
+        crate::desktop::wait_raise(&operation.token).await
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = operation;
         false
     }
 }

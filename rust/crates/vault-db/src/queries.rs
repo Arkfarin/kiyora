@@ -1,8 +1,8 @@
 use crate::{Database, DbError};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use vault_domain::{Playlist, PlaylistEntry, SharedSettings, State, Track};
+use vault_domain::{Playlist, PlaylistEntry, SharedSettings, Track};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +47,31 @@ pub struct ArtistSummary {
 }
 
 impl Database {
+    /// One indexed batch for a visible queue page, preserving occurrence order
+    /// and missing-track positions. Repeated track IDs are decoded just once.
+    pub fn tracks_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Option<Track>>, DbError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = serde_json::to_string(ids)?;
+        let mut statement = self.connection.prepare(
+            "SELECT track_id,json FROM tracks WHERE vault_id=?1 \
+             AND track_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let mut known = std::collections::BTreeMap::new();
+        for row in statement
+            .query_map(params![self.binding.vault_id.to_string(), encoded], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+        {
+            let (id, raw) = row?;
+            known.insert(
+                Uuid::parse_str(&id).map_err(|_| DbError::Corrupt)?,
+                serde_json::from_str::<Track>(&raw)?,
+            );
+        }
+        Ok(ids.iter().map(|id| known.get(id).cloned()).collect())
+    }
     /// Resolve queue membership with the composite (vault_id, track_id) index.
     /// No tracks or receipts are deserialized, and duplicate IDs are returned once.
     pub fn existing_track_ids(
@@ -161,27 +186,14 @@ impl Database {
         if playlist.playlist_id != id {
             return Err(DbError::Schema);
         }
-        let mut ordering = State::new(self.binding.vault_id);
-        let mut statement =
-            tx.prepare("SELECT json FROM playlist_entries WHERE vault_id=?1 AND playlist_id=?2")?;
-        for row in statement.query_map(params![vault, id.to_string()], |row| {
-            row.get::<_, String>(0)
-        })? {
-            let entry: PlaylistEntry = serde_json::from_str(&row?)?;
-            ordering.entries.insert(entry.entry_id, entry);
-        }
+        let mut statement = tx.prepare(
+            "SELECT track_id FROM playlist_positions WHERE vault_id=?1 AND playlist_id=?2 ORDER BY position",
+        )?;
+        let tracks = statement
+            .query_map(params![vault, id.to_string()], |r| r.get::<_, String>(0))?
+            .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
+            .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        let order = ordering.playlist_order(id)?;
-        let tracks = order
-            .into_iter()
-            .map(|entry_id| {
-                ordering
-                    .entries
-                    .get(&entry_id)
-                    .map(|entry| entry.track_id)
-                    .ok_or(DbError::Schema)
-            })
-            .collect::<Result<_, _>>()?;
         tx.commit()?;
         Ok(Some(tracks))
     }
@@ -205,78 +217,76 @@ impl Database {
             return Ok(None);
         };
         let playlist = serde_json::from_str(&raw)?;
-        let mut order_state = State::new(self.binding.vault_id);
-        let mut statement =
-            tx.prepare("SELECT json FROM playlist_entries WHERE vault_id=?1 AND playlist_id=?2")?;
-        for row in statement.query_map(params![vault, id.to_string()], |r| r.get::<_, String>(0))? {
-            let entry: PlaylistEntry = serde_json::from_str(&row?)?;
-            order_state.entries.insert(entry.entry_id, entry);
-        }
-        drop(statement);
-        let order = order_state.playlist_order(id)?;
         let query = query.trim();
-        let matches = if query.is_empty() {
-            None
+        // Always filter BEFORE LIMIT/OFFSET. The position is the index in the
+        // complete reducer order, so a searched result keeps stable move IDs.
+        // User text is a quoted literal phrase rather than raw FTS syntax.
+        let mut values = vec![Value::Text(vault.clone()), Value::Text(id.to_string())];
+        let filter = if query.is_empty() {
+            ""
         } else {
-            // User text is a literal FTS phrase, never query syntax. Search all
-            // entries before paging; duplicates keep their distinct entry IDs.
-            let literal = format!("\"{}\"", query.replace('"', "\"\""));
-            let mut stmt = tx.prepare(
-                "SELECT track_id FROM track_fts WHERE vault_id=?1 AND track_fts MATCH ?2",
-            )?;
-            let ids = stmt
-                .query_map(params![vault, literal], |r| r.get::<_, String>(0))?
-                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-            Some(ids)
+            values.push(Value::Text(format!("\"{}\"", query.replace('"', "\"\""))));
+            " AND ordered.track_id IN (SELECT track_id FROM track_fts WHERE vault_id=?1 AND track_fts MATCH ?3)"
         };
-        let filtered: Vec<_> = order
-            .iter()
-            .enumerate()
-            .filter(|(_, entry_id)| {
-                matches.as_ref().is_none_or(|ids| {
-                    order_state
-                        .entries
-                        .get(entry_id)
-                        .is_some_and(|entry| ids.contains(&entry.track_id.to_string()))
-                })
-            })
-            .collect();
-        let total = filtered.len() as u64;
-        let mut items = Vec::new();
-        let mut tracks = std::collections::BTreeMap::new();
-        for (position, entry_id) in filtered
-            .into_iter()
-            .skip(offset as usize)
-            .take(limit.clamp(1, 500) as usize)
-        {
-            let entry = order_state
-                .entries
-                .remove(entry_id)
-                .ok_or(DbError::Schema)?;
-            let track = if let Some(track) = tracks.get(&entry.track_id) {
-                track
-            } else {
-                let raw: String = tx.query_row(
-                    "SELECT json FROM tracks WHERE vault_id=?1 AND track_id=?2",
-                    params![vault, entry.track_id.to_string()],
-                    |r| r.get(0),
-                )?;
-                tracks
-                    .entry(entry.track_id)
-                    .or_insert(serde_json::from_str::<Track>(&raw)?)
-            };
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM playlist_positions ordered WHERE ordered.vault_id=?1 AND ordered.playlist_id=?2{filter}"
+        );
+        let total: i64 = tx.query_row(&count_sql, params_from_iter(values.iter()), |r| r.get(0))?;
+        let limit_index = values.len() + 1;
+        let offset_index = limit_index + 1;
+        let page_sql = format!(
+            // Force SQLite to apply the index-backed OFFSET/LIMIT *before*
+            // joining and decoding track metadata. Without MATERIALIZED the
+            // planner can probe a track row for every skipped playlist entry.
+            "WITH page AS MATERIALIZED ( \
+               SELECT ordered.vault_id, ordered.playlist_id, ordered.position, ordered.entry_id, ordered.track_id \
+               FROM playlist_positions ordered \
+               WHERE ordered.vault_id=?1 AND ordered.playlist_id=?2{filter} \
+               ORDER BY ordered.position LIMIT ?{limit_index} OFFSET ?{offset_index} \
+             ) \
+             SELECT page.position, entry.json, track.json, \
+                (SELECT prev.entry_id FROM playlist_positions prev \
+                    WHERE prev.vault_id=page.vault_id AND prev.playlist_id=page.playlist_id AND prev.position=page.position-2), \
+                (SELECT next.entry_id FROM playlist_positions next \
+                    WHERE next.vault_id=page.vault_id AND next.playlist_id=page.playlist_id AND next.position=page.position+1) \
+            FROM page \
+            JOIN playlist_entries entry ON entry.vault_id=page.vault_id AND entry.entry_id=page.entry_id \
+            JOIN tracks track ON track.vault_id=page.vault_id AND track.track_id=page.track_id \
+            ORDER BY page.position"
+        );
+        values.push(Value::Integer(i64::from(limit.clamp(1, 500))));
+        values.push(Value::Integer(i64::from(offset)));
+        let mut statement = tx.prepare(&page_sql)?;
+        let rows = statement
+            .query_map(params_from_iter(values.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut items = Vec::with_capacity(rows.len());
+        for (position, entry, track, previous, next) in rows {
             items.push(PlaylistItem {
-                entry,
-                track: track.clone(),
+                entry: serde_json::from_str(&entry)?,
+                track: serde_json::from_str(&track)?,
                 position: u32::try_from(position).map_err(|_| DbError::Schema)?,
-                move_up_after: position.checked_sub(2).and_then(|i| order.get(i)).copied(),
-                next_entry_id: order.get(position + 1).copied(),
+                move_up_after: previous
+                    .map(|id| Uuid::parse_str(&id).map_err(|_| DbError::Corrupt))
+                    .transpose()?,
+                next_entry_id: next
+                    .map(|id| Uuid::parse_str(&id).map_err(|_| DbError::Corrupt))
+                    .transpose()?,
             });
         }
         tx.commit()?;
         Ok(Some(PlaylistDetail {
             playlist,
-            total,
+            total: u64::try_from(total).map_err(|_| DbError::Schema)?,
             offset,
             items,
         }))

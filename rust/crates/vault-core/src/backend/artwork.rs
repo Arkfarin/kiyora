@@ -5,7 +5,132 @@ pub struct ArtworkData {
     pub sha256: String,
     pub bytes: Vec<u8>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ArtworkFile {
+    pub path: String,
+    pub digest: String,
+    pub mime_type: String,
+    pub side: u32,
+}
+
+fn artwork_file_result(
+    path: std::path::PathBuf,
+    digest: String,
+    mime_type: String,
+    side: u32,
+) -> Result<ArtworkFile, ApiError> {
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ApiError::new(ErrorCode::InvalidInput))?;
+    Ok(ArtworkFile {
+        path,
+        digest,
+        mime_type,
+        side,
+    })
+}
+
 impl Backend {
+    /// Return a stable, profile-scoped thumbnail path. The original cover is
+    /// decoded at most on a cache miss and its bytes never cross the bridge.
+    pub async fn artwork_file(
+        &self,
+        session_id: Uuid,
+        track_id: Uuid,
+        side: u32,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ArtworkFile>, ApiError> {
+        if ![64, 128, 256, 512, 1024].contains(&side) {
+            return Err(ApiError::new(ErrorCode::InvalidInput));
+        }
+        let reader = self.local_reader(session_id).await?;
+        let track = reader
+            .track(track_id)
+            .await?
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
+        let Some(artwork) = track.metadata.artwork else {
+            return Ok(None);
+        };
+        let digest = artwork.sha256;
+        let root = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            session
+                .lease
+                .directory()
+                .join("artwork-thumbnails")
+                .join("v1")
+        };
+        let lookup_root = root.clone();
+        let lookup_digest = digest.clone();
+        let hit = tokio::task::spawn_blocking(move || {
+            thumbnail_disk::cached(&lookup_root, &lookup_digest, side)
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+        if cancel.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        if let Some((path, mime_type)) = hit {
+            // Cache reads are asynchronous; reject the result if the profile
+            // changed while the disk worker was locating the file.
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            return artwork_file_result(path, digest, mime_type, side).map(Some);
+        }
+        let Some(original) = self.artwork(session_id, track_id, cancel).await? else {
+            return Ok(None);
+        };
+        if original.sha256 != digest {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        static THUMBNAIL_JOBS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let semaphore = THUMBNAIL_JOBS
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone();
+        let permit = tokio::select! {
+            permit = semaphore.acquire_owned() => permit.map_err(|_| ApiError::new(ErrorCode::Closed))?,
+            _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+        };
+        let token = cancel.clone();
+        let thumbnail_digest = digest.clone();
+        let (path, mime_type) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if token.is_cancelled() {
+                return Err(ApiError::new(ErrorCode::Cancelled));
+            }
+            // Image resizing and fsync are performed entirely off Tokio's
+            // reactor and outside the playback/session mutex.
+            let (bytes, mime) =
+                vault_media::ui_artwork_thumbnail(&original.bytes, side).map_err(ApiError::from)?;
+            if token.is_cancelled() {
+                return Err(ApiError::new(ErrorCode::Cancelled));
+            }
+            let path = thumbnail_disk::store(&root, &thumbnail_digest, side, &bytes, mime)?;
+            Ok::<_, ApiError>((path, mime.to_string()))
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+        if cancel.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+        }
+        artwork_file_result(path, digest, mime_type, side).map(Some)
+    }
     pub async fn artwork(
         &self,
         session_id: Uuid,

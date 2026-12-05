@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
@@ -31,32 +32,78 @@ class PlaybackProgress extends StatefulWidget {
   State<PlaybackProgress> createState() => _PlaybackProgressState();
 }
 
-class _PlaybackProgressState extends State<PlaybackProgress> {
+class _PlaybackProgressState extends State<PlaybackProgress>
+    with SingleTickerProviderStateMixin {
   double? _drag;
   String? _dragTrack;
   bool _gestureInvalid = false;
+  late final Ticker _ticker;
+  Duration _clockElapsed = Duration.zero;
+  double _clockBase = 0;
+  api.Playback? _anchoredState;
 
   @override
   void initState() {
     super.initState();
+    _ticker = createTicker((elapsed) {
+      _clockElapsed = elapsed;
+      if (_drag == null) {
+        final (_, duration) = playbackTime(widget.backend.playback.value);
+        if (_clockPosition(duration) >= duration) _ticker.stop();
+        setState(() {});
+      }
+    });
     _listen(widget.backend);
   }
 
   void _listen(BackendController backend) {
     backend.playback.addListener(_invalidateGesture);
-    backend.addListener(_invalidateGesture);
+    backend.playback.addListener(_syncClock);
+    _syncClock();
   }
 
   void _unlisten(BackendController backend) {
     backend.playback.removeListener(_invalidateGesture);
-    backend.removeListener(_invalidateGesture);
+    backend.playback.removeListener(_syncClock);
+  }
+
+  double _clockPosition(int duration) {
+    final advanced = _anchoredState is api.Playback_Playing
+        ? _clockElapsed.inMicroseconds / 1000.0
+        : 0.0;
+    return (_clockBase + advanced).clamp(0.0, duration.toDouble());
+  }
+
+  /// Rust remains authoritative. Only the progress widget interpolates locally
+  /// using the vsync clock, without sending an IPC event on every frame.
+  void _syncClock() {
+    final state = widget.backend.playback.value;
+    final previous = _anchoredState;
+    final (position, duration) = playbackTime(state);
+    final exact = position.toDouble();
+    if (state is api.Playback_Playing &&
+        previous is api.Playback_Playing &&
+        playbackTrackId(previous) == playbackTrackId(state)) {
+      final estimated = _clockPosition(duration);
+      final difference = exact - estimated;
+      _clockBase = difference.abs() <= 250
+          ? estimated + difference * 0.25
+          : exact;
+    } else {
+      _clockBase = exact;
+    }
+    _anchoredState = state;
+    _clockElapsed = Duration.zero;
+    _ticker.stop();
+    if (state is api.Playback_Playing && duration > position) {
+      _ticker.start();
+    }
   }
 
   void _invalidateGesture() {
     if (!_gestureInvalid &&
         _dragTrack != null &&
-        (widget.backend.busy ||
-            playbackTrackId(widget.backend.playback.value) != _dragTrack ||
+        (playbackTrackId(widget.backend.playback.value) != _dragTrack ||
             playbackTime(widget.backend.playback.value).$2 <= 0)) {
       setState(() {
         _gestureInvalid = true;
@@ -80,25 +127,26 @@ class _PlaybackProgressState extends State<PlaybackProgress> {
   @override
   void dispose() {
     _unlisten(widget.backend);
+    _ticker.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([widget.backend.playback, widget.backend]),
+    listenable: widget.backend.playback,
     builder: (context, _) {
       final state = widget.backend.playback.value;
       final track = playbackTrackId(state);
-      final (position, duration) = playbackTime(state);
-      final enabled = track != null && duration > 0 && !widget.backend.busy;
-      final value = (_drag ?? position.toDouble()).clamp(
+      final (_, duration) = playbackTime(state);
+      final enabled = track != null && duration > 0;
+      final value = (_drag ?? _clockPosition(duration)).clamp(
         0.0,
         math.max(1, duration).toDouble(),
       );
       if (widget.compact)
         return LinearProgressIndicator(
           minHeight: 2,
-          value: duration == 0 ? 0 : (position / duration).clamp(0, 1),
+          value: duration == 0 ? 0 : (value / duration).clamp(0, 1),
         );
       final slider = Slider(
         value: value,
@@ -125,7 +173,6 @@ class _PlaybackProgressState extends State<PlaybackProgress> {
                     !_gestureInvalid &&
                     _dragTrack != null &&
                     _dragTrack == playbackTrackId(current) &&
-                    !widget.backend.busy &&
                     playbackTime(current).$2 > 0;
                 setState(() {
                   _drag = null;
@@ -190,7 +237,6 @@ Object _transportSelection(BackendController backend) => (
       backend.queue.value!.total > BigInt.zero,
   backend.queue.value?.shuffle,
   backend.queue.value?.repeat,
-  backend.busy,
   playbackWantsAudio(backend.playback.value),
   backend.playback.value is api.Playback_Buffering,
 );
@@ -210,7 +256,7 @@ class TransportControls extends StatelessWidget {
     builder: (context, _) {
       final q = backend.queue.value;
       final state = backend.playback.value;
-      final enabled = q != null && q.total > BigInt.zero && !backend.busy;
+      final enabled = q != null && q.total > BigInt.zero;
       final accent = Theme.of(context).colorScheme.primary;
       final controls = <Widget>[
         IconButton(
@@ -431,10 +477,8 @@ class PlayerBar extends StatelessWidget {
                                 ? 'Пауза'
                                 : 'Воспроизвести',
                             onPressed:
-                                backend.busy ||
-                                    (backend.queue.value?.total ??
-                                            BigInt.zero) ==
-                                        BigInt.zero
+                                (backend.queue.value?.total ?? BigInt.zero) ==
+                                    BigInt.zero
                                 ? null
                                 : backend.togglePlayback,
                             icon: _PlaybackIcon(state: backend.playback.value),
@@ -622,8 +666,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
     return GestureDetector(
       onHorizontalDragEnd: (details) {
         final velocity = details.primaryVelocity ?? 0;
-        if (!b.busy &&
-            (b.queue.value?.total ?? BigInt.zero) > BigInt.zero &&
+        if ((b.queue.value?.total ?? BigInt.zero) > BigInt.zero &&
             velocity.abs() > 250) {
           b.transport(
             velocity < 0

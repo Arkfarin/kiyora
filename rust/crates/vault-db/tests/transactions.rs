@@ -307,7 +307,10 @@ fn future_schema_is_refused_without_changing_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection.execute_batch("PRAGMA user_version=2;").unwrap();
+    let future = vault_db::SCHEMA_VERSION + 1;
+    connection
+        .pragma_update(None, "user_version", future)
+        .unwrap();
     let original = std::fs::read(&path).unwrap();
     assert!(matches!(
         Database::open(&path, binding()),
@@ -317,7 +320,7 @@ fn future_schema_is_refused_without_changing_version() {
         connection
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        i64::from(future)
     );
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert_eq!(

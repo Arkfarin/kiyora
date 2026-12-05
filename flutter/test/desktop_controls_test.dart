@@ -30,6 +30,10 @@ class QueueApi extends TestApi {
     queue: testQueue,
     offset: offset,
     trackIds: ['first', 'second', 'third'].skip(offset).take(limit).toList(),
+    details: [
+      for (final _ in ['first', 'second', 'third'].skip(offset).take(limit))
+        null,
+    ],
   );
   @override
   Future<content.TrackDetail?> crateApiContentTrack({
@@ -212,12 +216,14 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      // A playing progress widget intentionally schedules vsync frames and
+      // must never be pumped until it stops to inspect its starting state.
+      await tester.pump();
       expect(find.text('-0:09'), findsOneWidget);
       expect(find.byTooltip('Добавить в любимые'), findsOneWidget);
       final queue = find.text('Очередь');
       await tester.ensureVisible(queue);
-      await tester.pumpAndSettle();
+      await tester.pump();
       await tester.tap(queue);
       expect(opened, 1);
       expect(tester.takeException(), isNull);
@@ -241,17 +247,19 @@ void main() {
     backend.playback.value = playing('second');
     await tester.pump();
     await gesture.up();
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(backend.transports, isEmpty);
     expect(tester.widget<Slider>(slider).value, 1000);
     await tester.tap(slider);
-    await tester.pumpAndSettle();
+    await tester.pump();
     expect(backend.transports, hasLength(1));
     expect(backend.transports.single, isA<api.Transport_Seek>());
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('busy state disables seek and mini player pause', (tester) async {
+  testWidgets('background busy state cannot disable seek or pause', (
+    tester,
+  ) async {
     backend.playback.value = playing('first');
     await tester.pumpWidget(
       MaterialApp(
@@ -282,17 +290,18 @@ void main() {
     backend.busy = true;
     backend.clearError();
     await tester.pump();
-    expect(tester.widget<Slider>(slider).onChanged, isNull);
-    expect(tester.widget<IconButton>(pause).onPressed, isNull);
+    expect(tester.widget<Slider>(slider).onChanged, isNotNull);
+    expect(tester.widget<IconButton>(pause).onPressed, isNotNull);
     backend.busy = false;
     backend.clearError();
     await tester.pump();
     await gesture.up();
     await tester.pumpAndSettle();
-    expect(backend.transports, isEmpty);
+    expect(backend.transports, hasLength(1));
+    expect(backend.transports.single, isA<api.Transport_Seek>());
     await tester.tap(pause);
     await tester.pumpAndSettle();
-    expect(backend.transports, [const api.Transport.pause()]);
+    expect(backend.transports.last, const api.Transport.pause());
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -310,14 +319,20 @@ void main() {
               tester.getCenter(handles.at(to)).dx,
               tester.getBottomLeft(find.byType(ReorderableListView)).dy - 24,
             )
-          : tester.getCenter(handles.at(to)) - const Offset(0, 30);
+          : tester.getCenter(handles.at(to)) - const Offset(0, 20);
+      final origin = tester.getCenter(handles.at(from));
       final gesture = await tester.startGesture(
-        tester.getCenter(handles.at(from)),
+        origin,
       );
       await gesture.moveBy(Offset(0, to > from ? 24 : -24));
       await tester.pump();
-      await gesture.moveTo(destination);
-      await tester.pump(const Duration(milliseconds: 500));
+      // Drag continuously across each virtualized row so ReorderableListView
+      // has a frame to update the insertion target at intermediate slots.
+      for (var step = 1; step <= 12; step++) {
+        await gesture.moveTo(Offset.lerp(origin, destination, step / 12)!);
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      await tester.pump(const Duration(milliseconds: 120));
       await gesture.up();
       await tester.pumpAndSettle();
       expect(backend.moves, [api.QueueEdit.move(from: from, to: to)]);

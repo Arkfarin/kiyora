@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
@@ -9,14 +10,24 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'app/music_shell.dart';
 import 'core/bridge/generated/frb_generated.dart';
 import 'core/bridge/generated/api.dart' as api;
+import 'core/bridge/generated/api/auth.dart' as auth;
 import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
+import 'core/performance/frame_monitor.dart';
 import 'core/theme/kiyora_theme.dart';
 import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  if (const bool.fromEnvironment('KIYORA_PROFILE')) {
+    KiyoraFrameMonitor(
+      budgetMicros: const int.fromEnvironment(
+        'KIYORA_FRAME_BUDGET_US',
+        defaultValue: 16667,
+      ),
+    ).install();
+  }
   // The owner outlives routes and widget rebuilding. Android Activity teardown
   // must not call Backend::shutdown; native playback owns that lifetime.
   runApp(KiyoraApp(backend: BackendController()));
@@ -40,11 +51,40 @@ class _KiyoraAppState extends State<KiyoraApp> {
   bool _bridgeReady = false;
   Object? _startupError;
   late final AppLifecycleListener _lifecycle;
-  Timer? _raiseTimer;
+  auth.Operation? _raiseOperation;
+  Future<void>? _raiseWatcher;
+  final Stopwatch _startupTimer = Stopwatch()..start();
+
+  void _startupStage(String stage) {
+    if (!const bool.fromEnvironment('KIYORA_PROFILE')) return;
+    stdout.writeln(
+      jsonEncode({
+        'kind': 'kiyora_startup',
+        'stage': stage,
+        'since_dart_app_init_ms': _startupTimer.elapsedMilliseconds,
+      }),
+    );
+  }
+
+  void _showLocalProfile() {
+    if (!mounted || !_loading || widget.backend.session == null) return;
+    // Local data is usable as soon as api.initialize returns. Remaining
+    // snapshot, auth status and network work can continue without holding a
+    // fullscreen spinner over the entire application.
+    setState(() => _loading = false);
+    _startupStage('local_profile_available');
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _startupStage('local_shell_frame_scheduled');
+    });
+  }
 
   @override
   void initState() {
     super.initState();
+    widget.backend.addListener(_showLocalProfile);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _startupStage('first_flutter_frame_scheduled');
+    });
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         if (Platform.isAndroid) return AppExitResponse.exit;
@@ -88,6 +128,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
       if (Platform.isLinux || Platform.isAndroid) {
         await (_loadingPreferences ??= _loadPreferences());
       }
+      _startupStage('preferences_ready');
       if (_exiting || !mounted) return;
       final root = File(Platform.resolvedExecutable).parent.path;
       if (!_bridgeReady) {
@@ -101,6 +142,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
         await RustLib.init(externalLibrary: ExternalLibrary.open(library));
         _bridgeReady = true;
       }
+      _startupStage('rust_bridge_ready');
       if (_exiting || !mounted) return;
       final window = Platform.isWindows
           ? await _host.invokeMethod<int>('windowHandle')
@@ -109,28 +151,38 @@ class _KiyoraAppState extends State<KiyoraApp> {
         resources: root,
         windowHandle: window == null ? null : BigInt.from(window),
       );
+      _startupStage('backend_ready');
       if (_exiting || !mounted) return;
-      if (!Platform.isAndroid) {
-        _raiseTimer ??= Timer.periodic(const Duration(milliseconds: 500), (
-          _,
-        ) async {
-          try {
-            if (await api.takeWindowRaiseRequest())
-              await _host.invokeMethod<void>('raise');
-          } catch (e) {
-            // A failed host integration is visible, rather than an unhandled
-            // periodic callback or a silent media-key failure.
-            _raiseTimer?.cancel();
-            await widget.backend.action(() async {
-              throw e;
-            });
-          }
-        });
-      }
+      if (!Platform.isAndroid) _raiseWatcher ??= _watchWindowRaise();
     } catch (e) {
       if (mounted) setState(() => _startupError = e);
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _watchWindowRaise() async {
+    auth.Operation? operation;
+    try {
+      operation = await auth.Operation.newInstance();
+      if (!mounted || _exiting) return;
+      _raiseOperation = operation;
+      while (mounted && !_exiting) {
+        final requested = await api.waitWindowRaiseRequest(
+          operation: operation,
+        );
+        if (!requested || !mounted || _exiting) return;
+        await _host.invokeMethod<void>('raise');
+      }
+    } catch (e) {
+      if (mounted && !_exiting) {
+        _reportPreferencesError(
+          'Не удалось поднять окно по системной команде: $e',
+        );
+      }
+    } finally {
+      if (identical(_raiseOperation, operation)) _raiseOperation = null;
+      await operation?.cancel();
     }
   }
 
@@ -173,7 +225,9 @@ class _KiyoraAppState extends State<KiyoraApp> {
 
   @override
   void dispose() {
-    _raiseTimer?.cancel();
+    widget.backend.removeListener(_showLocalProfile);
+    final raiseOperation = _raiseOperation;
+    if (raiseOperation != null) unawaited(raiseOperation.cancel());
     _lifecycle.dispose();
     super.dispose();
   }

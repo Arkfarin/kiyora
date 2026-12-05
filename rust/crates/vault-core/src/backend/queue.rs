@@ -3,13 +3,14 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Queue {
     id: Uuid,
-    tracks: Vec<Uuid>,
+    tracks: Arc<Vec<Uuid>>,
     // Stable occurrence ranks restore the remaining sequence, including duplicates.
-    order: Vec<usize>,
+    order: Arc<Vec<usize>>,
     position: Option<usize>,
     revision: u64,
     repeat: RepeatMode,
     shuffle: bool,
+    persistence: Option<QueuePersistence>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueInfo {
@@ -40,7 +41,7 @@ impl Queue {
         }
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
 struct PlaybackPreferences {
     repeat: RepeatMode,
     shuffle: bool,
@@ -51,41 +52,184 @@ struct QueueCheckpoint {
     order: Vec<usize>,
     position: Option<usize>,
 }
-fn persist_local(lease: &ProfileLease, name: &str, value: &impl Serialize) -> Result<(), ApiError> {
+struct QueueSave {
+    checkpoint: QueueCheckpointSnapshot,
+    preferences: PlaybackPreferences,
+}
+struct QueueCheckpointSnapshot {
+    tracks: Arc<Vec<Uuid>>,
+    order: Arc<Vec<usize>>,
+    position: Option<usize>,
+}
+#[derive(Serialize)]
+struct QueueCheckpointRef<'a> {
+    tracks: &'a [Uuid],
+    order: &'a [usize],
+    position: Option<usize>,
+}
+
+/// One bounded, independently owned disk writer per active profile. The queue
+/// publisher only replaces the latest snapshot and sends a one-slot wakeup.
+/// Disk serialization, fsync, and rename never run under the session mutex.
+struct QueuePersistence {
+    pending: Arc<std::sync::Mutex<Option<QueueSave>>>,
+    notify: Option<std::sync::mpsc::SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<Result<(), ApiError>>>,
+}
+
+impl QueuePersistence {
+    fn start(directory: std::path::PathBuf) -> Result<Self, ApiError> {
+        let pending = Arc::new(std::sync::Mutex::new(None::<QueueSave>));
+        let shared = pending.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<()>(1);
+        let worker = std::thread::Builder::new()
+            .name("kiyora-queue-checkpoint".to_string())
+            .spawn(move || {
+                let mut last_error = None;
+                while receiver.recv().is_ok() {
+                    // Merge a rapid burst of Next/Previous or queue edits.
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    while receiver.try_recv().is_ok() {}
+                    let save = shared
+                        .lock()
+                        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                        .take();
+                    if let Some(save) = save {
+                        if let Err(error) = persist_queue_save(&directory, &save) {
+                            last_error = Some(error);
+                            tracing::warn!("could not checkpoint playback queue");
+                        } else {
+                            last_error = None;
+                        }
+                    }
+                }
+                // A shutdown may race a producer that had just replaced the
+                // pending snapshot. Persist it before acknowledging close.
+                if let Some(save) = shared
+                    .lock()
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                    .take()
+                {
+                    persist_queue_save(&directory, &save)?;
+                    last_error = None;
+                }
+                last_error.map_or(Ok(()), Err)
+            })?;
+        Ok(Self {
+            pending,
+            notify: Some(sender),
+            worker: Some(worker),
+        })
+    }
+
+    fn publish(&self, save: QueueSave) -> Result<(), ApiError> {
+        *self
+            .pending
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))? = Some(save);
+        if let Some(sender) = &self.notify {
+            match sender.try_send(()) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(())) => {
+                    Err(ApiError::new(ErrorCode::Closed))
+                }
+            }
+        } else {
+            Err(ApiError::new(ErrorCode::Closed))
+        }
+    }
+
+    fn finish(mut self) -> Result<(), ApiError> {
+        self.notify.take();
+        self.worker
+            .take()
+            .ok_or_else(|| ApiError::new(ErrorCode::Closed))?
+            .join()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
+}
+
+fn persist_queue_save(directory: &std::path::Path, save: &QueueSave) -> Result<(), ApiError> {
+    persist_local_directory(
+        directory,
+        "playback-queue.v1.json",
+        &QueueCheckpointRef {
+            tracks: save.checkpoint.tracks.as_slice(),
+            order: save.checkpoint.order.as_slice(),
+            position: save.checkpoint.position,
+        },
+    )?;
+    persist_local_directory(directory, "playback-preferences.v1.json", &save.preferences)
+}
+
+fn persist_local_directory(
+    directory: &std::path::Path,
+    name: &str,
+    value: &impl Serialize,
+) -> Result<(), ApiError> {
     use std::io::Write;
-    let mut file = tempfile::NamedTempFile::new_in(lease.directory())?;
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
     serde_json::to_writer(&mut file, value).map_err(|_| ApiError::new(ErrorCode::Internal))?;
     file.flush()?;
     file.as_file().sync_all()?;
-    file.persist(lease.directory().join(name))
+    file.persist(directory.join(name))
         .map_err(|e| ApiError::from(e.error))?;
     #[cfg(unix)]
-    std::fs::File::open(lease.directory())?.sync_all()?;
+    std::fs::File::open(directory)?.sync_all()?;
     Ok(())
 }
+#[cfg(test)]
+fn persist_local(lease: &ProfileLease, name: &str, value: &impl Serialize) -> Result<(), ApiError> {
+    persist_local_directory(lease.directory(), name, value)
+}
+#[cfg(test)]
 impl PlaybackPreferences {
     fn save(&self, lease: &ProfileLease) -> Result<(), ApiError> {
         persist_local(lease, "playback-preferences.v1.json", self)
     }
 }
 impl Queue {
+    #[cfg(test)]
     fn save_checkpoint(&self, lease: &ProfileLease) -> Result<(), ApiError> {
         persist_local(
             lease,
             "playback-queue.v1.json",
             &QueueCheckpoint {
-                tracks: self.tracks.clone(),
-                order: self.order.clone(),
+                tracks: self.tracks.as_ref().clone(),
+                order: self.order.as_ref().clone(),
                 position: self.position,
             },
         )
     }
     fn checkpoint(&self, lease: &ProfileLease) {
-        // Local listening history is independent of the vault protocol. A full
-        // disk must not interrupt audio or invalidate a confirmed queue edit.
-        if self.save_checkpoint(lease).is_err() {
+        let snapshot = QueueSave {
+            checkpoint: QueueCheckpointSnapshot {
+                tracks: self.tracks.clone(),
+                order: self.order.clone(),
+                position: self.position,
+            },
+            preferences: PlaybackPreferences {
+                repeat: self.repeat,
+                shuffle: self.shuffle,
+            },
+        };
+        if let Some(writer) = &self.persistence {
+            if writer.publish(snapshot).is_err() {
+                tracing::warn!("could not schedule playback checkpoint");
+            }
+        } else if persist_queue_save(lease.directory(), &snapshot).is_err() {
+            // This path is only used if the background writer failed to start.
             tracing::warn!("could not save local playback queue");
         }
+    }
+
+    pub(super) async fn finish_checkpoint(&mut self) -> Result<(), ApiError> {
+        if let Some(writer) = self.persistence.take() {
+            tokio::task::spawn_blocking(move || writer.finish())
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+        }
+        Ok(())
     }
     pub(super) fn load_preferences(lease: &ProfileLease) -> Self {
         let path = lease.directory().join("playback-preferences.v1.json");
@@ -115,12 +259,19 @@ impl Queue {
                 let mut ranks = saved.order.clone();
                 ranks.sort_unstable();
                 if ranks.iter().copied().eq(0..count) {
-                    queue.tracks = saved.tracks;
-                    queue.order = saved.order;
+                    queue.tracks = Arc::new(saved.tracks);
+                    queue.order = Arc::new(saved.order);
                     queue.position = saved.position;
                 }
             }
         }
+        queue.persistence = match QueuePersistence::start(lease.directory().to_path_buf()) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                tracing::warn!(?error, "could not start playback queue writer");
+                None
+            }
+        };
         queue
     }
 }
@@ -190,12 +341,14 @@ impl Backend {
                 playback.stop()?;
             }
             let (repeat, shuffle) = (s.queue.repeat, s.queue.shuffle);
+            let persistence = s.queue.persistence.take();
             s.queue = Queue {
                 id: Uuid::new_v4(),
                 position: (!tracks.is_empty()).then_some(position as usize),
-                order: (0..tracks.len()).collect(),
-                tracks,
+                order: Arc::new((0..tracks.len()).collect()),
+                tracks: Arc::new(tracks),
                 repeat,
+                persistence,
                 ..Queue::default()
             };
             if shuffle {
@@ -362,7 +515,7 @@ impl Backend {
             Some(generation) => generation,
             None => self.playback_generation(session_id).await?,
         };
-        let (reader, queued_tracks, queue_id, queue_revision) = {
+        let (reader, queued_tracks, position, repeat, queue_id, queue_revision) = {
             let guard = self.session.lock().await;
             let s = guard
                 .as_ref()
@@ -373,11 +526,37 @@ impl Backend {
                     .clone()
                     .ok_or_else(|| ApiError::new(ErrorCode::NoVault))?,
                 s.queue.tracks.clone(),
+                s.queue.position,
+                s.queue.repeat,
                 s.queue.id,
                 s.queue.revision,
             )
         };
-        let existing = reader.existing_track_ids(queued_tracks).await?;
+        // Most Next/Previous actions inspect one or two live tracks. Query
+        // their membership in small indexed batches rather than cloning and
+        // checking an entire 100,000-entry queue on every navigation.
+        let count = queued_tracks.len();
+        let extra =
+            usize::from(ended.is_some() && repeat == RepeatMode::Track && position.is_some());
+        let mut next = None;
+        for start in (0..count + extra).step_by(32) {
+            let candidates = (start..(start + 32).min(count + extra))
+                .filter_map(|step| {
+                    navigation_candidate(count, position, repeat, forward, extra != 0, step)
+                        .map(|index| (index, queued_tracks[index]))
+                })
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                break;
+            }
+            let existing = reader
+                .existing_track_ids(candidates.iter().map(|(_, id)| *id).collect())
+                .await?;
+            if let Some((index, _)) = candidates.iter().find(|(_, id)| existing.contains(id)) {
+                next = Some(*index);
+                break;
+            }
+        }
         let (info, context, pending) = {
             let mut guard = self.session.lock().await;
             let s = guard
@@ -393,9 +572,6 @@ impl Backend {
             if ended.is_some() && s.playback_id != ended {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
-            let next = next_position(&s.queue, forward, ended.is_some(), |id| {
-                existing.contains(id)
-            });
             s.queue.position = next;
             s.queue.revision = s.queue.revision.wrapping_add(1);
             s.queue.checkpoint(&s.lease);
@@ -433,6 +609,43 @@ pub enum QueueAction {
     Repeat { mode: RepeatMode },
     Shuffle { enabled: bool },
 }
+fn navigation_candidate(
+    count: usize,
+    position: Option<usize>,
+    repeat: RepeatMode,
+    forward: bool,
+    ended_track_repeat: bool,
+    step: usize,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if ended_track_repeat && step == 0 {
+        return position;
+    }
+    let step = step.checked_sub(usize::from(ended_track_repeat))?;
+    let Some(current) = position else {
+        return (step < count).then_some(if forward { step } else { count - step - 1 });
+    };
+    let delta = step + 1;
+    if forward {
+        let candidate = current.checked_add(delta)?;
+        if candidate < count {
+            Some(candidate)
+        } else if repeat == RepeatMode::Queue {
+            Some(candidate % count)
+        } else {
+            None
+        }
+    } else if let Some(candidate) = current.checked_sub(delta) {
+        Some(candidate)
+    } else if repeat == RepeatMode::Queue {
+        Some((current + count - delta % count) % count)
+    } else {
+        None
+    }
+}
+#[cfg(test)]
 fn next_position(
     queue: &Queue,
     forward: bool,
@@ -484,7 +697,7 @@ impl Queue {
         let invalid = || ApiError::new(ErrorCode::InvalidInput);
         let mut restart = false;
         if self.order.len() != self.tracks.len() {
-            self.order = (0..self.tracks.len()).collect();
+            self.order = Arc::new((0..self.tracks.len()).collect());
         }
         match action {
             QueueAction::Append { track_ids, next } => {
@@ -502,13 +715,13 @@ impl Queue {
                 } else {
                     self.tracks.len()
                 };
-                for old in &mut self.order {
+                for old in Arc::make_mut(&mut self.order).iter_mut() {
                     if *old >= rank {
                         *old += track_ids.len();
                     }
                 }
-                self.order.splice(at..at, rank..rank + track_ids.len());
-                self.tracks.splice(at..at, track_ids);
+                Arc::make_mut(&mut self.order).splice(at..at, rank..rank + track_ids.len());
+                Arc::make_mut(&mut self.tracks).splice(at..at, track_ids);
                 if self.position.is_none() && !self.tracks.is_empty() {
                     self.position = Some(0);
                 }
@@ -517,9 +730,9 @@ impl Queue {
                 if index >= self.tracks.len() {
                     return Err(invalid());
                 }
-                self.tracks.remove(index);
-                let removed = self.order.remove(index);
-                for rank in &mut self.order {
+                Arc::make_mut(&mut self.tracks).remove(index);
+                let removed = Arc::make_mut(&mut self.order).remove(index);
+                for rank in Arc::make_mut(&mut self.order).iter_mut() {
                     if *rank > removed {
                         *rank -= 1;
                     }
@@ -541,10 +754,10 @@ impl Queue {
                 if from >= self.tracks.len() || to >= self.tracks.len() {
                     return Err(invalid());
                 }
-                let track = self.tracks.remove(from);
-                self.tracks.insert(to, track);
+                let track = Arc::make_mut(&mut self.tracks).remove(from);
+                Arc::make_mut(&mut self.tracks).insert(to, track);
                 // An explicit user reorder becomes the new sequential order.
-                self.order = (0..self.tracks.len()).collect();
+                self.order = Arc::new((0..self.tracks.len()).collect());
                 self.position = self.position.map(|p| {
                     if p == from {
                         to
@@ -568,10 +781,9 @@ impl Queue {
             QueueAction::Shuffle { enabled } => {
                 let start = self.position.map_or(0, |p| p + 1);
                 if enabled != self.shuffle {
-                    let mut tail: Vec<_> = self
-                        .tracks
+                    let mut tail: Vec<_> = Arc::make_mut(&mut self.tracks)
                         .drain(start..)
-                        .zip(self.order.drain(start..))
+                        .zip(Arc::make_mut(&mut self.order).drain(start..))
                         .map(|(id, rank)| (Uuid::new_v4(), rank, id))
                         .collect();
                     if enabled {
@@ -580,8 +792,8 @@ impl Queue {
                         tail.sort_unstable_by_key(|(_, rank, _)| *rank);
                     }
                     for (_, rank, id) in tail {
-                        self.tracks.push(id);
-                        self.order.push(rank);
+                        Arc::make_mut(&mut self.tracks).push(id);
+                        Arc::make_mut(&mut self.order).push(rank);
                     }
                 }
                 self.shuffle = enabled;
@@ -620,24 +832,6 @@ impl Backend {
             check_session(s, session_id)?;
             if s.queue.id != queue_id || s.queue.revision != revision {
                 return Err(ApiError::new(ErrorCode::Conflict));
-            }
-            if matches!(
-                action,
-                QueueAction::Repeat { .. } | QueueAction::Shuffle { .. }
-            ) {
-                let preferences = PlaybackPreferences {
-                    repeat: if let QueueAction::Repeat { mode } = action {
-                        mode
-                    } else {
-                        s.queue.repeat
-                    },
-                    shuffle: if let QueueAction::Shuffle { enabled } = action {
-                        enabled
-                    } else {
-                        s.queue.shuffle
-                    },
-                };
-                preferences.save(&s.lease)?;
             }
             let restart = s.queue.edit(action)?;
             s.queue.checkpoint(&s.lease);
@@ -709,6 +903,29 @@ mod tests {
         .unwrap();
         backend.session.lock().await.as_mut().unwrap().reader = Some(ProjectionReader::new(db));
         (temp, backend, session_id, track)
+    }
+
+    #[tokio::test]
+    #[ignore = "manual 100k queue performance benchmark"]
+    async fn benchmark_large_queue_navigation() {
+        let (_temp, backend, session_id, track) = playback_fixture().await;
+        let start = std::time::Instant::now();
+        backend
+            .set_queue(session_id, vec![track; 100_000], 0, false)
+            .await
+            .unwrap();
+        eprintln!("100k queue install: {:?}", start.elapsed());
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            backend
+                .reserve_advance_queue(session_id, true, None, None)
+                .await
+                .unwrap();
+            eprintln!("100k queue advance: {:?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
+        backend.shutdown().await.unwrap();
+        eprintln!("100k queue shutdown: {:?}", start.elapsed());
     }
 
     #[tokio::test]
@@ -849,7 +1066,7 @@ mod tests {
         let duplicate = Uuid::new_v4();
         let mut queue = Queue {
             id: Uuid::new_v4(),
-            tracks: vec![duplicate, Uuid::new_v4(), duplicate, Uuid::new_v4()],
+            tracks: Arc::new(vec![duplicate, Uuid::new_v4(), duplicate, Uuid::new_v4()]),
             position: Some(1),
             ..Queue::default()
         };
@@ -891,26 +1108,26 @@ mod tests {
         let mut ids: Vec<_> = (0..20).map(|_| Uuid::new_v4()).collect();
         ids[7] = ids[6];
         let mut q = Queue {
-            tracks: ids.clone(),
+            tracks: Arc::new(ids.clone()),
             position: Some(3),
             ..Queue::default()
         };
         q.edit(QueueAction::Shuffle { enabled: true }).unwrap();
         assert_eq!(&q.tracks[..4], &ids[..4]);
-        let mut sorted = q.tracks.clone();
+        let mut sorted = q.tracks.as_ref().clone();
         sorted.sort();
         let mut original = ids.clone();
         original.sort();
         assert_eq!(sorted, original);
         q.edit(QueueAction::Shuffle { enabled: false }).unwrap();
-        assert_eq!(q.tracks, ids);
+        assert_eq!(q.tracks.as_ref(), &ids);
         assert_eq!(q.position, Some(3));
     }
     #[test]
     fn toggling_after_navigation_preserves_history_and_restores_only_unplayed_occurrences() {
         let ids: Vec<_> = (0..24).map(|_| Uuid::new_v4()).collect();
         let mut q = Queue {
-            tracks: ids,
+            tracks: Arc::new(ids),
             position: Some(2),
             ..Queue::default()
         };
@@ -934,14 +1151,14 @@ mod tests {
     fn empty_and_finished_queue_can_start_again() {
         let mut q = Queue::default();
         assert_eq!(next_position(&q, true, false, |_| true), None);
-        q.tracks = vec![Uuid::new_v4(), Uuid::new_v4()];
+        q.tracks = Arc::new(vec![Uuid::new_v4(), Uuid::new_v4()]);
         assert_eq!(next_position(&q, true, false, |_| true), Some(0));
     }
     #[test]
     fn reorder_preserves_current_occurrence_and_rejects_stale_indices() {
         let ids = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let mut queue = Queue {
-            tracks: ids.clone(),
+            tracks: Arc::new(ids.clone()),
             position: Some(1),
             ..Queue::default()
         };
@@ -956,7 +1173,7 @@ mod tests {
     fn repeat_skips_deleted_and_track_repeat_only_applies_at_end() {
         let ids = vec![Uuid::new_v4(), Uuid::new_v4()];
         let mut q = Queue {
-            tracks: ids.clone(),
+            tracks: Arc::new(ids.clone()),
             position: Some(1),
             repeat: RepeatMode::Queue,
             ..Queue::default()
@@ -969,5 +1186,80 @@ mod tests {
         q.position = Some(0);
         q.repeat = RepeatMode::Off;
         assert_eq!(next_position(&q, false, false, |_| true), None);
+    }
+
+    #[test]
+    fn batched_navigation_preserves_legacy_order_for_all_small_queues() {
+        for count in 0..=8 {
+            let tracks = (0..count)
+                .map(|i| Uuid::from_u128(1 + i as u128))
+                .collect::<Vec<_>>();
+            for mask in 0..(1usize << count) {
+                for p in 0..=count {
+                    for repeat in [RepeatMode::Off, RepeatMode::Queue, RepeatMode::Track] {
+                        for forward in [false, true] {
+                            for ended in [false, true] {
+                                let position = (p < count).then_some(p);
+                                let queue = Queue {
+                                    tracks: Arc::new(tracks.clone()),
+                                    position,
+                                    repeat,
+                                    ..Queue::default()
+                                };
+                                let exists =
+                                    |id: &Uuid| (mask & (1 << (id.as_u128() as usize - 1))) != 0;
+                                let reference = next_position(&queue, forward, ended, exists);
+                                let extra =
+                                    ended && repeat == RepeatMode::Track && position.is_some();
+                                let observed = (0..count + usize::from(extra))
+                                    .filter_map(|step| {
+                                        navigation_candidate(
+                                            count, position, repeat, forward, extra, step,
+                                        )
+                                    })
+                                    .find(|index| exists(&tracks[*index]));
+                                assert_eq!(
+                                    observed, reference,
+                                    "count={count} mask={mask} position={position:?} repeat={repeat:?} forward={forward} ended={ended}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_checkpoint_flushes_latest_snapshot_and_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::at(temp.path()).unwrap();
+        let id = store.create("Queue checkpoint".into()).unwrap().profile_id;
+        let lease = store.acquire(id).unwrap();
+        let mut queue = Queue::load_preferences(&lease);
+        let duplicate = Uuid::new_v4();
+        queue.tracks = Arc::new(vec![duplicate; 100_000]);
+        queue.order = Arc::new((0..100_000).collect());
+        queue.repeat = RepeatMode::Queue;
+        queue.shuffle = true;
+        for position in 0..128 {
+            queue.position = Some(position);
+            queue.checkpoint(&lease);
+        }
+        queue.finish_checkpoint().await.unwrap();
+        let saved: QueueCheckpoint = serde_json::from_slice(
+            &std::fs::read(lease.directory().join("playback-queue.v1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.position, Some(127));
+        assert_eq!(saved.tracks.len(), 100_000);
+        assert_eq!(saved.tracks[99_999], duplicate);
+        assert!(saved.order.iter().copied().eq(0..100_000));
+        let prefs: PlaybackPreferences = serde_json::from_slice(
+            &std::fs::read(lease.directory().join("playback-preferences.v1.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prefs.repeat, RepeatMode::Queue);
+        assert!(prefs.shuffle);
     }
 }

@@ -1,62 +1,106 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../bridge/generated/api/auth.dart' as auth;
 import '../bridge/generated/api/content.dart' as content;
 
-// Preserve the byte identity across list recycling and player surfaces so
-// Flutter's decoded image cache can reuse an image. Scope by session and
-// digest; never reuse a response whose digest changed during the read.
+// Keep only small metadata references. Pixels are decoded from immutable,
+// profile-scoped, size-specific files; the original bytes never cross FRB.
 class _ArtworkCache {
-  static const _maxBytes = 16 * 1024 * 1024;
-  static const _maxEntries = 64;
-  static final _entries = LinkedHashMap<(String, String), content.Artwork>();
-  static final _pending = <(String, String), _ArtworkRequest>{};
-  static int _bytes = 0;
+  static const _maxEntries = 256;
+  static const _maxActive = 4;
+  static final _entries =
+      LinkedHashMap<(String, String, int), content.ArtworkPath>();
+  static final _pending = <(String, String, int), _ArtworkRequest>{};
+  static final _queued = Queue<_ArtworkRequest>();
+  static int _active = 0;
 
-  static content.Artwork? get((String, String) key) {
+  static content.ArtworkPath? get((String, String, int) key) {
     final value = _entries.remove(key);
     if (value != null) _entries[key] = value;
     return value;
   }
 
-  static content.Artwork put((String, String) key, content.Artwork artwork) {
+  static content.ArtworkPath put(
+    (String, String, int) key,
+    content.ArtworkPath artwork,
+  ) {
     final existing = get(key);
     if (existing != null) return existing;
-    if (artwork.bytes.length > _maxBytes) return artwork;
     _entries[key] = artwork;
-    _bytes += artwork.bytes.length;
-    while (_bytes > _maxBytes || _entries.length > _maxEntries) {
-      _bytes -= _entries.remove(_entries.keys.first)!.bytes.length;
+    while (_entries.length > _maxEntries) {
+      _entries.remove(_entries.keys.first);
     }
     return artwork;
   }
 
-  static _ArtworkRequest acquire((String, String) key, String track) {
+  static void invalidate((String, String, int) key) => _entries.remove(key);
+
+  static _ArtworkRequest acquire(
+    (String, String, int) key,
+    String track, {
+    bool priority = false,
+  }) {
     final request = _pending.putIfAbsent(
       key,
       () => _ArtworkRequest(key, track),
     );
     request.users++;
+    if (!request.started && !_queued.contains(request)) {
+      if (priority) {
+        _queued.addFirst(request);
+      } else {
+        _queued.addLast(request);
+      }
+      _pump();
+    }
     return request;
+  }
+
+  static void _pump() {
+    while (_active < _maxActive && _queued.isNotEmpty) {
+      final request = _queued.removeFirst();
+      if (request.abandoned) continue;
+      _active++;
+      unawaited(
+        request.start().whenComplete(() {
+          _active--;
+          _pump();
+        }),
+      );
+    }
   }
 }
 
 /// Concurrent surfaces showing the same cover share one bridge read. Leaving
 /// one surface must not cancel a read that another still needs.
 class _ArtworkRequest {
-  _ArtworkRequest(this.key, String track) {
-    future = _read(track);
-  }
-  final (String, String) key;
-  late final Future<content.Artwork?> future;
+  _ArtworkRequest(this.key, this.track);
+  final (String, String, int) key;
+  final String track;
+  final Completer<content.ArtworkPath?> _result = Completer();
+  Future<content.ArtworkPath?> get future => _result.future;
   auth.Operation? _operation;
   int users = 0;
   bool _abandoned = false;
+  bool _started = false;
+  bool get abandoned => _abandoned;
+  bool get started => _started;
 
-  Future<content.Artwork?> _read(String track) async {
+  Future<void> start() async {
+    if (_abandoned) return;
+    _started = true;
+    try {
+      _result.complete(await _read(track));
+    } catch (e, stack) {
+      _result.completeError(e, stack);
+    }
+  }
+
+  Future<content.ArtworkPath?> _read(String track) async {
     try {
       final operation = await auth.Operation.newInstance();
       if (_abandoned) {
@@ -64,12 +108,16 @@ class _ArtworkRequest {
         return null;
       }
       _operation = operation;
-      final artwork = await content.artwork(
+      final artwork = await content.artworkPath(
         sessionId: key.$1,
         trackId: track,
+        side: key.$3,
         operation: operation,
       );
-      if (_abandoned || artwork == null || artwork.digest != key.$2)
+      if (_abandoned ||
+          artwork == null ||
+          artwork.digest != key.$2 ||
+          artwork.side != key.$3)
         return null;
       return _ArtworkCache.put(key, artwork);
     } finally {
@@ -86,7 +134,50 @@ class _ArtworkRequest {
     if (identical(_ArtworkCache._pending[key], this)) {
       _ArtworkCache._pending.remove(key);
     }
+    if (!_started) {
+      _ArtworkCache._queued.remove(this);
+      _result.complete(null);
+      return;
+    }
     unawaited(_operation?.cancel().catchError((Object _) {}));
+  }
+}
+
+/// Palette extraction is comparatively expensive and should happen once per
+/// digest and brightness, even when the player is repeatedly opened.
+class _PaletteCache {
+  static const _maxEntries = 64;
+  static final _entries =
+      LinkedHashMap<(String, String, Brightness), ColorScheme>();
+  static final _pending = <(String, String, Brightness), Future<ColorScheme>>{};
+
+  static Future<ColorScheme> load(
+    (String, String, Brightness) key,
+    content.ArtworkPath artwork,
+  ) {
+    final cached = _entries.remove(key);
+    if (cached != null) {
+      _entries[key] = cached;
+      return Future.value(cached);
+    }
+    return _pending.putIfAbsent(key, () async {
+      try {
+        final scheme = await ColorScheme.fromImageProvider(
+          provider: ResizeImage(
+            FileImage(File(artwork.path)),
+            width: 128,
+            height: 128,
+            policy: ResizeImagePolicy.fit,
+          ),
+          brightness: key.$3,
+        );
+        _entries[key] = scheme;
+        if (_entries.length > _maxEntries) _entries.remove(_entries.keys.first);
+        return scheme;
+      } finally {
+        _pending.remove(key);
+      }
+    });
   }
 }
 
@@ -114,13 +205,28 @@ class MusicArtwork extends StatefulWidget {
 
 class _MusicArtworkState extends State<MusicArtwork> {
   _ArtworkRequest? _request;
-  Future<content.Artwork?>? _image;
+  Future<content.ArtworkPath?>? _image;
+  content.ArtworkPath? _ready;
+  double _devicePixelRatio = 1;
+  bool _initialized = false;
+  bool _retriedMissingFile = false;
   int _generation = 0;
   int _paletteGeneration = 0;
   @override
   void initState() {
     super.initState();
-    _load();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    if (!_initialized || ratio != _devicePixelRatio) {
+      _initialized = true;
+      _devicePixelRatio = ratio;
+      _retriedMissingFile = false;
+      _load();
+    }
   }
 
   @override
@@ -128,16 +234,26 @@ class _MusicArtworkState extends State<MusicArtwork> {
     super.didUpdateWidget(old);
     if (old.sessionId != widget.sessionId ||
         old.trackId != widget.trackId ||
-        old.digest != widget.digest)
+        old.digest != widget.digest ||
+        old.size != widget.size) {
+      _retriedMissingFile = false;
       _load();
-    else if (old.paletteBrightness != widget.paletteBrightness ||
+    } else if (old.paletteBrightness != widget.paletteBrightness ||
         (old.onColorScheme == null && widget.onColorScheme != null)) {
       _extractPalette();
     }
   }
 
+  int get _side {
+    final pixels = (widget.size * _devicePixelRatio).ceil();
+    for (final candidate in [64, 128, 256, 512, 1024]) {
+      if (pixels <= candidate) return candidate;
+    }
+    return 1024;
+  }
+
   void _load() {
-    _generation++;
+    final generation = ++_generation;
     _request?.release();
     _request = null;
     final session = widget.sessionId;
@@ -145,14 +261,33 @@ class _MusicArtworkState extends State<MusicArtwork> {
     final digest = widget.digest;
     if (track == null || digest == null) {
       _image = null;
+      _ready = null;
     } else {
-      final key = (session, digest);
+      final key = (session, digest, _side);
       final cached = _ArtworkCache.get(key);
       if (cached != null) {
+        _ready = cached;
         _image = Future.value(cached);
       } else {
-        _request = _ArtworkCache.acquire(key, track);
+        _ready = null;
+        _request = _ArtworkCache.acquire(
+          key,
+          track,
+          priority: widget.size >= 96,
+        );
         _image = _request!.future;
+        unawaited(
+          _image!.then(
+            (cover) {
+              if (!mounted || generation != _generation) return;
+              setState(() => _ready = cover);
+            },
+            onError: (Object _, StackTrace __) {
+              if (!mounted || generation != _generation) return;
+              setState(() => _ready = null);
+            },
+          ),
+        );
       }
     }
     _extractPalette();
@@ -172,15 +307,11 @@ class _MusicArtworkState extends State<MusicArtwork> {
             !mounted ||
             paletteGeneration != _paletteGeneration)
           return;
-        final scheme = await ColorScheme.fromImageProvider(
-          provider: ResizeImage(
-            MemoryImage(artwork.bytes),
-            width: 128,
-            height: 128,
-            policy: ResizeImagePolicy.fit,
-          ),
-          brightness: brightness,
-        );
+        final scheme = await _PaletteCache.load((
+          widget.sessionId,
+          artwork.digest,
+          brightness,
+        ), artwork);
         if (mounted && paletteGeneration == _paletteGeneration) {
           widget.onColorScheme?.call(scheme);
         }
@@ -199,37 +330,45 @@ class _MusicArtworkState extends State<MusicArtwork> {
   }
 
   @override
-  Widget build(BuildContext context) => SizedBox.square(
-    dimension: widget.size,
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(widget.round ? widget.size : 4),
-      child: FutureBuilder<content.Artwork?>(
-        key: ValueKey(_generation),
-        future: _image,
-        builder: (context, snapshot) {
-          final artwork = snapshot.data;
-          if (artwork != null) {
-            final pixels =
-                (widget.size * MediaQuery.devicePixelRatioOf(context))
-                    .ceil()
-                    .clamp(64, 1200);
-            return Image(
-              image: ResizeImage(
-                MemoryImage(artwork.bytes),
-                width: pixels,
-                height: pixels,
-                policy: ResizeImagePolicy.fit,
+  Widget build(BuildContext context) {
+    final artwork = _ready;
+    return SizedBox.square(
+      dimension: widget.size,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(widget.round ? widget.size : 4),
+        child: artwork == null
+            ? _fallback(context)
+            : Image(
+                image: ResizeImage(
+                  FileImage(File(artwork.path)),
+                  width: (widget.size * _devicePixelRatio).ceil(),
+                  policy: ResizeImagePolicy.fit,
+                ),
+                fit: BoxFit.cover,
+                excludeFromSemantics: true,
+                errorBuilder: (_, _, _) {
+                  if (!_retriedMissingFile) {
+                    _retriedMissingFile = true;
+                    final generation = _generation;
+                    _ArtworkCache.invalidate((
+                      widget.sessionId,
+                      artwork.digest,
+                      artwork.side,
+                    ));
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted && generation == _generation) {
+                        _load();
+                        setState(() {});
+                      }
+                    });
+                  }
+                  return _fallback(context);
+                },
               ),
-              fit: BoxFit.cover,
-              excludeFromSemantics: true,
-              errorBuilder: (_, _, _) => _fallback(context),
-            );
-          }
-          return _fallback(context);
-        },
       ),
-    ),
-  );
+    );
+  }
+
   Widget _fallback(BuildContext context) => ColoredBox(
     color: Theme.of(context).colorScheme.surfaceContainerHighest,
     child: Icon(

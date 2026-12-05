@@ -75,6 +75,17 @@ class TestApi extends RustLibApi {
   var runtimeMode = vault.Mode.authRequired;
   Completer<api.Playback>? playbackRead;
   api.Playback playbackState = const api.Playback.idle();
+  Completer<api.Playback>? controlGate;
+  Completer<auth.Authorization>? authorizationRead;
+  int authorizationReads = 0;
+  final controls = <api.Transport>[];
+  @override
+  Future<auth.Authorization> crateApiAuthStatus({required String sessionId}) {
+    authorizationReads++;
+    return authorizationRead?.future ??
+        Future.value(const auth.Authorization.ready());
+  }
+
   String sequence = '0';
   final trackReads = <(String, Completer<content.TrackDetail?>)>[];
   @override
@@ -91,7 +102,11 @@ class TestApi extends RustLibApi {
   Future<api.Playback> crateApiControl({
     required String sessionId,
     required api.Transport action,
-  }) async => playbackState;
+  }) async {
+    controls.add(action);
+    return controlGate == null ? playbackState : await controlGate!.future;
+  }
+
   @override
   Future<vault.Status> crateApiVaultStatus() async =>
       vault.Status(session: session, mode: runtimeMode);
@@ -154,6 +169,7 @@ class TestApi extends RustLibApi {
     ),
     offset: 0,
     trackIds: [],
+    details: [],
   );
   @override
   Future<api.Session> crateApiSwitchProfile({required String profileId}) async {
@@ -242,6 +258,78 @@ void main() {
     native.runtimeMode = vault.Mode.degradedReadonly;
     await controller.refresh();
     expect(controller.runtime?.mode, vault.Mode.degradedReadonly);
+  });
+  test('background operation cannot block interactive transport', () async {
+    await controller.start();
+    final importWork = Completer<void>();
+    final background = controller.action(() => importWork.future);
+    expect(controller.busy, true);
+    await controller.transport(const api.Transport.next());
+    expect(native.controls, [const api.Transport.next()]);
+    importWork.complete();
+    await background;
+  });
+  test('rapid interactive commands remain ordered and bounded', () async {
+    await controller.start();
+    native.controlGate = Completer<api.Playback>();
+    final first = controller.transport(const api.Transport.next());
+    final second = controller.transport(const api.Transport.previous());
+    await Future<void>.delayed(Duration.zero);
+    expect(native.controls, [const api.Transport.next()]);
+    native.controlGate!.complete(const api.Playback.idle());
+    await Future.wait([first, second]);
+    expect(native.controls, [
+      const api.Transport.next(),
+      const api.Transport.previous(),
+    ]);
+  });
+  testWidgets('slow auth refresh cannot hold up playback events', (
+    tester,
+  ) async {
+    await controller.start();
+    native.authorizationRead = Completer<auth.Authorization>();
+    final feed = native.feeds.single;
+    feed.emit(
+      const api.Notification(
+        session: TestApi.session,
+        sequence: '1',
+        change: api.Change.authChanged(),
+      ),
+    );
+    await tester.pump();
+    expect(native.authorizationReads, 1);
+    feed.emit(
+      const api.Notification(
+        session: TestApi.session,
+        sequence: '2',
+        change: api.Change.playback(
+          state: api.Playback.failed(code: 'Synthetic playback state'),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(controller.playback.value, isA<api.Playback_Failed>());
+    native.authorizationRead!.complete(const auth.Authorization.ready());
+    await tester.pump();
+    expect(controller.authorization, const auth.Authorization.ready());
+  });
+
+  testWidgets('sync progress is isolated from the global backend notifier', (
+    tester,
+  ) async {
+    await controller.start();
+    var rootNotifications = 0;
+    controller.addListener(() => rootNotifications++);
+    native.feeds.single.emit(
+      const api.Notification(
+        session: TestApi.session,
+        sequence: '1',
+        change: api.Change.sync_(running: true),
+      ),
+    );
+    await tester.pump();
+    expect(controller.syncRunning.value, true);
+    expect(rootNotifications, 0);
   });
 
   testWidgets('late A read cannot overwrite metadata after A to B to A', (

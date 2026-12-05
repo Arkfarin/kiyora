@@ -156,3 +156,40 @@ pub fn playback_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, MediaError> {
     }
     Ok(output)
 }
+
+/// Generate a bounded UI-sized cover on a background worker. Preserve alpha
+/// with PNG; use a compact JPEG only for opaque covers. This never runs in an
+/// audio callback and returns compressed bytes for an on-disk FileImage cache.
+pub fn ui_artwork_thumbnail(
+    bytes: &[u8],
+    side: u32,
+) -> Result<(Vec<u8>, &'static str), MediaError> {
+    if bytes.len() > MAX_ARTWORK_BYTES || ![64, 128, 256, 512, 1024].contains(&side) {
+        return Err(MediaError::Artwork);
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| MediaError::Artwork)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().map_err(|_| MediaError::Artwork)?;
+    let has_alpha = decoded.color().has_alpha();
+    let scaled = decoded.resize(side, side, image::imageops::FilterType::Lanczos3);
+    let mut output = Cursor::new(Vec::new());
+    let (format, mime) = if has_alpha {
+        (image::ImageFormat::Png, "image/png")
+    } else {
+        (image::ImageFormat::Jpeg, "image/jpeg")
+    };
+    scaled
+        .write_to(&mut output, format)
+        .map_err(|_| MediaError::Artwork)?;
+    let bytes = output.into_inner();
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(MediaError::Artwork);
+    }
+    Ok((bytes, mime))
+}

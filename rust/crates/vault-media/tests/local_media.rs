@@ -62,6 +62,21 @@ fn notification_thumbnail_is_bounded_and_rejects_malformed_images() {
     assert!(vault_media::playback_thumbnail(b"not an image").is_err());
 }
 
+#[test]
+fn ui_cover_thumbnails_preserve_alpha_and_sizes() {
+    let rgba = image::RgbaImage::from_pixel(640, 480, image::Rgba([80, 40, 20, 120]));
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    rgba.write_to(&mut encoded, image::ImageFormat::Png)
+        .unwrap();
+    let (bytes, mime) = vault_media::ui_artwork_thumbnail(encoded.get_ref(), 128).unwrap();
+    assert_eq!(mime, "image/png");
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), (128, 96));
+    assert_eq!(decoded.to_rgba8().get_pixel(0, 0)[3], 120);
+    assert!(vault_media::ui_artwork_thumbnail(encoded.get_ref(), 120).is_err());
+    assert!(vault_media::ui_artwork_thumbnail(b"invalid", 128).is_err());
+}
+
 #[tokio::test(start_paused = true)]
 async fn downloads_honor_telegram_flood_wait_before_retrying() {
     let dir = tempdir().unwrap();

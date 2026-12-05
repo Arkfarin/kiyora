@@ -5,6 +5,222 @@ use vault_domain::*;
 use vault_protocol::Record;
 
 #[test]
+fn upgrade_from_v1_rebuilds_order_and_keeps_duplicate_entries() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("vault.sqlite");
+    let binding = Binding {
+        vault_id: Uuid::new_v4(),
+        owner_id: UserId::new(42).unwrap(),
+        chat_id: ChatId::new(-100).unwrap(),
+    };
+    let playlist = Uuid::new_v4();
+    let track = Uuid::new_v4();
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let mut database = Database::open(&path, binding).unwrap();
+    for (index, (entity_id, action)) in [
+        (
+            track,
+            Action::TrackRegister {
+                metadata: Metadata {
+                    title: "Тест".into(),
+                    performer: "Singer".into(),
+                    ..Default::default()
+                },
+                source: Source {
+                    source_id: Uuid::new_v4(),
+                    chat_id: binding.chat_id,
+                    message_id: MessageId::new(1).unwrap(),
+                    sha256: None,
+                    size_bytes: None,
+                },
+            },
+        ),
+        (
+            playlist,
+            Action::PlaylistCreate {
+                title: "Saved".into(),
+            },
+        ),
+        (
+            playlist,
+            Action::PlaylistTrackAdd {
+                track_id: track,
+                entry_id: a,
+                after_entry_id: None,
+            },
+        ),
+        (
+            playlist,
+            Action::PlaylistTrackAdd {
+                track_id: track,
+                entry_id: b,
+                after_entry_id: Some(a),
+            },
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        database
+            .apply_record(
+                MessageId::new(index as i64 + 10).unwrap(),
+                &Record::Event(Box::new(Event {
+                    vault_id: binding.vault_id,
+                    op_id: Uuid::new_v4(),
+                    device_id: "device".into(),
+                    base_generation: 0,
+                    entity_id,
+                    action,
+                })),
+            )
+            .unwrap();
+    }
+    let expected = database.playlist_detail(playlist, 0, 10).unwrap().unwrap();
+    drop(database);
+
+    // This is the shipped v1 storage with its original rows intact.
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch("DROP TABLE playlist_positions; DROP TABLE playlist_position_ready; PRAGMA user_version=1;")
+        .unwrap();
+    drop(connection);
+    let upgraded = Database::open(&path, binding).unwrap();
+    upgraded.validate().unwrap();
+    let actual = upgraded.playlist_detail(playlist, 0, 10).unwrap().unwrap();
+    assert_eq!(
+        actual
+            .items
+            .iter()
+            .map(|v| v.entry.entry_id)
+            .collect::<Vec<_>>(),
+        expected
+            .items
+            .iter()
+            .map(|v| v.entry.entry_id)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        upgraded.playlist_track_ids(playlist).unwrap().unwrap(),
+        [track, track]
+    );
+    assert_eq!(actual.items[1].position, 1);
+    assert_eq!(actual.items[1].next_entry_id, None);
+    let readonly = Database::open_reader(&path, binding).unwrap();
+    assert_eq!(readonly.cursor().unwrap(), 13);
+    assert_eq!(readonly.snapshot_with_cursor().unwrap().1, 13);
+    drop(readonly);
+    drop(upgraded);
+
+    // Simulate a power loss after migrating the schema but before committing
+    // the materialized order. The next open must recover even at version 2.
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute("DELETE FROM playlist_positions", [])
+        .unwrap();
+    connection
+        .execute("DELETE FROM playlist_position_ready", [])
+        .unwrap();
+    drop(connection);
+    assert!(Database::open_reader(&path, binding).is_err());
+    let recovered = Database::open(&path, binding).unwrap();
+    assert_eq!(
+        recovered.playlist_track_ids(playlist).unwrap().unwrap(),
+        [track, track]
+    );
+    recovered.validate().unwrap();
+}
+
+#[test]
+fn sequential_replay_appends_and_nonterminal_insert_keep_exact_reducer_order() {
+    let binding = Binding {
+        vault_id: Uuid::new_v4(),
+        owner_id: UserId::new(42).unwrap(),
+        chat_id: ChatId::new(-100).unwrap(),
+    };
+    let mut db = Database::memory(binding).unwrap();
+    let track = Uuid::new_v4();
+    let playlist = Uuid::new_v4();
+    let mut message = 10;
+    let mut apply = |entity_id: Uuid, action: Action| {
+        let current = message;
+        message += 1;
+        db.apply_record(
+            MessageId::new(current).unwrap(),
+            &Record::Event(Box::new(Event {
+                vault_id: binding.vault_id,
+                op_id: Uuid::new_v4(),
+                device_id: "device".into(),
+                base_generation: 0,
+                entity_id,
+                action,
+            })),
+        )
+        .unwrap();
+    };
+    apply(
+        track,
+        Action::TrackRegister {
+            metadata: Metadata {
+                title: "One song, many entries".into(),
+                ..Default::default()
+            },
+            source: Source {
+                source_id: Uuid::new_v4(),
+                chat_id: binding.chat_id,
+                message_id: MessageId::new(1).unwrap(),
+                sha256: None,
+                size_bytes: None,
+            },
+        },
+    );
+    apply(
+        playlist,
+        Action::PlaylistCreate {
+            title: "Long".into(),
+        },
+    );
+    let mut tail = None;
+    for i in 0..250 {
+        let entry_id = Uuid::from_u128(10_000 + i);
+        apply(
+            playlist,
+            Action::PlaylistTrackAdd {
+                track_id: track,
+                entry_id,
+                after_entry_id: tail,
+            },
+        );
+        tail = Some(entry_id);
+    }
+    // A new root-level sibling is *not* the child of the terminal item; this
+    // exercises the fallback rebuild as well as the incremental append path.
+    apply(
+        playlist,
+        Action::PlaylistTrackAdd {
+            track_id: track,
+            entry_id: Uuid::from_u128(200_000),
+            after_entry_id: None,
+        },
+    );
+    let expected = db.state().unwrap().playlist_order(playlist).unwrap();
+    let detail = db.playlist_detail(playlist, 0, 500).unwrap().unwrap();
+    assert_eq!(detail.total, 251);
+    assert_eq!(
+        detail
+            .items
+            .iter()
+            .map(|row| row.entry.entry_id)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        db.playlist_track_ids(playlist).unwrap().unwrap(),
+        vec![track; 251]
+    );
+}
+
+#[test]
 fn downloaded_filter_and_sort_apply_before_pagination() {
     let binding = Binding {
         vault_id: Uuid::new_v4(),
@@ -116,6 +332,17 @@ fn downloaded_filter_and_sort_apply_before_pagination() {
         vec![ids[0], ids[2]]
     );
     assert!(db.existing_track_ids(&[]).unwrap().is_empty());
+    let missing = Uuid::new_v4();
+    let batch = db
+        .tracks_by_ids(&[ids[2], missing, ids[0], ids[2]])
+        .unwrap();
+    assert_eq!(batch.len(), 4);
+    assert_eq!(batch[0].as_ref().unwrap().track_id, ids[2]);
+    assert_eq!(batch[0].as_ref().unwrap().sources.len(), 2);
+    assert!(batch[1].is_none());
+    assert_eq!(batch[2].as_ref().unwrap().track_id, ids[0]);
+    assert_eq!(batch[3].as_ref().unwrap().track_id, ids[2]);
+    assert!(db.tracks_by_ids(&[]).unwrap().is_empty());
 }
 
 #[test]

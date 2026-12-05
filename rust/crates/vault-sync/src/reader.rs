@@ -1,6 +1,9 @@
 //! Local queries remain usable while the single writer performs network work.
 use crate::SyncError;
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 use vault_db::{Binding, Command, Database, DbError};
 use vault_domain::{Playlist, State, Track};
@@ -9,8 +12,35 @@ use vault_domain::{Playlist, State, Track};
 pub struct ProjectionReader {
     pub(crate) db: Arc<Mutex<Database>>,
     pub(crate) binding: Binding,
+    pub(crate) readers: Option<Arc<ReadPool>>,
+}
+
+/// A bounded number of independent SQLite read connections. The short mutex
+/// guards only the idle connection stack; no SQL is run while holding it.
+pub(crate) struct ReadPool {
+    path: PathBuf,
+    binding: Binding,
+    idle: Mutex<Vec<Database>>,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl ReadPool {
+    fn new(path: PathBuf, binding: Binding) -> Self {
+        Self {
+            path,
+            binding,
+            idle: Mutex::new(Vec::with_capacity(4)),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+        }
+    }
 }
 impl ProjectionReader {
+    pub async fn tracks_by_ids(
+        &self,
+        ids: Vec<Uuid>,
+    ) -> Result<Vec<Option<vault_domain::Track>>, SyncError> {
+        self.read(move |db| db.tracks_by_ids(&ids)).await
+    }
     pub async fn track(&self, id: Uuid) -> Result<Option<Track>, SyncError> {
         self.read(move |db| db.track(id)).await
     }
@@ -46,9 +76,14 @@ impl ProjectionReader {
         .map_err(|_| SyncError::Worker)?
     }
     pub fn new(database: Database) -> Self {
+        let binding = database.binding();
+        let readers = database
+            .path()
+            .map(|path| Arc::new(ReadPool::new(path, binding)));
         Self {
-            binding: database.binding(),
+            binding,
             db: Arc::new(Mutex::new(database)),
+            readers,
         }
     }
     pub fn binding(&self) -> Binding {
@@ -58,6 +93,34 @@ impl ProjectionReader {
         &self,
         f: impl FnOnce(&Database) -> Result<R, DbError> + Send + 'static,
     ) -> Result<R, SyncError> {
+        if let Some(pool) = &self.readers {
+            let pool = pool.clone();
+            let permit = pool
+                .slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| SyncError::Worker)?;
+            return tokio::task::spawn_blocking(move || {
+                let connection = pool.idle.lock().map_err(|_| SyncError::Worker)?.pop();
+                let connection = match connection {
+                    Some(db) => db,
+                    None => Database::open_reader(&pool.path, pool.binding)
+                        .map_err(SyncError::Database)?,
+                };
+                let result = f(&connection).map_err(SyncError::Database);
+                pool.idle
+                    .lock()
+                    .map_err(|_| SyncError::Worker)?
+                    .push(connection);
+                drop(permit);
+                result
+            })
+            .await
+            .map_err(|_| SyncError::Worker)?;
+        }
+        // In-memory SQLite cannot open an independent connection to the same
+        // database. Keep the existing serialized semantics for test fixtures.
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
             let db = db.lock().map_err(|_| SyncError::Worker)?;
@@ -69,11 +132,14 @@ impl ProjectionReader {
     pub async fn state(&self) -> Result<State, SyncError> {
         self.read(Database::state).await
     }
-    /// The shared writer mutex covers both reads, so the cursor describes this
-    /// projection even while the service is applying remote events.
+    /// State and cursor must come from the same WAL read transaction even if
+    /// a remote replay commits while the snapshot is being read.
     pub async fn snapshot(&self) -> Result<(State, String), SyncError> {
-        self.read(|db| Ok((db.state()?, db.cursor()?.to_string())))
-            .await
+        self.read(|db| {
+            let (state, cursor) = db.snapshot_with_cursor()?;
+            Ok((state, cursor.to_string()))
+        })
+        .await
     }
     pub async fn diagnostics(&self) -> Result<vault_db::ProjectionDiagnostics, SyncError> {
         self.read(Database::diagnostics).await
@@ -206,5 +272,33 @@ impl ProjectionReader {
     ) -> Result<Vec<Playlist>, SyncError> {
         self.read(move |db| db.playlists(query.as_deref(), offset, limit))
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vault_domain::{ChatId, UserId};
+
+    #[tokio::test]
+    async fn independent_reader_does_not_wait_on_the_writer_mutex() {
+        let path = tempfile::tempdir().unwrap();
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            chat_id: ChatId::new(-100).unwrap(),
+            owner_id: UserId::new(42).unwrap(),
+        };
+        let reader = ProjectionReader::new(
+            Database::open(path.path().join("vault.sqlite"), binding).unwrap(),
+        );
+        let locked_writer = reader.db.lock().unwrap();
+        // This would block indefinitely if an interactive read held the same
+        // mutex as the network replay writer.
+        let cursor = tokio::time::timeout(std::time::Duration::from_secs(2), reader.cursor())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cursor, 0);
+        drop(locked_writer);
     }
 }

@@ -14,7 +14,9 @@ class QueueView extends StatefulWidget {
 }
 
 class _QueueViewState extends State<QueueView> {
-  late final PagedQuery<(int, String)> _page;
+  static const double _itemExtent = 76;
+  final ScrollController _scroll = ScrollController();
+  late final PagedQuery<(int, String, content.TrackDetail?)> _page;
   api.Queue? _revision;
   int _generation = 0;
   bool _initialized = false;
@@ -24,6 +26,7 @@ class _QueueViewState extends State<QueueView> {
 
   void _edit(api.Queue? expected, api.QueueEdit edit) {
     if (mounted &&
+        !_page.loading &&
         expected != null &&
         _sameRevision(expected, widget.backend.queue.value)) {
       widget.backend.editQueue(edit);
@@ -33,6 +36,7 @@ class _QueueViewState extends State<QueueView> {
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_prefetchOnScroll);
     _page = PagedQuery((offset, limit) async {
       final generation = _generation;
       final backend = widget.backend;
@@ -54,20 +58,36 @@ class _QueueViewState extends State<QueueView> {
       }
       return [
         for (var i = 0; i < page.trackIds.length; i++)
-          (page.offset + i, page.trackIds[i]),
+          (page.offset + i, page.trackIds[i], page.details[i]),
       ];
     });
     widget.backend.queue.addListener(_changed);
     _changed();
   }
 
+  void _prefetchOnScroll() {
+    if (!_scroll.hasClients || _page.loading || _page.error != null) return;
+    final position = _scroll.position;
+    if (_page.firstOffset > 0 &&
+        position.pixels <= _page.firstOffset * _itemExtent + 400) {
+      _page.previous();
+    } else if (_page.hasMore && position.extentAfter < 800) {
+      _page.next();
+    }
+  }
+
   void _changed() {
     final latest = widget.backend.queue.value;
     if (!_initialized || !_sameRevision(latest, _revision)) {
+      final preserve =
+          _initialized &&
+          latest != null &&
+          latest.id == _revision?.id &&
+          BigInt.from(_page.firstOffset) < latest.total;
       _initialized = true;
       _generation++;
       _revision = latest;
-      _page.reset();
+      _page.reset(preserveItems: preserve);
     }
   }
 
@@ -84,6 +104,8 @@ class _QueueViewState extends State<QueueView> {
 
   @override
   void dispose() {
+    _scroll.removeListener(_prefetchOnScroll);
+    _scroll.dispose();
     widget.backend.queue.removeListener(_changed);
     _page.dispose();
     super.dispose();
@@ -93,6 +115,9 @@ class _QueueViewState extends State<QueueView> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _page,
     builder: (context, _) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _prefetchOnScroll();
+      });
       final revision = _revision;
       final items = _page.items;
       return Column(
@@ -121,18 +146,12 @@ class _QueueViewState extends State<QueueView> {
             Expanded(
               child: ReorderableListView.builder(
                 buildDefaultDragHandles: false,
+                scrollController: _scroll,
+                itemExtent: _itemExtent,
                 header: _page.firstOffset > 0
-                    ? TextButton(
-                        onPressed: _page.previous,
-                        child: const Text('Предыдущие композиции'),
-                      )
+                    ? SizedBox(height: _page.firstOffset * _itemExtent)
                     : null,
-                footer: _page.hasMore
-                    ? TextButton(
-                        onPressed: _page.next,
-                        child: const Text('Показать ещё'),
-                      )
-                    : null,
+                footer: _page.hasMore ? const SizedBox(height: 16) : null,
                 itemCount: items.length,
                 onReorderItem: (from, to) {
                   if (from == to) return;
@@ -147,83 +166,70 @@ class _QueueViewState extends State<QueueView> {
                   );
                 },
                 itemBuilder: (context, i) {
-                  final (position, id) = items[i];
+                  final (position, id, track) = items[i];
                   final current = revision?.position?.toInt();
-                  return Column(
-                    key: ValueKey(
-                      '${revision?.id}:${revision?.revision}:$position:$id',
-                    ),
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (position == current ||
-                          position == (current ?? -1) + 1)
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-                          child: Text(
-                            position == current
-                                ? 'Сейчас играет'
-                                : 'Далее в очереди',
-                            style: Theme.of(context).textTheme.titleSmall,
-                          ),
-                        ),
-                      _QueueRow(
-                        backend: widget.backend,
-                        id: id,
-                        position: position,
-                        selected: position == current,
-                        onJump: () => _edit(
-                          revision,
-                          api.QueueEdit.jump(index: position),
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            PopupMenuButton<String>(
-                              tooltip: 'Действия с композицией',
-                              onSelected: (action) =>
-                                  _edit(revision, switch (action) {
-                                    'up' => api.QueueEdit.move(
-                                      from: position,
-                                      to: position - 1,
-                                    ),
-                                    'down' => api.QueueEdit.move(
-                                      from: position,
-                                      to: position + 1,
-                                    ),
-                                    _ => api.QueueEdit.remove(index: position),
-                                  }),
-                              itemBuilder: (_) => [
-                                if (position > 0)
-                                  const PopupMenuItem(
-                                    value: 'up',
-                                    child: Text('Переместить выше'),
+                  return KeyedSubtree(
+                    key: ValueKey('${revision?.id}:$position:$id'),
+                    child: _QueueRow(
+                      backend: widget.backend,
+                      id: id,
+                      track: track,
+                      position: position,
+                      selected: position == current,
+                      status: position == current
+                          ? 'Сейчас играет'
+                          : position == (current ?? -2) + 1
+                          ? 'Далее в очереди'
+                          : null,
+                      onJump: () =>
+                          _edit(revision, api.QueueEdit.jump(index: position)),
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          PopupMenuButton<String>(
+                            tooltip: 'Действия с композицией',
+                            onSelected: (action) =>
+                                _edit(revision, switch (action) {
+                                  'up' => api.QueueEdit.move(
+                                    from: position,
+                                    to: position - 1,
                                   ),
-                                if (position + 1 <
-                                    (revision?.total.toInt() ?? 0))
-                                  const PopupMenuItem(
-                                    value: 'down',
-                                    child: Text('Переместить ниже'),
+                                  'down' => api.QueueEdit.move(
+                                    from: position,
+                                    to: position + 1,
                                   ),
+                                  _ => api.QueueEdit.remove(index: position),
+                                }),
+                            itemBuilder: (_) => [
+                              if (position > 0)
                                 const PopupMenuItem(
-                                  value: 'remove',
-                                  child: Text('Убрать из очереди'),
+                                  value: 'up',
+                                  child: Text('Переместить выше'),
                                 ),
-                              ],
-                            ),
-                            ReorderableDragStartListener(
-                              index: i,
-                              child: const Padding(
-                                padding: EdgeInsets.all(12),
-                                child: Tooltip(
-                                  message: 'Перетащить',
-                                  child: Icon(Icons.drag_handle),
+                              if (position + 1 < (revision?.total.toInt() ?? 0))
+                                const PopupMenuItem(
+                                  value: 'down',
+                                  child: Text('Переместить ниже'),
                                 ),
+                              const PopupMenuItem(
+                                value: 'remove',
+                                child: Text('Убрать из очереди'),
+                              ),
+                            ],
+                          ),
+                          ReorderableDragStartListener(
+                            index: i,
+                            child: const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: Tooltip(
+                                message: 'Перетащить',
+                                child: Icon(Icons.drag_handle),
                               ),
                             ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   );
                 },
               ),
@@ -234,75 +240,47 @@ class _QueueViewState extends State<QueueView> {
   );
 }
 
-class _QueueRow extends StatefulWidget {
+class _QueueRow extends StatelessWidget {
   const _QueueRow({
     required this.backend,
     required this.id,
+    required this.track,
     required this.position,
     required this.selected,
+    required this.status,
     required this.onJump,
     required this.trailing,
   });
   final BackendController backend;
   final String id;
+  final content.TrackDetail? track;
   final int position;
   final bool selected;
+  final String? status;
   final VoidCallback onJump;
   final Widget trailing;
   @override
-  State<_QueueRow> createState() => _QueueRowState();
-}
-
-class _QueueRowState extends State<_QueueRow> {
-  late Future<content.TrackDetail?> _track;
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  @override
-  void didUpdateWidget(_QueueRow old) {
-    super.didUpdateWidget(old);
-    if (old.id != widget.id || old.backend != widget.backend) _load();
-  }
-
-  void _load() {
-    _track = content.track(
-      sessionId: widget.backend.sessionId,
-      trackId: widget.id,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder(
-    future: _track,
-    builder: (context, snapshot) {
-      final track = snapshot.data;
-      return ListTile(
-        selected: widget.selected,
-        leading: MusicArtwork(
-          sessionId: widget.backend.sessionId,
-          trackId: track?.id,
-          digest: track?.metadata.artworkDigest,
-          size: 40,
-        ),
-        title: Text(
-          track?.metadata.title ??
-              (snapshot.hasError
-                  ? 'Не удалось загрузить композицию'
-                  : 'Композиция недоступна'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        subtitle: Text(
-          track?.metadata.artist ?? '',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-        trailing: widget.trailing,
-        onTap: widget.onJump,
-      );
-    },
+  Widget build(BuildContext context) => ListTile(
+    selected: selected,
+    leading: MusicArtwork(
+      sessionId: backend.sessionId,
+      trackId: track?.id,
+      digest: track?.metadata.artworkDigest,
+      size: 40,
+    ),
+    title: Text(
+      track?.metadata.title ?? 'Композиция недоступна',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    ),
+    subtitle: Text(
+      status == null
+          ? (track?.metadata.artist ?? '')
+          : '$status${track?.metadata.artist.isNotEmpty == true ? ' · ${track!.metadata.artist}' : ''}',
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    ),
+    trailing: trailing,
+    onTap: onJump,
   );
 }

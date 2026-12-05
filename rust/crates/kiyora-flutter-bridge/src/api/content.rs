@@ -74,6 +74,32 @@ impl From<vault_core::ArtworkData> for Artwork {
         }
     }
 }
+#[derive(Debug, Clone)]
+pub struct ArtworkPath {
+    pub path: String,
+    pub digest: String,
+    pub mime_type: String,
+    pub side: u32,
+}
+
+pub async fn artwork_path(
+    session_id: String,
+    track_id: String,
+    side: u32,
+    operation: &Operation,
+) -> Result<Option<ArtworkPath>, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .artwork_file(id(&session_id)?, id(&track_id)?, side, &operation.token)
+        .await?
+        .map(|cover| ArtworkPath {
+            path: cover.path,
+            digest: cover.digest,
+            mime_type: cover.mime_type,
+            side: cover.side,
+        }))
+}
 pub async fn artwork(
     session_id: String,
     track_id: String,
@@ -336,6 +362,25 @@ pub struct TrackDetail {
     pub preferred_source_id: Option<String>,
     pub sources: Vec<Source>,
 }
+impl From<vault_domain::Track> for TrackDetail {
+    fn from(track: vault_domain::Track) -> Self {
+        Self {
+            id: track.track_id.to_string(),
+            revision: track.updated_order.to_string(),
+            metadata: track.metadata.into(),
+            preferred_source_id: track.preferred_source_id.map(|v| v.to_string()),
+            sources: track
+                .sources
+                .into_values()
+                .map(|source| Source {
+                    id: source.source_id.to_string(),
+                    digest: source.sha256,
+                    size_bytes: source.size_bytes,
+                })
+                .collect(),
+        }
+    }
+}
 pub async fn track(
     session_id: String,
     track_id: String,
@@ -348,21 +393,7 @@ pub async fn track(
         .track(id(&track_id)?)
         .await
         .map_err(ApiError::from)?
-        .map(|t| TrackDetail {
-            id: t.track_id.to_string(),
-            revision: t.updated_order.to_string(),
-            metadata: t.metadata.into(),
-            preferred_source_id: t.preferred_source_id.map(|v| v.to_string()),
-            sources: t
-                .sources
-                .into_values()
-                .map(|s| Source {
-                    id: s.source_id.to_string(),
-                    digest: s.sha256,
-                    size_bytes: s.size_bytes,
-                })
-                .collect(),
-        }))
+        .map(Into::into))
 }
 
 #[cfg(test)]

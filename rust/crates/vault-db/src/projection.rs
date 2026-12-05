@@ -1,5 +1,99 @@
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn update_playlist_positions(
+    conn: &Connection,
+    state: &State,
+    playlist: Uuid,
+) -> Result<(), DbError> {
+    let vault = state.vault_id.to_string();
+    let playlist_id = playlist.to_string();
+    conn.execute(
+        "DELETE FROM playlist_positions WHERE vault_id=?1 AND playlist_id=?2",
+        params![vault, playlist_id],
+    )?;
+    let ordered = state.playlist_order(playlist)?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO playlist_positions (vault_id, playlist_id, position, entry_id, track_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (position, entry_id) in ordered.iter().enumerate() {
+        let entry = state.entries.get(entry_id).ok_or(DbError::Schema)?;
+        insert.execute(params![
+            vault,
+            playlist_id,
+            i64::try_from(position).map_err(|_| DbError::Schema)?,
+            entry_id.to_string(),
+            entry.track_id.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
+fn append_playlist_position(
+    conn: &Connection,
+    before: &State,
+    after: &State,
+    playlist: Uuid,
+) -> Result<bool, DbError> {
+    // Appending a single RGA child to the *current terminal entry* preserves
+    // the reducer's DFS order, including stable IDs and duplicate track IDs.
+    // This common import/replay case is O(log N) rather than reconstructing
+    // and rewriting all preceding 100k positions on each event.
+    if before.entries.len().checked_add(1) != Some(after.entries.len()) {
+        return Ok(false);
+    }
+    let mut added = after
+        .entries
+        .iter()
+        .filter(|(id, value)| before.entries.get(id) != Some(*value));
+    let Some((id, entry)) = added.next() else {
+        return Ok(false);
+    };
+    if added.next().is_some() || before.entries.contains_key(id) || entry.playlist_id != playlist {
+        return Ok(false);
+    }
+    let vault = after.vault_id.to_string();
+    let playlist_id = playlist.to_string();
+    let previous: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT position,entry_id FROM playlist_positions \
+                WHERE vault_id=?1 AND playlist_id=?2 ORDER BY position DESC LIMIT 1",
+            params![vault, playlist_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let at_end = match &previous {
+        Some((_, tail)) => entry
+            .after_entry_id
+            .is_some_and(|id| id.to_string() == *tail),
+        None => entry.after_entry_id.is_none(),
+    };
+    if !at_end {
+        return Ok(false);
+    }
+    let position = previous.map_or(0, |(position, _)| position + 1);
+    conn.execute(
+        "INSERT INTO playlist_positions(vault_id,playlist_id,position,entry_id,track_id) \
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            vault,
+            playlist_id,
+            position,
+            id.to_string(),
+            entry.track_id.to_string()
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Run only on the first migration from the released v1 schema. Preserves all
+/// playlist links and the exact reducer order in one transaction.
+pub(crate) fn rebuild_playlist_positions(conn: &Connection, state: &State) -> Result<(), DbError> {
+    for playlist in state.playlists.keys() {
+        update_playlist_positions(conn, state, *playlist)?;
+    }
+    Ok(())
+}
 
 fn load<T: serde::de::DeserializeOwned>(
     conn: &Connection,
@@ -179,6 +273,27 @@ pub(crate) fn write_delta(conn: &Connection, before: &State, after: &State) -> R
         .filter(|(id, e)| before.entries.get(id) != Some(*e))
     {
         conn.execute("INSERT INTO playlist_entries VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(vault_id,entry_id) DO UPDATE SET playlist_id=excluded.playlist_id,track_id=excluded.track_id,after_entry_id=excluded.after_entry_id,order_key=excluded.order_key,json=excluded.json",params![vault,id.to_string(),e.playlist_id.to_string(),e.track_id.to_string(),e.after_entry_id.map(|x|x.to_string()),e.order_key.get(),serde_json::to_string(e)?])?;
+    }
+    // Recompute only the playlists whose ordering graph changed. In a
+    // metadata-only update no playlist order is read or rewritten.
+    let mut changed = BTreeSet::new();
+    for (id, entry) in &after.entries {
+        if before.entries.get(id) != Some(entry) {
+            changed.insert(entry.playlist_id);
+            if let Some(old) = before.entries.get(id) {
+                changed.insert(old.playlist_id);
+            }
+        }
+    }
+    for (id, entry) in &before.entries {
+        if !after.entries.contains_key(id) {
+            changed.insert(entry.playlist_id);
+        }
+    }
+    for playlist in changed {
+        if !append_playlist_position(conn, before, after, playlist)? {
+            update_playlist_positions(conn, after, playlist)?;
+        }
     }
     if before.favorites != after.favorites {
         for (name, set) in &after.favorites {

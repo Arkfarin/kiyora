@@ -55,6 +55,7 @@ class LibraryView extends StatefulWidget {
 }
 
 class _LibraryViewState extends State<LibraryView> {
+  static const double _rowExtent = 76;
   late LibraryFilter _filter;
   api.TrackSort _sort = api.TrackSort.existing;
   late final PagedQuery<Object> _page;
@@ -68,6 +69,7 @@ class _LibraryViewState extends State<LibraryView> {
   String _query = '';
   BigInt? _total;
   BackendController get b => widget.backend;
+  String? _lastSession;
   bool get _detail => {
     Destination.playlist,
     Destination.album,
@@ -81,7 +83,22 @@ class _LibraryViewState extends State<LibraryView> {
     _query = widget.search;
     _search = TextEditingController(text: _query);
     _page = PagedQuery(_fetch);
+    _mobileScroll.addListener(_prefetchOnScroll);
+    _lastSession = b.session?.sessionId;
     b.libraryRevision.addListener(_refresh);
+  }
+
+  void _prefetchOnScroll() {
+    if (!_mobileScroll.hasClients || _page.loading || _page.error != null) {
+      return;
+    }
+    final position = _mobileScroll.position;
+    if (_page.firstOffset > 0 &&
+        position.pixels <= (_page.firstOffset + 6) * _rowExtent) {
+      _page.previous();
+    } else if (_page.hasMore && position.extentAfter < 900) {
+      _page.next();
+    }
   }
 
   @override
@@ -151,12 +168,13 @@ class _LibraryViewState extends State<LibraryView> {
         }
       });
     }
-    _refresh();
+    _refresh(preserveItems: false);
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _mobileScroll.removeListener(_prefetchOnScroll);
     _mobileScroll.dispose();
     b.libraryRevision.removeListener(_refresh);
     _page.dispose();
@@ -164,10 +182,13 @@ class _LibraryViewState extends State<LibraryView> {
     super.dispose();
   }
 
-  Future<void> _refresh() {
+  Future<void> _refresh({bool preserveItems = true}) {
     _requestVersion++;
     _total = null;
-    return _page.reset();
+    final session = b.session?.sessionId;
+    final sameSession = session != null && session == _lastSession;
+    _lastSession = session;
+    return _page.reset(preserveItems: preserveItems && sameSession);
   }
 
   Future<List<Object>> _fetch(int offset, int limit) async {
@@ -382,7 +403,7 @@ class _LibraryViewState extends State<LibraryView> {
         key: PageStorageKey(
           '${widget.location.destination}:${widget.location.id}:${widget.location.title}:${widget.location.artist}:$_filter',
         ),
-        controller: widget.mobile ? _mobileScroll : null,
+        controller: _mobileScroll,
         physics: widget.mobile ? const AlwaysScrollableScrollPhysics() : null,
         keyboardDismissBehavior: widget.mobile
             ? ScrollViewKeyboardDismissBehavior.onDrag
@@ -560,30 +581,20 @@ class _LibraryViewState extends State<LibraryView> {
           ),
           if (_page.firstOffset > 0)
             SliverToBoxAdapter(
-              child: TextButton(
-                onPressed: _page.previous,
-                child: const Text('Предыдущие композиции'),
-              ),
+              child: SizedBox(height: _page.firstOffset * _rowExtent),
             ),
           if (_page.items.isEmpty && !_page.loading && _page.error == null)
             SliverFillRemaining(
               hasScrollBody: false,
               child: _emptyState(context),
             ),
-          SliverList.builder(
+          SliverFixedExtentList.builder(
+            itemExtent: _rowExtent,
             itemCount: _page.items.length,
             itemBuilder: (context, index) => _row(_page.items[index], index),
           ),
           if (_page.hasMore && _page.items.isNotEmpty)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: TextButton(
-                  onPressed: _page.loading ? null : _page.next,
-                  child: const Text('Показать ещё'),
-                ),
-              ),
-            ),
+            const SliverToBoxAdapter(child: SizedBox(height: 32)),
           const SliverToBoxAdapter(child: SizedBox(height: 24)),
         ],
       );
