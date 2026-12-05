@@ -14,6 +14,10 @@ impl SecretStore for TestSecrets {
         self.0.borrow_mut().insert(key.into(), value.into());
         Ok(())
     }
+    fn delete(&self, key: &str) -> Result<(), SecurityError> {
+        self.0.borrow_mut().remove(key);
+        Ok(())
+    }
 }
 #[test]
 fn profile_lock_owner_and_secret_isolation_survive_reopen() {
@@ -64,4 +68,75 @@ fn symlink_profile_and_lock_are_rejected() {
     )
     .unwrap();
     assert!(store.acquire(p.profile_id).is_err());
+}
+
+#[test]
+fn rename_delete_preserve_other_profile_and_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::at(dir.path()).unwrap();
+    let a = store.create("A".into()).unwrap();
+    let b = store.create("B".into()).unwrap();
+    let secrets = TestSecrets::default();
+    store.set_active_profile(a.profile_id).unwrap();
+    let mut lease = store.acquire(a.profile_id).unwrap();
+    lease.bind_owner(UserId::new(10).unwrap()).unwrap();
+    lease.database_key(&secrets).unwrap();
+    secrets
+        .set(&format!("{}:api-hash", a.profile_id), &[1; 32])
+        .unwrap();
+    let renamed = lease.rename("Renamed".into()).unwrap();
+    assert_eq!(renamed.owner_id, Some(UserId::new(10).unwrap()));
+    assert_eq!(renamed.profile_id, a.profile_id);
+    assert!(lease.rename(" ".into()).is_err());
+    assert!(matches!(
+        store.delete(a.profile_id, &secrets),
+        Err(SecurityError::ProfileBusy)
+    ));
+    drop(lease);
+    let other = store.acquire(b.profile_id).unwrap();
+    other.database_key(&secrets).unwrap();
+    store.delete(a.profile_id, &secrets).unwrap();
+    assert_eq!(store.active_profile().unwrap(), None);
+    assert_eq!(store.list().unwrap(), vec![b.clone()]);
+    assert!(
+        secrets
+            .get(&format!("{}:tdlib-key", a.profile_id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        secrets
+            .get(&format!("{}:api-hash", a.profile_id))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        secrets
+            .get(&format!("{}:tdlib-key", b.profile_id))
+            .unwrap()
+            .is_some()
+    );
+}
+#[test]
+fn interrupted_deletion_retries_secret_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ProfileStore::at(dir.path()).unwrap();
+    let a = store.create("A".into()).unwrap();
+    let secrets = TestSecrets::default();
+    let lease = store.acquire(a.profile_id).unwrap();
+    lease.database_key(&secrets).unwrap();
+    let path = lease.directory().to_owned();
+    drop(lease);
+    let tombstone = path.with_file_name(format!("deleted-{}", a.profile_id));
+    std::fs::rename(path, &tombstone).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    store.resume_deletions(&secrets).unwrap();
+    store.resume_deletions(&secrets).unwrap();
+    assert!(!tombstone.exists());
+    assert!(
+        secrets
+            .get(&format!("{}:tdlib-key", a.profile_id))
+            .unwrap()
+            .is_none()
+    );
 }

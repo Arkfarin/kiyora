@@ -91,6 +91,14 @@ internal class KeystoreSecrets(
         cipher.doFinal(bytes, 1 + NONCE_BYTES, SECRET_BYTES + 16).also { check(it.size == SECRET_BYTES) }
     }
 
+    fun delete(name: String) = synchronized(LOCK) {
+        val file = record(name)
+        file.delete()
+        check(!file.baseFile.exists() && !File("${file.baseFile.path}.bak").exists() && !File("${file.baseFile.path}.new").exists())
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        store.deleteEntry(aliasPrefix + name)
+    }
+
     fun set(name: String, value: ByteArray) = synchronized(LOCK) {
         require(value.size == SECRET_BYTES)
         val file = record(name)

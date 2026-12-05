@@ -34,6 +34,17 @@ Future<List<Profile>> profiles() => RustLib.instance.api.crateApiProfiles();
 Future<Profile> createProfile({required String label}) =>
     RustLib.instance.api.crateApiCreateProfile(label: label);
 
+Future<Profile> renameProfile({
+  required String profileId,
+  required String label,
+}) => RustLib.instance.api.crateApiRenameProfile(
+  profileId: profileId,
+  label: label,
+);
+
+Future<Session?> deleteProfile({required String profileId}) =>
+    RustLib.instance.api.crateApiDeleteProfile(profileId: profileId);
+
 Future<Session> switchProfile({required String profileId}) =>
     RustLib.instance.api.crateApiSwitchProfile(profileId: profileId);
 

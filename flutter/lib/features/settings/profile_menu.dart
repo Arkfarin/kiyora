@@ -37,6 +37,10 @@ class ProfileMenuButton extends StatelessWidget {
         onSelected: (value) async {
           if (value == 'create') {
             await showCreateProfileDialog(context, backend);
+          } else if (value == 'rename' && selected != null) {
+            await showRenameProfileDialog(context, backend, selected, name);
+          } else if (value == 'delete' && selected != null) {
+            await confirmDeleteProfile(context, backend, selected, name);
           } else if (value == 'logout') {
             await confirmTelegramLogout(context, backend);
           } else if (value == 'settings') {
@@ -87,6 +91,16 @@ class ProfileMenuButton extends StatelessWidget {
               ],
             ),
           ),
+          if (selected != null) ...[
+            const PopupMenuItem(
+              value: 'rename',
+              child: Text('Переименовать профиль'),
+            ),
+            const PopupMenuItem(
+              value: 'delete',
+              child: Text('Удалить профиль'),
+            ),
+          ],
           if (onSettings != null)
             const PopupMenuItem<String>(
               value: 'settings',
@@ -221,4 +235,67 @@ Future<void> confirmTelegramLogout(
     ),
   );
   if (confirmed == true && !backend.busy) await backend.logoutTelegram();
+}
+
+Future<void> showRenameProfileDialog(
+  BuildContext context,
+  BackendController backend,
+  String id,
+  String name,
+) async {
+  var label = name;
+  final result = await showDialog<String>(
+    context: context,
+    builder: (context) => StatefulBuilder(
+      builder: (context, rebuild) => AlertDialog(
+        title: const Text('Переименовать профиль'),
+        content: TextFormField(
+          initialValue: name,
+          maxLength: 80,
+          onChanged: (value) => rebuild(() => label = value),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            onPressed: label.trim().isEmpty
+                ? null
+                : () => Navigator.pop(context, label.trim()),
+            child: const Text('Сохранить'),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (result != null && !backend.busy) await backend.renameProfile(id, result);
+}
+
+Future<void> confirmDeleteProfile(
+  BuildContext context,
+  BackendController backend,
+  String id,
+  String name,
+) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text('Удалить профиль «$name»?'),
+      content: const Text(
+        'Локальные данные, скачанная музыка и вход на этом устройстве будут удалены. Хранилище и музыка в Telegram сохранятся.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Удалить'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed == true && !backend.busy) await backend.deleteProfile(id);
 }

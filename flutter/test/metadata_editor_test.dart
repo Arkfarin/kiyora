@@ -4,6 +4,7 @@ import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/api/edits.dart' as edits;
+import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/routing/navigation.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
@@ -69,7 +70,17 @@ void main() {
   ) async {
     final native = _MetadataApi();
     RustLib.initMock(api: native);
-    final backend = BackendController()..session = TestApi.session;
+    const session = api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'vault',
+    );
+    final backend = BackendController()
+      ..session = session
+      ..runtime = const vault.Status(
+        session: session,
+        mode: vault.Mode.onlineReady,
+      );
     final navigation = MusicNavigation();
     addTearDown(() async {
       await backend.close();

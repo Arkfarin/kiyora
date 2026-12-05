@@ -23,6 +23,8 @@ String userErrorMessage(Object? error) {
       'SecureStorageUnavailable' =>
         'Не удалось получить доступ к защищённому хранилищу устройства',
       'NativeUnavailable' => 'Не удалось загрузить компонент Telegram',
+      'AppConfigurationUnavailable' =>
+        'Установите настроенную сборку приложения.',
       'InvalidInput' => 'Проверьте введённые данные',
       'Conflict' || 'EditNotSent' =>
         'Данные изменились. Обновите страницу и повторите действие',

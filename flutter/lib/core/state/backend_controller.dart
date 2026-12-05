@@ -121,6 +121,34 @@ class BackendController extends ChangeNotifier {
     });
   }
 
+  Future<void> renameProfile(String id, String label) => action(() async {
+    await api.renameProfile(profileId: id, label: label.trim());
+    profiles = await api.profiles();
+  });
+
+  Future<void> deleteProfile(String id) => action(() async {
+    await _detach();
+    try {
+      final next = await api.deleteProfile(profileId: id);
+      if (next?.sessionId != session?.sessionId) {
+        _clearSession();
+        session = next;
+      }
+    } catch (_) {
+      // A cleanup failure can occur after the backend has closed the old session.
+      // Reconcile with durable backend state before attaching any event listeners.
+      final next = await api.initialize();
+      if (next?.sessionId != session?.sessionId) {
+        _clearSession();
+        session = next;
+      }
+      rethrow;
+    } finally {
+      profiles = await api.profiles();
+      await _attach();
+    }
+  });
+
   void _clearSession() {
     _trackRequest++;
     _authRequest++;

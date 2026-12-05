@@ -178,6 +178,25 @@ pub async fn create_profile(label: String) -> Result<Profile, BridgeError> {
         label: p.label,
     })
 }
+pub async fn rename_profile(profile_id: String, label: String) -> Result<Profile, BridgeError> {
+    let p = runtime()
+        .await?
+        .backend
+        .rename_profile(id(&profile_id)?, label)
+        .await?;
+    Ok(Profile {
+        id: p.profile_id.to_string(),
+        label: p.label,
+    })
+}
+pub async fn delete_profile(profile_id: String) -> Result<Option<Session>, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .delete_profile(id(&profile_id)?)
+        .await?
+        .map(|s| s.context.into()))
+}
 pub async fn switch_profile(profile_id: String) -> Result<Session, BridgeError> {
     Ok(runtime()
         .await?

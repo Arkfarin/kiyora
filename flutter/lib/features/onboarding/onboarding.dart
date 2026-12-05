@@ -8,6 +8,7 @@ import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import '../settings/profile_menu.dart';
+import '../../core/notifications/user_error.dart';
 
 class Onboarding extends StatefulWidget {
   const Onboarding({super.key, required this.backend, this.onConnected});
@@ -19,9 +20,10 @@ class Onboarding extends StatefulWidget {
 
 class _OnboardingState extends State<Onboarding> {
   final _profileName = TextEditingController();
-  final _libraryName = TextEditingController();
   final _input = TextEditingController();
   List<vault.Candidate>? _candidates;
+  bool _complete = false;
+  bool _attempted = false;
   Type? _lastAuth;
   bool _editingPhone = false;
   String? _lastSession;
@@ -29,7 +31,7 @@ class _OnboardingState extends State<Onboarding> {
 
   @override
   void dispose() {
-    for (final c in [_profileName, _libraryName, _input]) {
+    for (final c in [_profileName, _input]) {
       c.clear();
       c.dispose();
     }
@@ -43,6 +45,8 @@ class _OnboardingState extends State<Onboarding> {
       if (_lastSession != b.session?.sessionId) {
         _lastSession = b.session?.sessionId;
         _candidates = null;
+        _attempted = false;
+        _complete = false;
         _input.clear();
       }
       if (_lastAuth != b.authorization.runtimeType) {
@@ -90,7 +94,7 @@ class _OnboardingState extends State<Onboarding> {
                 Semantics(
                   liveRegion: true,
                   child: Text(
-                    b.error.toString(),
+                    userErrorMessage(b.error),
                     style: TextStyle(
                       color: Theme.of(context).colorScheme.error,
                     ),
@@ -108,6 +112,33 @@ class _OnboardingState extends State<Onboarding> {
       );
     },
   );
+
+  Future<void> _discover({bool extended = false}) async {
+    if (!mounted ||
+        b.busy ||
+        b.session == null ||
+        b.hasLibrary ||
+        b.authorization is! auth.Authorization_Ready)
+      return;
+    final session = b.sessionId;
+    setState(() {
+      _attempted = true;
+      _complete = false;
+    });
+    await b.operate((op) async {
+      final result = await vault.discoverAll(
+        sessionId: session,
+        extended: extended,
+        operation: op,
+      );
+      if (mounted && b.session?.sessionId == session) {
+        setState(() {
+          _candidates = result.candidates;
+          _complete = result.complete;
+        });
+      }
+    });
+  }
 
   List<Widget> _step(BuildContext context) {
     if (b.session == null)
@@ -161,10 +192,39 @@ class _OnboardingState extends State<Onboarding> {
           ),
       ];
     }
-    if (authorization is auth.Authorization_Ready)
+    if (authorization is auth.Authorization_Ready) {
+      if (!_attempted && !b.busy && b.details?.creation == null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && !_attempted) unawaited(_discover());
+        });
+      }
+      final pending = !_attempted || (_attempted && b.busy);
+      final found = _candidates?.isNotEmpty == true;
+      final noneFound = _complete && _candidates?.isEmpty == true;
+      final incomplete = _attempted && !b.busy && !_complete;
       return [
-        _heading('Откройте свою коллекцию'),
-        const Text('Восстановите библиотеку из Telegram или создайте новую.'),
+        if (b.details?.creation != null)
+          _heading('Продолжим создание хранилища')
+        else if (pending)
+          _heading('Ищем ваши хранилища')
+        else if (found)
+          _heading('Мы нашли ваши хранилища')
+        else if (noneFound)
+          _heading('Не удалось найти существующее хранилище')
+        else
+          _heading('Не удалось завершить поиск'),
+        if (pending)
+          const Text('Проверяем ваш аккаунт Telegram')
+        else if (noneFound)
+          const Text('Создать новое хранилище для вашей музыки?')
+        else if (incomplete)
+          const Text(
+            'Не удалось проверить все хранилища. Повторите поиск или запустите расширенный поиск.',
+          )
+        else if (found)
+          const Text('Выберите хранилище, которое хотите подключить.')
+        else
+          const Text('Продолжим с того места, где остановились.'),
         const SizedBox(height: 24),
         if (b.details?.creation?.chatId case final String chatId)
           FilledButton(
@@ -178,62 +238,66 @@ class _OnboardingState extends State<Onboarding> {
                     );
                     // Runtime events update the attached Vault without creating a session.
                   }),
-            child: const Text('Продолжить создание библиотеки'),
+            child: const Text('Продолжить создание хранилища'),
           ),
-        OutlinedButton(
-          onPressed: b.busy
-              ? null
-              : () => b.operate((op) async {
-                  final candidates = await vault.discover(
-                    sessionId: b.sessionId,
-                    operation: op,
-                  );
-                  if (mounted) setState(() => _candidates = candidates);
-                }),
-          child: const Text('Найти мою библиотеку'),
-        ),
-        if (_candidates != null && _candidates!.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 16),
-            child: Text('Библиотеки в этом аккаунте не найдены.'),
-          ),
-        for (final candidate in _candidates ?? <vault.Candidate>[])
-          ListTile(
-            title: Text(candidate.title),
-            leading: const Icon(Icons.library_music_outlined),
-            onTap: b.busy
+        if (pending && b.details?.creation == null)
+          const LinearProgressIndicator(),
+        if (found && b.details?.creation == null)
+          for (final candidate in _candidates!)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.library_music_outlined),
+                    title: Text(candidate.title),
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                  FilledButton(
+                    onPressed: b.busy
+                        ? null
+                        : () => b.operate((op) async {
+                            await vault.attach(
+                              sessionId: b.sessionId,
+                              chatId: candidate.chatId,
+                              operation: op,
+                            );
+                          }),
+                    child: const Text('Подключить хранилище'),
+                  ),
+                ],
+              ),
+            ),
+        if (b.details?.creation == null &&
+            (noneFound || (found && _complete))) ...[
+          FilledButton(
+            onPressed: b.busy
                 ? null
                 : () => b.operate((op) async {
-                    await vault.attach(
-                      sessionId: b.sessionId,
-                      chatId: candidate.chatId,
-                      operation: op,
-                    );
+                    await vault.create(sessionId: b.sessionId, operation: op);
                   }),
+            child: Text(noneFound ? 'Создать хранилище' : 'Или создать новое'),
           ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _libraryName,
-          decoration: const InputDecoration(
-            labelText: 'Название новой библиотеки',
+        ],
+        if (b.details?.creation == null &&
+            !pending &&
+            (noneFound || incomplete)) ...[
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: b.busy ? null : () => _discover(),
+            child: const Text('Повторить поиск'),
           ),
-        ),
-        const SizedBox(height: 12),
-        FilledButton(
-          onPressed: b.busy
-              ? null
-              : () => b.operate((op) async {
-                  await vault.create(
-                    sessionId: b.sessionId,
-                    title: _libraryName.text.trim().isEmpty
-                        ? null
-                        : _libraryName.text.trim(),
-                    operation: op,
-                  );
-                }),
-          child: const Text('Создать библиотеку'),
-        ),
+        ],
+        if (b.details?.creation == null && incomplete) ...[
+          const SizedBox(height: 12),
+          OutlinedButton(
+            onPressed: b.busy ? null : () => _discover(extended: true),
+            child: const Text('Расширенный поиск'),
+          ),
+        ],
       ];
+    }
     if (authorization is auth.Authorization_QrConfirmation)
       return [
         _heading('Подтвердите вход'),

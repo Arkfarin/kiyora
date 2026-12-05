@@ -40,6 +40,7 @@ object FlutterNativeBridge {
         return root.path
     }
     fun tdjsonPath() = File(application.applicationInfo.nativeLibraryDir, "libtdjson.so").path
+    fun deleteSecret(key: String) = secrets.delete(key)
     fun getSecret(key: String): ByteArray? = secrets.get(key)
     fun setSecret(key: String, value: ByteArray) {
         try { secrets.set(key, value) } finally { value.fill(0) }

@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
+import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/features/onboarding/onboarding.dart';
@@ -12,6 +13,17 @@ import 'package:kiyora/core/theme/kiyora_theme.dart';
 import 'backend_controller_test.dart' show TestApi;
 
 class LoginApi extends TestApi {
+  int discoveries = 0;
+  @override
+  Future<vault.DiscoveryResult> crateApiVaultDiscoverAll({
+    required String sessionId,
+    required bool extended,
+    required auth.Operation operation,
+  }) async {
+    discoveries++;
+    return const vault.DiscoveryResult(candidates: [], complete: true);
+  }
+
   int connections = 0;
   late Completer<auth.Authorization> connection;
   auth.Login? lastInput;
@@ -118,7 +130,7 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('profile name never leaks into the new library title', (
+  testWidgets('new Vault needs no name and auto-discovery precedes creation', (
     tester,
   ) async {
     await backend.start();
@@ -134,10 +146,14 @@ void main() {
     backend.authorization = const auth.Authorization.ready();
     backend.notifyListeners();
     await tester.pumpAndSettle();
-    expect(find.text('Название новой библиотеки'), findsOneWidget);
+    expect(find.text('Название новой библиотеки'), findsNothing);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.text('My personal profile'), findsNothing);
+    expect(native.discoveries, 1);
+    expect(find.text('Создать хранилище'), findsOneWidget);
     expect(
-      tester.widget<TextField>(find.byType(TextField)).controller!.text,
-      isEmpty,
+      find.text('Не удалось найти существующее хранилище'),
+      findsOneWidget,
     );
     await tester.pumpWidget(const SizedBox.shrink());
   });

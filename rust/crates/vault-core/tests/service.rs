@@ -2710,10 +2710,14 @@ async fn playlist_cover_recovers_lost_ack_and_survives_snapshot_and_portable_bac
         .await
         .unwrap();
     let before = first.reader().state().await.unwrap();
-    let art = vault_media::artwork(include_bytes!("../../../icons/32x32.png"), None).unwrap();
+    // Submit an original image; EditPlaylist normalizes it before upload.
+    // A mutable brand icon or an already normalized PNG is not a stable fixture:
+    // a second Lanczos resampling can change the encoded image and its digest.
+    let png = hex::decode("89504e470d0a1a0a0000000d4948445200000002000000020802000000fdd49a730000001249444154789c63f8afe2f15fc583014201002a9e05ada6985abb0000000049454e44ae426082").unwrap();
+    let art = vault_media::artwork(&png, None).unwrap();
     let edit = PlaylistEdit {
         title: "Собственная обложка".into(),
-        artwork: Some(art.bytes.clone()),
+        artwork: Some(png),
         clear_artwork: false,
         expected_order: before.playlists[&playlist_id].updated_order,
     };

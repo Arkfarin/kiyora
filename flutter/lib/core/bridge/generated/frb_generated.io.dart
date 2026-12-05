@@ -187,6 +187,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Creation dco_decode_creation(dynamic raw);
 
   @protected
+  DiscoveryResult dco_decode_discovery_result(dynamic raw);
+
+  @protected
   Download dco_decode_download(dynamic raw);
 
   @protected
@@ -565,6 +568,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Creation sse_decode_creation(SseDeserializer deserializer);
+
+  @protected
+  DiscoveryResult sse_decode_discovery_result(SseDeserializer deserializer);
 
   @protected
   Download sse_decode_download(SseDeserializer deserializer);
@@ -991,6 +997,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_creation(Creation self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_discovery_result(
+    DiscoveryResult self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_download(Download self, SseSerializer serializer);

@@ -6,6 +6,7 @@ import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/sync_capabilities.dart';
 import '../../core/state/paged_query.dart';
 import 'track_offline.dart';
 
@@ -50,6 +51,7 @@ Future<void> createPlaylist(
   BackendController b,
   MusicNavigation nav,
 ) async {
+  if (!canWriteSharedLibrary(b)) return;
   final title = await askName(context, 'Новый плейлист');
   if (title == null) return;
   await b.operate((op) async {
@@ -79,6 +81,8 @@ Future<void> showTrackActions(
   String? entryId,
 }) async {
   final sessionId = b.session?.sessionId;
+  final online = canWriteSharedLibrary(b);
+  const sharedActions = {'like', 'unlike', 'playlist', 'remove', 'edit'};
   final actions = <(String, IconData, String)>[
     ('next', Icons.playlist_play, 'Воспроизвести следующим'),
     ('queue', Icons.queue_music, 'Добавить в очередь'),
@@ -110,7 +114,13 @@ Future<void> showTrackActions(
                 ListTile(
                   leading: Icon(icon),
                   title: Text(title),
-                  onTap: () => Navigator.pop(context, id),
+                  subtitle: !online && sharedActions.contains(id)
+                      ? const Text(sharedLibraryOfflineHint)
+                      : null,
+                  enabled: online || !sharedActions.contains(id),
+                  onTap: online || !sharedActions.contains(id)
+                      ? () => Navigator.pop(context, id)
+                      : null,
                 ),
             ],
           ),
@@ -126,6 +136,7 @@ Future<void> showTrackActions(
         for (final (id, icon, title) in actions)
           PopupMenuItem(
             value: id,
+            enabled: online || !sharedActions.contains(id),
             height: 56,
             child: Row(
               children: [
@@ -150,6 +161,7 @@ Future<void> showTrackActions(
       b.session?.sessionId != sessionId) {
     return;
   }
+  if (sharedActions.contains(action) && !canWriteSharedLibrary(b)) return;
   switch (action) {
     case 'offline':
       await showTrackOffline(context, b, track);
@@ -380,13 +392,16 @@ class _MetadataEditorState extends State<_MetadataEditor> {
         child: const Text('Закрыть'),
       ),
       FilledButton(
-        onPressed: _saving || widget.backend.busy || _rejected ? null : _save,
+        onPressed:
+            _saving || _rejected || !canWriteSharedLibrary(widget.backend)
+            ? null
+            : _save,
         child: Text(_attempt == null ? 'Сохранить' : 'Проверить результат'),
       ),
     ],
   );
   Future<void> _save() async {
-    if (_saving || widget.backend.busy || _rejected) return;
+    if (_saving || _rejected || !canWriteSharedLibrary(widget.backend)) return;
     setState(() => _saving = true);
     final b = widget.backend;
     await b.operate((op) async {

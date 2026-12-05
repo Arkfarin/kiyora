@@ -874,3 +874,30 @@ async fn deep_does_not_repeat_rejected_marker_checks_but_revisits_renamed_search
         assert_eq!(calls.lock().unwrap().count("searchChatMessages"), 1);
     }
 }
+
+#[tokio::test]
+async fn bounded_discovery_is_partial_and_explicit_deep_finds_renamed_vault() {
+    let mut f = Fake::default();
+    f.chats.get_mut(&CHAT).unwrap().title = "Renamed personal music".into();
+    let mut ids = (-9000..-8500).collect::<Vec<_>>();
+    ids.push(CHAT);
+    f.lists.insert("chatListMain".into(), ids);
+    let (t, _) = mock(f);
+    let bounded = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!bounded.complete);
+    assert!(bounded.candidates.is_empty());
+    assert!(bounded.stats.chats_enumerated <= 400);
+    let deep = discover(&t, true).await;
+    assert!(deep.complete);
+    assert_eq!(deep.candidates.len(), 1);
+    assert_eq!(deep.candidates[0].channel.title, "Renamed personal music");
+}

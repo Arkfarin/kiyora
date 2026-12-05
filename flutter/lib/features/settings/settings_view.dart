@@ -8,6 +8,8 @@ import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import 'profile_menu.dart';
+import 'diagnostics_view.dart';
+import '../../core/notifications/user_error.dart';
 
 class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -133,6 +135,36 @@ class _SettingsViewState extends State<SettingsView> {
                       value: profile.id,
                       title: Text(profile.label),
                       enabled: !b.busy,
+                      secondary: PopupMenuButton<String>(
+                        enabled: !b.busy,
+                        onSelected: (value) async {
+                          if (value == 'rename') {
+                            await showRenameProfileDialog(
+                              context,
+                              b,
+                              profile.id,
+                              profile.label,
+                            );
+                          } else {
+                            await confirmDeleteProfile(
+                              context,
+                              b,
+                              profile.id,
+                              profile.label,
+                            );
+                          }
+                        },
+                        itemBuilder: (_) => const [
+                          PopupMenuItem(
+                            value: 'rename',
+                            child: Text('Переименовать'),
+                          ),
+                          PopupMenuItem(
+                            value: 'delete',
+                            child: Text('Удалить'),
+                          ),
+                        ],
+                      ),
                     ),
                 ],
               ),
@@ -255,6 +287,10 @@ class _SettingsViewState extends State<SettingsView> {
               trailing: const Icon(Icons.sync),
               onTap: b.busy ? null : b.synchronize,
             ),
+            const SizedBox(height: 28),
+            if (b.error != null && !isSilentError(b.error))
+              Text(userErrorMessage(b.error)),
+            const DiagnosticsView(),
             const SizedBox(height: 28),
             _title('О приложении'),
             const ListTile(

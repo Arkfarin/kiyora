@@ -72,6 +72,67 @@ impl ProfileStore {
         save_profile(&dir, &profile)?;
         Ok(profile)
     }
+    pub fn clear_active_profile(&self) -> Result<(), SecurityError> {
+        match fs::remove_file(self.root.join("active-profile")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+    pub fn delete(
+        &self,
+        id: Uuid,
+        secrets: &(impl SecretStore + ?Sized),
+    ) -> Result<(), SecurityError> {
+        let tombstone = self.root.join("profiles").join(format!("deleted-{id}"));
+        if !tombstone.exists() {
+            let lease = self.acquire(id)?;
+            if self.active_profile()? == Some(id) {
+                self.clear_active_profile()?;
+            }
+            fs::rename(lease.directory(), &tombstone)?;
+            drop(lease);
+        }
+        self.finish_deletion(id, secrets)
+    }
+    fn finish_deletion(
+        &self,
+        id: Uuid,
+        secrets: &(impl SecretStore + ?Sized),
+    ) -> Result<(), SecurityError> {
+        let tombstone = self.root.join("profiles").join(format!("deleted-{id}"));
+        if id.is_nil() || !fs::symlink_metadata(&tombstone)?.file_type().is_dir() {
+            return Err(SecurityError::InvalidProfile);
+        }
+        // Keep the durable marker until both credential removals succeed. A crash
+        // or unavailable keyring leaves a retryable marker, not a live profile.
+        secrets.delete(&format!("{id}:tdlib-key"))?;
+        secrets.delete(&format!("{id}:api-hash"))?;
+        fs::remove_dir_all(&tombstone)?;
+        Ok(())
+    }
+    pub fn resume_deletions(
+        &self,
+        secrets: &(impl SecretStore + ?Sized),
+    ) -> Result<(), SecurityError> {
+        for entry in fs::read_dir(self.root.join("profiles"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("deleted-"))
+                .and_then(|id| id.parse::<Uuid>().ok())
+            else {
+                continue;
+            };
+            if name.to_str() != Some(&format!("deleted-{id}")) {
+                continue;
+            }
+            self.finish_deletion(id, secrets)?;
+        }
+        Ok(())
+    }
     pub fn active_profile(&self) -> Result<Option<Uuid>, SecurityError> {
         let path = self.root.join("active-profile");
         if !path.exists() {
@@ -180,6 +241,16 @@ impl ProfileLease {
     pub fn cache_path(&self) -> PathBuf {
         self.dir.join("cache")
     }
+    pub fn rename(&mut self, label: String) -> Result<Profile, SecurityError> {
+        if label.trim().is_empty() || label.len() > 128 || label.contains('\0') {
+            return Err(SecurityError::InvalidProfile);
+        }
+        let mut profile = self.profile.clone();
+        profile.label = label.trim().to_owned();
+        save_profile(&self.dir, &profile)?;
+        self.profile = profile.clone();
+        Ok(profile)
+    }
     pub fn bind_owner(&mut self, owner: UserId) -> Result<(), SecurityError> {
         if self
             .profile
@@ -266,6 +337,13 @@ fn save_profile(dir: &Path, profile: &Profile) -> Result<(), SecurityError> {
 pub trait SecretStore {
     fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecurityError>;
     fn set(&self, key: &str, value: &[u8]) -> Result<(), SecurityError>;
+    fn delete(&self, key: &str) -> Result<(), SecurityError> {
+        if self.get(key)?.is_none() {
+            Ok(())
+        } else {
+            Err(SecurityError::SecureStorageUnavailable)
+        }
+    }
 }
 pub struct OsSecrets;
 
@@ -285,6 +363,14 @@ impl SecretStore for OsSecrets {
             .map_err(|_| SecurityError::SecureStorageUnavailable)?
             .set_secret(value)
             .map_err(|_| SecurityError::SecureStorageUnavailable)
+    }
+    fn delete(&self, key: &str) -> Result<(), SecurityError> {
+        let entry = keyring::Entry::new("io.github.arkfarin.kiyora", key)
+            .map_err(|_| SecurityError::SecureStorageUnavailable)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(SecurityError::SecureStorageUnavailable),
+        }
     }
 }
 // Android must use the native Keystore provider. Never inherit keyring's mock default.

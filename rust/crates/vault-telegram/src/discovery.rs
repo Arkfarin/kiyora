@@ -281,6 +281,7 @@ struct DiscoveryRun<'a> {
     transport: &'a TdTransport,
     owner: UserId,
     options: DiscoveryOptions,
+    bounded: bool,
     progress: Option<&'a watch::Sender<DiscoveryProgress>>,
     state: DiscoveryProgress,
     report: DiscoveryReport,
@@ -297,7 +298,10 @@ impl DiscoveryRun<'_> {
     fn diagnostic(&mut self, chat_id: Option<ChatId>, error: TelegramError) {
         if matches!(
             error,
-            TelegramError::IncompleteHistory | TelegramError::Timeout
+            TelegramError::IncompleteHistory
+                | TelegramError::Timeout
+                | TelegramError::Protocol
+                | TelegramError::Request { .. }
         ) {
             self.report.complete = false;
         }
@@ -427,7 +431,7 @@ impl DiscoveryRun<'_> {
             if saved.owner_id == self.owner {
                 self.check(saved.chat_id, Some(saved), false, cancel)
                     .await?;
-                if !self.report.candidates.is_empty() && !self.options.deep {
+                if !self.report.candidates.is_empty() && !self.options.deep && !self.bounded {
                     return Ok(());
                 }
             } else {
@@ -454,7 +458,7 @@ impl DiscoveryRun<'_> {
         for chat in ids.into_iter().take(MAX_CANDIDATES) {
             self.check(chat, None, true, cancel).await?;
         }
-        if self.options.deep {
+        if self.options.deep || self.bounded {
             self.deep(cancel).await?;
         }
         Ok(())
@@ -471,7 +475,7 @@ impl DiscoveryRun<'_> {
         self.deep_page(known, &mut enumerated, cancel).await?;
         for kind in ["chatListMain", "chatListArchive"] {
             let mut exhausted = false;
-            for _ in 0..MAX_LOAD_PAGES {
+            for _ in 0..if self.bounded { 4 } else { MAX_LOAD_PAGES } {
                 self.state.phase = DiscoveryPhase::Deep;
                 self.publish();
                 match self
@@ -511,7 +515,7 @@ impl DiscoveryRun<'_> {
             if !seen.insert(chat) {
                 continue;
             }
-            if seen.len() > MAX_DEEP_CHATS {
+            if seen.len() > if self.bounded { 400 } else { MAX_DEEP_CHATS } {
                 return Err(TelegramError::IncompleteHistory);
             }
             self.state.stats.chats_enumerated = seen.len();
@@ -556,6 +560,18 @@ impl TdTransport {
         progress: Option<&watch::Sender<DiscoveryProgress>>,
         cancel: &CancellationToken,
     ) -> Result<DiscoveryReport, TelegramError> {
+        self.discover_scoped(owner, options, false, progress, cancel)
+            .await
+    }
+
+    pub async fn discover_scoped(
+        &self,
+        owner: UserId,
+        options: DiscoveryOptions,
+        bounded: bool,
+        progress: Option<&watch::Sender<DiscoveryProgress>>,
+        cancel: &CancellationToken,
+    ) -> Result<DiscoveryReport, TelegramError> {
         let _guard = self
             .discovery_gate
             .try_lock()
@@ -566,6 +582,7 @@ impl TdTransport {
             transport: &transport,
             owner,
             options,
+            bounded,
             progress,
             state: DiscoveryProgress::default(),
             visited: BTreeSet::new(),
@@ -577,7 +594,9 @@ impl TdTransport {
                 failure: None,
             },
         };
-        let deadline = if options.deep {
+        let deadline = if bounded {
+            Duration::from_secs(60)
+        } else if options.deep {
             DEEP_DEADLINE
         } else {
             FAST_DEADLINE
@@ -644,7 +663,10 @@ impl TdTransport {
         title: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<ChannelInfo, TelegramError> {
-        let title = title.unwrap_or_else(|| format!("kiyora.{owner}"));
+        // A human-facing name is not the protocol identity of a Vault.
+        // Existing legacy `kiyora.<owner>` channels remain discoverable by
+        // owner identity and validated initialization metadata.
+        let title = title.unwrap_or_else(|| "Kiyora Music Vault".to_owned());
         if title.trim().is_empty() || title.chars().count() > 128 || title.contains('\0') {
             return Err(TelegramError::InvalidInput);
         }

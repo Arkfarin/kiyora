@@ -122,3 +122,38 @@ async fn native_connect_activates_async_authorization_and_status_reads_are_idemp
     );
     backend.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn rename_and_delete_active_then_last_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = Backend::with_secrets(
+        ProfileStore::at(temp.path().join("data")).unwrap(),
+        temp.path().join("unused.so"),
+        Arc::new(MemorySecrets::default()),
+    );
+    let a = backend.create_profile("A".into()).unwrap();
+    let b = backend.create_profile("B".into()).unwrap();
+    let first = backend.switch_profile(a.profile_id).await.unwrap();
+    let renamed = backend
+        .rename_profile(a.profile_id, "New A".into())
+        .await
+        .unwrap();
+    assert_eq!(renamed.label, "New A");
+    assert_eq!(
+        backend.context().await.unwrap().session_id,
+        first.context.session_id
+    );
+    let next = backend.delete_profile(a.profile_id).await.unwrap().unwrap();
+    assert_eq!(next.context.profile_id, b.profile_id);
+    assert_ne!(next.context.session_id, first.context.session_id);
+    assert!(
+        backend
+            .delete_profile(b.profile_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(backend.context().await.is_none());
+    assert!(backend.profiles().unwrap().is_empty());
+    assert!(backend.restore_active_profile().await.unwrap().is_none());
+}

@@ -249,6 +249,42 @@ impl Backend {
     pub fn create_profile(&self, label: String) -> Result<Profile, ApiError> {
         self.store.create(label).map_err(Into::into)
     }
+    pub async fn rename_profile(&self, id: Uuid, label: String) -> Result<Profile, ApiError> {
+        let _transition = self.session_transition.lock().await;
+        let mut guard = self.session.lock().await;
+        if let Some(session) = guard.as_mut().filter(|s| s.context.profile_id == id) {
+            return Ok(session.lease.rename(label)?);
+        }
+        drop(guard);
+        Ok(self.store.acquire(id)?.rename(label)?)
+    }
+    pub async fn delete_profile(&self, id: Uuid) -> Result<Option<Status>, ApiError> {
+        let transition = self.session_transition.clone().lock_owned().await;
+        let backend = self.clone();
+        tokio::spawn(async move {
+            let _transition = transition;
+            if backend.context().await.is_some_and(|c| c.profile_id == id) {
+                backend.shutdown_inner().await?;
+            }
+            let store = backend.store.clone();
+            let secrets = backend.secrets.clone();
+            tokio::task::spawn_blocking(move || store.delete(id, secrets.as_ref()))
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+            if backend.context().await.is_some() {
+                return backend.runtime_status().await.map(Some);
+            }
+            match backend.store.list()?.first() {
+                Some(profile) => backend
+                    .switch_profile_inner(profile.profile_id)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
     pub async fn context(&self) -> Option<Context> {
         self.session
             .lock()
@@ -404,6 +440,11 @@ impl Backend {
             if backend.context().await.is_some() {
                 return backend.runtime_status().await.map(Some);
             }
+            let store = backend.store.clone();
+            let secrets = backend.secrets.clone();
+            // Retry any interrupted local removal without preventing other profiles from opening.
+            let _ =
+                tokio::task::spawn_blocking(move || store.resume_deletions(secrets.as_ref())).await;
             match backend.store.active_profile()? {
                 Some(id) => backend.switch_profile_inner(id).await.map(Some),
                 None => Ok(None),
@@ -1632,6 +1673,17 @@ impl Backend {
         progress: Option<&tokio::sync::watch::Sender<vault_telegram::DiscoveryProgress>>,
         cancel: &CancellationToken,
     ) -> Result<vault_telegram::DiscoveryReport, ApiError> {
+        self.discover_vaults_scoped(session_id, deep, false, progress, cancel)
+            .await
+    }
+    pub async fn discover_vaults_scoped(
+        &self,
+        session_id: Uuid,
+        deep: bool,
+        bounded: bool,
+        progress: Option<&tokio::sync::watch::Sender<vault_telegram::DiscoveryProgress>>,
+        cancel: &CancellationToken,
+    ) -> Result<vault_telegram::DiscoveryReport, ApiError> {
         let (transport, owner, saved, session_cancel) = {
             let guard = self.session.lock().await;
             let s = guard
@@ -1663,7 +1715,7 @@ impl Backend {
         let report = tokio::select! {
             biased;
             _ = session_cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
-            result = transport.discover_with_options(owner, vault_telegram::DiscoveryOptions { deep, saved }, progress, cancel) => result?,
+            result = transport.discover_scoped(owner, vault_telegram::DiscoveryOptions { deep, saved }, bounded, progress, cancel) => result?,
         };
         // Save lookup hints, never select or attach a discovered vault. Recheck
         // the session after I/O so results cannot leak into a switched profile.

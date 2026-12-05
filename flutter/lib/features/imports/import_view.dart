@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
 import '../../core/notifications/user_error.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/sync_capabilities.dart';
 import '../library/track_actions.dart';
 import 'import_selection.dart';
 import 'import_editor.dart';
@@ -145,6 +146,11 @@ class _ImportViewState extends State<ImportView> {
                   ),
                   const SizedBox(height: 16),
                   if (b.error != null) Text(userErrorMessage(b.error)),
+                  if (!canWriteSharedLibrary(b))
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Text(sharedLibraryOfflineHint),
+                    ),
                   if (_selection.saveError != null) ...[
                     const Text(
                       'Не удалось сохранить черновики на диске. Не закрывайте приложение до повторного сохранения.',
@@ -198,7 +204,9 @@ class _ImportViewState extends State<ImportView> {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         FilledButton(
-                          onPressed: b.busy ? null : _selection.send,
+                          onPressed: canWriteSharedLibrary(b)
+                              ? _selection.send
+                              : null,
                           child: Text(
                             !_selection.retrying
                                 ? 'Отправить как есть'

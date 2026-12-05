@@ -151,6 +151,19 @@ impl SecretStore for Secrets {
         })
         .map_err(|_| SecurityError::SecureStorageUnavailable)
     }
+    fn delete(&self, key: &str) -> Result<(), SecurityError> {
+        call(|env, bridge| {
+            let key = JObject::from(env.new_string(key)?);
+            env.call_method(
+                bridge,
+                "deleteSecret",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&key)],
+            )?;
+            Ok(())
+        })
+        .map_err(|_| SecurityError::SecureStorageUnavailable)
+    }
 }
 
 pub fn backend() -> Result<Backend, ApiError> {

@@ -100,6 +100,47 @@ pub async fn discover(
         })
         .collect())
 }
+#[derive(Debug, Clone)]
+pub struct DiscoveryResult {
+    pub candidates: Vec<Candidate>,
+    pub complete: bool,
+}
+pub async fn discover_all(
+    session_id: String,
+    extended: bool,
+    operation: &Operation,
+) -> Result<DiscoveryResult, BridgeError> {
+    let report = runtime()
+        .await?
+        .backend
+        .discover_vaults_scoped(
+            id(&session_id)?,
+            extended,
+            !extended,
+            None,
+            &operation.token,
+        )
+        .await?;
+    if let Some(error) = report.failure {
+        if report.candidates.is_empty()
+            && !matches!(error, vault_telegram::TelegramError::IncompleteHistory)
+        {
+            return Err(vault_core::ApiError::from(error).into());
+        }
+    }
+    Ok(DiscoveryResult {
+        complete: report.complete,
+        candidates: report
+            .candidates
+            .into_iter()
+            .map(|c| Candidate {
+                vault_id: c.init.vault_id.to_string(),
+                chat_id: c.channel.chat_id.to_string(),
+                title: c.channel.title,
+            })
+            .collect(),
+    })
+}
 pub async fn attach(
     session_id: String,
     chat_id: String,

@@ -9,7 +9,7 @@ import 'auth.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`
 
 Future<SessionDetails> sessionDetails({required String sessionId}) =>
     RustLib.instance.api.crateApiVaultSessionDetails(sessionId: sessionId);
@@ -21,6 +21,16 @@ Future<List<Candidate>> discover({
   required Operation operation,
 }) => RustLib.instance.api.crateApiVaultDiscover(
   sessionId: sessionId,
+  operation: operation,
+);
+
+Future<DiscoveryResult> discoverAll({
+  required String sessionId,
+  required bool extended,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiVaultDiscoverAll(
+  sessionId: sessionId,
+  extended: extended,
   operation: operation,
 );
 
@@ -104,6 +114,24 @@ class Creation {
           vaultId == other.vaultId &&
           chatId == other.chatId &&
           stage == other.stage;
+}
+
+class DiscoveryResult {
+  final List<Candidate> candidates;
+  final bool complete;
+
+  const DiscoveryResult({required this.candidates, required this.complete});
+
+  @override
+  int get hashCode => candidates.hashCode ^ complete.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DiscoveryResult &&
+          runtimeType == other.runtimeType &&
+          candidates == other.candidates &&
+          complete == other.complete;
 }
 
 enum Mode {
