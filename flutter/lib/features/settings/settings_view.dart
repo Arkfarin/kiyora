@@ -9,6 +9,7 @@ import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
+import 'release_updates.dart';
 import '../../core/notifications/user_error.dart';
 
 class SettingsView extends StatefulWidget {
@@ -298,6 +299,7 @@ class _SettingsViewState extends State<SettingsView> {
               title: Text('KIYORA'),
               subtitle: Text('Ваша музыка в Telegram. Автор: arkfarin.'),
             ),
+            const ReleaseUpdates(),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.code),

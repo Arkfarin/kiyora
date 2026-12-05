@@ -23,7 +23,7 @@ A personal music player and library built around Telegram-backed storage.
 >
 > Kiyora is an unfinished project undergoing active development. Features, interfaces, and internal APIs are subject to change. Some functionality may be incomplete, unstable, or unavailable.
 >
-> **There is no stable release yet.** Please do not rely on the current code as your only way to access important music or data.
+> **Version 0.2.0 is an early-development release.** Installable builds are available on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases), but compatibility and data integrity are still under active testing. Keep independent backups of important music and data.
 
 ## About Kiyora
 
@@ -81,7 +81,7 @@ Platform support and release timing are not guaranteed. A working source tree do
 
 ## Building from Source
 
-Kiyora is currently a development project, not a finished application with a supported installation process.
+Kiyora is currently an early-development project. Version 0.2.0 provides an Android ARM64 APK and a Linux x64 archive on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases); neither package is a supported system installer.
 
 The Flutter application is located in [`flutter/`](flutter/). The native Cargo workspace is in [`rust/`](rust/); build and test scripts use that directory. Native integration, generated bindings, and platform-specific dependencies may be required to build and run it.
 
@@ -93,7 +93,7 @@ For Android prerequisites, APK/AAB packaging and the device verification checkli
 For automatically tested Android/Linux packages, artifact downloads and the required release signing secrets, see [GitHub Actions build guide](docs/CI_BUILD.md).
 For actual Android 15 emulator installation results, screenshots, and remaining acceptance items, see [Android emulator QA (2026-11-29)](docs/ANDROID_EMULATOR_QA_2026-11-29.md).
 
-**No stable binaries or one-command setup are promised at this stage.**
+**These packages are experimental. No one-command setup or stable platform compatibility is promised at this stage.**
 
 ## Project Status
 

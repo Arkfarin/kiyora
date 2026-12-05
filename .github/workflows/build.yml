@@ -225,6 +225,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: kiyora-*
@@ -243,4 +246,9 @@ jobs:
           cp incoming/kiyora-*-android-arm64/kiyora-android-arm64.apk "dist/kiyora-$RELEASE_TAG-android-arm64.apk"
           cp incoming/kiyora-*-android-arm64/kiyora-android-arm64.aab "dist/kiyora-$RELEASE_TAG-android-arm64.aab"
           (cd dist && sha256sum kiyora-* > SHA256SUMS)
-          gh release create "$RELEASE_TAG" --verify-tag --generate-notes dist/*
+          notes_file="docs/releases/$RELEASE_TAG.md"
+          if [[ -f "$notes_file" ]]; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "Kiyora ${RELEASE_TAG#v}" --notes-file "$notes_file" dist/*
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes dist/*
+          fi

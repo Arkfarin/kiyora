@@ -26,6 +26,27 @@ class MainActivity : FlutterActivity() {
                             result.error("NO_BROWSER", "Browser cannot be opened", null)
                         }
                     }
+                    "openExternalUrl" -> {
+                        val target = call.arguments as? String
+                        val uri = target?.let { Uri.parse(it) }
+                        val path = uri?.path ?: ""
+                        if (uri?.scheme != "https" || uri.host != "github.com" ||
+                            uri.userInfo != null || uri.port != -1 ||
+                            (path != "/Arkfarin/kiyora/releases" &&
+                             !path.startsWith("/Arkfarin/kiyora/releases/")) ||
+                            uri.query != null || uri.fragment != null) {
+                            result.error("INVALID_URL", "Only Kiyora GitHub releases may be opened", null)
+                        } else {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                result.success(null)
+                            } catch (_: ActivityNotFoundException) {
+                                result.error("NO_BROWSER", "No browser available", null)
+                            } catch (_: SecurityException) {
+                                result.error("NO_BROWSER", "Browser cannot be opened", null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
