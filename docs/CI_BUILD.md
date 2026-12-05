@@ -72,6 +72,18 @@ Do not put credential values in Git, shell history, or workflow arguments.
 
 For this repository, prepare the three secrets in a **git-ignored local file**:
 
+Recommended: launch the interactive setup; it asks only for Telegram API ID/hash,
+the password and alias of your existing Android signing key (or helps generate a
+new key), and whether to upload the secrets to GitHub. It verifies the keystore
+with `keytool`, encodes both files, and writes `release-secrets.env` privately:
+
+```sh
+python3 scripts/setup_release_secrets.py
+```
+
+Do not replace an existing release signing key if users already have APKs signed
+by it; update signatures must match. Alternatively, fill the file manually:
+
 ```sh
 cp docs/release-secrets.env.example release-secrets.env
 chmod 600 release-secrets.env

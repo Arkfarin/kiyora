@@ -2,6 +2,8 @@
 logs
 *.log
 *.local
+__pycache__/
+*.pyc
 
 # Android private signing material must stay outside version control.
 *.jks
