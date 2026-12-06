@@ -574,11 +574,6 @@ impl PlaybackEngine {
                 while !closed.load(Ordering::Acquire) {
                     match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                         Ok(Command::Play { playback_id, request }) => {
-                            if let Some(old) = sink.take() {
-                                old.stop();
-                            }
-                            listening_reporter.finish(&mut active);
-                            progress_tx.send_replace(None);
                             let prepared = match *request {
                                 PlayRequest::Prepared(prepared) => prepared,
                                 PlayRequest::Input { metadata, input, position_ms } => {
@@ -586,8 +581,10 @@ impl PlaybackEngine {
                                     match PreparedPlayback::start(metadata, input, position_ms) {
                                         Ok(prepared) => prepared,
                                         Err(_) => {
-                                            if let Some(native) = &mut platform { native.stop(); }
-                                            state_tx.send_replace(PlaybackState::Failed { track_id: Some(track), code: "DECODER_ERROR".into() });
+                                            tracing::warn!(track_id = %track, "replacement decoder could not be created");
+                                            if active.is_none() {
+                                                state_tx.send_replace(PlaybackState::Failed { track_id: Some(track), code: "DECODER_ERROR".into() });
+                                            }
                                             continue;
                                         }
                                     }
@@ -596,6 +593,13 @@ impl PlaybackEngine {
                             let PreparedPlayback { metadata, controller, source } = prepared;
                             let track = metadata.track_id;
                             let duration_ms = metadata.duration_ms;
+                            if controller.failure().is_some() {
+                                tracing::warn!(track_id = %track, "prepared replacement decoder has already failed");
+                                if active.is_none() {
+                                    state_tx.send_replace(PlaybackState::Failed { track_id: Some(track), code: "DECODER_ERROR".into() });
+                                }
+                                continue;
+                            }
                             if device_failed.swap(false, Ordering::AcqRel) {
                                 stream = None;
                             }
@@ -603,32 +607,42 @@ impl PlaybackEngine {
                                 stream = open_output(device_failed.clone()).ok();
                             }
                             let Some(output) = &stream else {
-                                if let Some(native) = &mut platform {
-                                    native.stop();
+                                if active.is_none() {
+                                    state_tx.send_replace(PlaybackState::Failed {
+                                        track_id: Some(track),
+                                        code: "AUDIO_DEVICE_UNAVAILABLE".into(),
+                                    });
                                 }
-                                state_tx.send_replace(PlaybackState::Failed {
-                                    track_id: Some(track),
-                                    code: "AUDIO_DEVICE_UNAVAILABLE".into(),
-                                });
                                 continue;
                             };
                             if !transport_authorized(&mut platform, requires_native, |native| native.prepare(&metadata)) {
                                 tracing::warn!(track_id = %track, "native media session preparation failed");
                                 if requires_native {
-                                    state_tx.send_replace(PlaybackState::Failed {
-                                        track_id: Some(track),
-                                        code: "AUDIO_FOCUS_UNAVAILABLE".into(),
-                                    });
+                                    if active.is_none() {
+                                        state_tx.send_replace(PlaybackState::Failed {
+                                            track_id: Some(track),
+                                            code: "AUDIO_FOCUS_UNAVAILABLE".into(),
+                                        });
+                                    }
                                     continue;
                                 }
                             }
-                            native_state = None;
                             if closed.load(Ordering::Acquire) {
                                 break;
                             }
                             let next = rodio::Sink::connect_new(output.mixer());
                             next.set_volume(volume);
                             next.append(source);
+                            // Keep the current decoder audible until the new
+                            // decoder, output and native transport all succeed.
+                            // Rejecting a replacement must not consume its
+                            // predecessor or lose the active cache lease.
+                            if let Some(old) = sink.take() {
+                                old.stop();
+                            }
+                            listening_reporter.finish(&mut active);
+                            progress_tx.send_replace(None);
+                            native_state = None;
                             next.play();
                             sink = Some(next);
                             active = Some((track, controller, duration_ms, playback_id));
@@ -922,6 +936,13 @@ impl PlaybackEngine {
         input: PlaybackInput,
         position_ms: u64,
     ) -> Result<Uuid, PlaybackError> {
+        // Validate before enqueueing the replacement. A corrupt resume offset
+        // must not stop the still-playing track on the audio worker.
+        if (metadata.duration_ms != 0 && position_ms > metadata.duration_ms)
+            || position_ms.checked_mul(96_000).is_none()
+        {
+            return Err(PlaybackError::Seek);
+        }
         let playback_id = Uuid::new_v4();
         self.send(Command::Play {
             playback_id,
@@ -936,6 +957,9 @@ impl PlaybackEngine {
     /// Adopt a previously prepared decoder. The queue owner must fence the
     /// candidate against its current navigation ticket before calling this.
     pub fn play_prepared(&self, prepared: PreparedPlayback) -> Result<Uuid, PlaybackError> {
+        if prepared.failure().is_some() {
+            return Err(PlaybackError::Decode);
+        }
         let playback_id = Uuid::new_v4();
         self.send(Command::Play {
             playback_id,
@@ -1044,6 +1068,107 @@ pub fn decode_all(path: &Path) -> Result<(u64, u64), PlaybackError> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn invalid_resume_position_is_rejected_before_replacing_audio() {
+        use sha2::Digest;
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let path = root.path().join("track.bin");
+        let bytes = b"audio is validated later by the decoder";
+        std::fs::write(&path, bytes).unwrap();
+        let hash = hex::encode(sha2::Sha256::digest(bytes));
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let (_state_tx, state) = watch::channel(PlaybackState::Idle);
+        let (_progress_tx, progress) = watch::channel(None);
+        let player = PlaybackEngine {
+            navigation: None,
+            commands: tx,
+            state,
+            progress,
+            listening: Arc::new(std::sync::OnceLock::new()),
+            closing: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        let track_id = Uuid::new_v4();
+        for (duration_ms, position_ms) in [(100, 101), (0, u64::MAX)] {
+            let lease = cache
+                .insert(format!("{position_ms}"), &path, &hash, false)
+                .unwrap();
+            let outcome = player.play_input_identified_at(
+                PlaybackMetadata {
+                    track_id,
+                    title: String::new(),
+                    performer: String::new(),
+                    duration_ms,
+                },
+                PlaybackInput::Cached(lease),
+                position_ms,
+            );
+            assert!(matches!(outcome, Err(PlaybackError::Seek)));
+            assert!(
+                rx.try_recv().is_err(),
+                "invalid resume must not enqueue Play"
+            );
+        }
+        assert_eq!(player.state(), PlaybackState::Idle);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn failed_prepared_decoder_is_rejected_before_replacing_audio() {
+        use sha2::Digest;
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let path = root.path().join("corrupt.bin");
+        let bytes = b"definitely not a supported audio format";
+        std::fs::write(&path, bytes).unwrap();
+        let lease = cache
+            .insert(
+                "bad".into(),
+                &path,
+                &hex::encode(sha2::Sha256::digest(bytes)),
+                false,
+            )
+            .unwrap();
+        let prepared = PreparedPlayback::start(
+            PlaybackMetadata {
+                track_id: Uuid::new_v4(),
+                title: String::new(),
+                performer: String::new(),
+                duration_ms: 1_000,
+            },
+            PlaybackInput::Cached(lease),
+            0,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while prepared.failure().is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
+        let (_state_tx, state) = watch::channel(PlaybackState::Idle);
+        let (_progress_tx, progress) = watch::channel(None);
+        let player = PlaybackEngine {
+            navigation: None,
+            commands: tx,
+            state,
+            progress,
+            listening: Arc::new(std::sync::OnceLock::new()),
+            closing: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        assert!(matches!(
+            player.play_prepared(prepared),
+            Err(PlaybackError::Decode)
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "failed successor must not be queued"
+        );
+    }
 
     #[test]
     fn android_transport_refuses_denied_focus_and_can_retry_the_same_session() {
