@@ -481,6 +481,28 @@ impl Backend {
             .await
     }
 
+    /// Build the playback order from the complete local listening history,
+    /// rather than the handful of recent cards rendered on Home. Deleted
+    /// tracks are skipped while preserving the recency of live entries.
+    pub async fn queue_listening_history(
+        &self,
+        session_id: Uuid,
+        selected: Option<Uuid>,
+        autoplay: bool,
+    ) -> Result<QueueInfo, ApiError> {
+        let expected = self.playback_generation(session_id).await?;
+        let reader = self.local_reader(session_id).await?;
+        let history = reader.listening_history().await?;
+        let mut tracks = history
+            .into_iter()
+            .map(|entry| entry.track_id)
+            .collect::<Vec<_>>();
+        let existing = reader.existing_track_ids(tracks.clone()).await?;
+        tracks.retain(|track| existing.contains(track));
+        self.queue_context_ids(session_id, tracks, selected, autoplay, expected)
+            .await
+    }
+
     async fn queue_context_ids(
         &self,
         session_id: Uuid,
@@ -645,6 +667,49 @@ impl Backend {
         pending: PendingPlayback,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send + '_>>
     {
+        // A track may have been deleted since the queue snapshot was created,
+        // or every Telegram source for it may have permanently disappeared.
+        // Skip those occurrences while keeping the queue/history intact. In
+        // particular, don't retry 100,000 duplicate occurrences of one dead
+        // media source or spin forever when Repeat::Queue is active.
+        Box::pin(async move {
+            let mut pending = pending;
+            let mut unavailable = std::collections::BTreeSet::new();
+            loop {
+                let track_id = pending.track_id;
+                let ticket = pending.ticket;
+                match self.try_play_queue_item(session_id, pending).await {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.code == ErrorCode::MediaSourceMissing => {
+                        unavailable.insert(track_id);
+                        let (_, next) = self
+                            .reserve_advance_queue_excluding(
+                                session_id,
+                                true,
+                                None,
+                                Some(ticket),
+                                &unavailable,
+                            )
+                            .await?;
+                        let Some(next) = next else {
+                            return Ok(());
+                        };
+                        pending = next;
+                    }
+                    // MediaUnavailable often means a temporary loss of network
+                    // or authorization. Keep the current track for a retry.
+                    Err(error) => return Err(error),
+                }
+            }
+        })
+    }
+
+    fn try_play_queue_item(
+        &self,
+        session_id: Uuid,
+        pending: PendingPlayback,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ApiError>> + Send + '_>>
+    {
         // The native observer can start another item without recursively
         // embedding its own future type in the playback engine initialization.
         Box::pin(async move {
@@ -747,6 +812,24 @@ impl Backend {
         ended: Option<Uuid>,
         expected_generation: Option<Uuid>,
     ) -> Result<(QueueInfo, Option<PendingPlayback>), ApiError> {
+        self.reserve_advance_queue_excluding(
+            session_id,
+            forward,
+            ended,
+            expected_generation,
+            &std::collections::BTreeSet::new(),
+        )
+        .await
+    }
+
+    async fn reserve_advance_queue_excluding(
+        &self,
+        session_id: Uuid,
+        forward: bool,
+        ended: Option<Uuid>,
+        expected_generation: Option<Uuid>,
+        unavailable: &std::collections::BTreeSet<Uuid>,
+    ) -> Result<(QueueInfo, Option<PendingPlayback>), ApiError> {
         let expected = match expected_generation {
             Some(generation) => generation,
             None => self.playback_generation(session_id).await?,
@@ -784,6 +867,13 @@ impl Backend {
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
                 break;
+            }
+            let candidates = candidates
+                .into_iter()
+                .filter(|(_, id)| !unavailable.contains(id))
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                continue;
             }
             let existing = reader
                 .existing_track_ids(candidates.iter().map(|(_, id)| *id).collect())
@@ -1160,6 +1250,91 @@ mod tests {
         db.apply_records(&records).unwrap();
         backend.session.lock().await.as_mut().unwrap().reader = Some(ProjectionReader::new(db));
         (temp, backend, session_id, tracks)
+    }
+
+    #[tokio::test]
+    async fn home_listening_history_queue_includes_tracks_beyond_loaded_cards() {
+        let (_temp, backend, session_id, tracks) = playback_fixture_with_count(85).await;
+        let reader = backend.local_reader(session_id).await.unwrap();
+        for (index, &track) in tracks.iter().enumerate() {
+            reader
+                .record_completed_play(track, Uuid::new_v4(), (index as u64 + 1) * 1000)
+                .await
+                .unwrap();
+        }
+        let selected = tracks[10]; // More than 12 cards back in recency order.
+        let queue = backend
+            .queue_listening_history(session_id, Some(selected), false)
+            .await
+            .unwrap();
+        assert_eq!(queue.total, 85);
+        assert_eq!(queue.position, Some(74));
+        assert_eq!(queue.current_track_id, Some(selected));
+        let last_page = backend.playback_queue(session_id, 75, 20).await.unwrap();
+        assert_eq!(last_page.track_ids.len(), 10);
+        assert_eq!(last_page.track_ids.last(), Some(&tracks[0]));
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleted_track_is_skipped_once_even_with_duplicate_occurrences() {
+        use vault_domain::{Action, Event, MessageId};
+
+        let (temp, backend, session_id, tracks) = playback_fixture_with_count(2).await;
+        let info = backend
+            .set_queue(session_id, vec![tracks[0], tracks[0], tracks[1]], 0, false)
+            .await
+            .unwrap();
+        backend
+            .edit_queue(
+                session_id,
+                info.queue_id,
+                info.revision,
+                QueueAction::Repeat {
+                    mode: RepeatMode::Queue,
+                },
+            )
+            .await
+            .unwrap();
+        let binding = {
+            let guard = backend.session.lock().await;
+            guard.as_ref().unwrap().reader.as_ref().unwrap().binding()
+        };
+        let mut db = Database::open(temp.path().join("fixture.sqlite"), binding).unwrap();
+        db.apply_record(
+            MessageId::new(10_000).unwrap(),
+            &Record::Event(Box::new(Event {
+                vault_id: binding.vault_id,
+                op_id: Uuid::new_v4(),
+                device_id: "fixture".into(),
+                base_generation: 0,
+                entity_id: tracks[0],
+                action: Action::TrackDelete {},
+            })),
+        )
+        .unwrap();
+        drop(db);
+
+        let pending = backend
+            .session
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .reserve_queue_item()
+            .unwrap();
+        // The surviving track has no Telegram service in this fixture. It
+        // remains selected for retry instead of cycling back to the deleted ID.
+        let error = backend
+            .play_queue_item(session_id, pending)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::MediaUnavailable);
+        let after = backend.playback_queue(session_id, 0, 10).await.unwrap();
+        assert_eq!(after.info.position, Some(2));
+        assert_eq!(after.info.current_track_id, Some(tracks[1]));
+        assert_eq!(after.track_ids, [tracks[0], tracks[0], tracks[1]]);
+        backend.shutdown().await.unwrap();
     }
 
     #[tokio::test]
