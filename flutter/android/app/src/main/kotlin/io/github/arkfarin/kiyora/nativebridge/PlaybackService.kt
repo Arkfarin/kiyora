@@ -73,6 +73,14 @@ internal class PlaybackFocusState {
 
     fun paused() { allowed = false }
 
+    // Explicit user intent must revoke authorization immediately. Waiting for
+    // the Rust pause acknowledgement leaves a window where an intervening
+    // transient focus loss can schedule an unwanted automatic resume.
+    fun userPaused() {
+        cancelResume()
+        allowed = false
+    }
+
     fun cancelResume() {
         if (resumeDispatched) rejectQueuedResume = true
         resumePending = false
@@ -167,7 +175,7 @@ class PlaybackService : Service() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val registration = active ?: return
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && NativePlayback.owns(registration, this@PlaybackService) && (focus.allowed || focus.resumePending)) {
-                cancelFocusResume()
+                focus.userPaused()
                 NativePlayback.control(registration, "pause")
                 pausePlayback()
             }
@@ -193,7 +201,17 @@ class PlaybackService : Service() {
         val owner = intent?.getStringExtra(NativePlayback.OWNER)
         try {
             if (intent?.action == NativePlayback.STOP && active?.owner == owner) cancelFocusResume()
-            if (owner == null || !NativePlayback.started(this, owner, intent.action)) stopSelfResult(startId)
+            if (owner == null || !NativePlayback.started(this, owner, intent.action)) {
+                stopSelfResult(startId)
+            } else if (intent.action == NativePlayback.PAUSE || intent.action == NativePlayback.STOP) {
+                // started() may attach a previously detached registration.
+                // Only revoke the owner targeted by this notification, and
+                // do so before returning to the main looper.
+                active?.takeIf { it.owner == owner && NativePlayback.owns(it, this) }?.let {
+                    focus.userPaused()
+                    pausePlayback()
+                }
+            }
         } catch (error: Exception) {
             val player = active
             val preserve = (error is IllegalStateException || error is SecurityException) &&
@@ -237,7 +255,9 @@ class PlaybackService : Service() {
                     }
                     override fun onPause() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
-                        cancelFocusResume(); NativePlayback.control(registration, "pause")
+                        focus.userPaused()
+                        NativePlayback.control(registration, "pause")
+                        pausePlayback()
                     }
                     override fun onSkipToNext() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
@@ -249,7 +269,9 @@ class PlaybackService : Service() {
                     }
                     override fun onStop() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
-                        cancelFocusResume(); NativePlayback.control(registration, "stop")
+                        focus.userPaused()
+                        NativePlayback.control(registration, "stop")
+                        pausePlayback()
                     }
                     override fun onSeekTo(pos: Long) {
                         if (pos >= 0 && NativePlayback.owns(registration, this@PlaybackService)) NativePlayback.control(registration, "seek", pos)
