@@ -350,15 +350,15 @@ impl Database {
         } else {
             values.push(Value::Text(query.to_string()));
             let indexed = crate::indexed_substring_query(query);
-            let candidate = if let Some(indexed) = indexed {
+            if let Some(indexed) = indexed {
                 values.push(Value::Text(indexed));
-                " AND ordered.track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?4)"
+                // Narrow candidates before invoking the Unicode matcher.
+                // Separate IN subqueries scan the entire vault even for a
+                // highly selective trigram query.
+                " AND ordered.track_id IN (SELECT t.track_id FROM track_grams g JOIN tracks t ON t.vault_id=g.vault_id AND t.track_id=g.track_id WHERE t.vault_id=?1 AND track_grams MATCH ?4 AND KIYORA_SEARCH(t.title,t.performer,t.album,?3)=1)".to_string()
             } else {
-                ""
-            };
-            format!(
-                " AND ordered.track_id IN (SELECT track_id FROM tracks WHERE vault_id=?1 AND KIYORA_SEARCH(title,performer,album,?3)=1){candidate}"
-            )
+                " AND ordered.track_id IN (SELECT track_id FROM tracks WHERE vault_id=?1 AND KIYORA_SEARCH(title,performer,album,?3)=1)".to_string()
+            }
         };
         let count_sql = format!(
             "SELECT COUNT(*) FROM playlist_positions ordered WHERE ordered.vault_id=?1 AND ordered.playlist_id=?2{filter}"

@@ -550,7 +550,7 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<Track>, DbError> {
-        self.search("tracks", "track_id", query, offset, limit)
+        self.filtered_library(query, None, TrackSort::Existing, offset, limit)
     }
 
     /// Filter complete cached media against the currently registered sources,
