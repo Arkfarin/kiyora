@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
@@ -79,6 +80,14 @@ class _LibraryViewState extends State<LibraryView> {
   int _favoriteEditToken = 0;
   BackendController get b => widget.backend;
   String? _lastSession;
+  api.Session? _owner;
+  bool _selecting = false;
+  bool _bulkBusy = false;
+  String? _bulkNotice;
+  String? _selectionAnchor;
+  int _selectionEpoch = 0;
+  final _selected = <String, (int, String)>{};
+  static const _selectionLimit = 640;
   bool get _detail => {
     Destination.playlist,
     Destination.album,
@@ -95,9 +104,230 @@ class _LibraryViewState extends State<LibraryView> {
     _page.addListener(_refreshVisibleFavorites);
     _mobileScroll.addListener(_prefetchOnScroll);
     _lastSession = b.session?.sessionId;
+    _owner = b.session;
+    b.addListener(_observeProfile);
     b.libraryRevision.addListener(_refresh);
     b.favoriteRevision.addListener(_refreshFavoriteCollection);
   }
+
+  void _observeProfile() {
+    if (_owner != b.session) {
+      _refresh(preserveItems: false);
+    } else if (b.switchingProfile && _selecting) {
+      setState(_clearSelection);
+    }
+  }
+
+  void _clearSelection() {
+    _selectionEpoch++;
+    _selecting = false;
+    _selected.clear();
+    _selectionAnchor = null;
+    _bulkNotice = null;
+  }
+
+  String? _rowIdentity(Object item) => switch (item) {
+    edits.PlaylistEntry entry => 'entry:${entry.entryId}',
+    api.Track track => 'track:${track.id}',
+    _ => null,
+  };
+
+  String _trackId(Object item) =>
+      item is edits.PlaylistEntry ? item.track.id : (item as api.Track).id;
+
+  bool get _selectionAvailable =>
+      (_detail || _trackFilter) &&
+      _owner != null &&
+      b.session == _owner &&
+      !b.switchingProfile &&
+      !_page.loading &&
+      _page.error == null &&
+      !_bulkBusy &&
+      (_detail || _search.text == _query);
+
+  void _selectRow(int index, {bool range = false}) {
+    if (!_selectionAvailable || index >= _page.items.length) return;
+    final id = _rowIdentity(_page.items[index]);
+    if (id == null) return;
+    setState(() {
+      _selecting = true;
+      _bulkNotice = null;
+      final anchor = range && _selectionAnchor != null
+          ? _page.items.indexWhere(
+              (item) => _rowIdentity(item) == _selectionAnchor,
+            )
+          : -1;
+      if (range && anchor < 0 && _selectionAnchor != null) {
+        _bulkNotice = 'Начало диапазона вне загруженного списка. Изменён выбор только этой строки.';
+      }
+      if (anchor >= 0) {
+        final start = anchor < index ? anchor : index;
+        final end = anchor > index ? anchor : index;
+        final additions = <String, (int, String)>{};
+        for (var i = start; i <= end; i++) {
+          final item = _page.items[i];
+          final key = _rowIdentity(item);
+          if (key != null)
+            additions[key] = (_page.firstOffset + i, _trackId(item));
+        }
+        if ({..._selected.keys, ...additions.keys}.length <= _selectionLimit) {
+          _selected.addAll(additions);
+        } else {
+          _bulkNotice =
+              'Можно выбрать не более $_selectionLimit композиций за раз.';
+        }
+      } else {
+        if (_selected.containsKey(id)) {
+          _selected.remove(id);
+        } else if (_selected.length < _selectionLimit) {
+          _selected[id] = (
+            _page.firstOffset + index,
+            _trackId(_page.items[index]),
+          );
+        } else {
+          _bulkNotice =
+              'Можно выбрать не более $_selectionLimit композиций за раз.';
+        }
+        _selectionAnchor = id;
+      }
+    });
+  }
+
+  void _selectLoaded() {
+    if (!_selectionAvailable) return;
+    final additions = <String, (int, String)>{};
+    for (var i = 0; i < _page.items.length; i++) {
+      final item = _page.items[i];
+      final key = _rowIdentity(item);
+      if (key != null) additions[key] = (_page.firstOffset + i, _trackId(item));
+    }
+    setState(() {
+      if ({..._selected.keys, ...additions.keys}.length > _selectionLimit) {
+        _bulkNotice =
+            'Можно выбрать не более $_selectionLimit композиций за раз.';
+      } else {
+        _selected.addAll(additions);
+        _bulkNotice = null;
+      }
+    });
+  }
+
+  Future<void> _appendSelection({required bool next}) async {
+    final session = _owner;
+    if (session == null ||
+        !_selectionAvailable ||
+        _selected.isEmpty ||
+        b.queue.value == null)
+      return;
+    final epoch = _selectionEpoch;
+    final revision = _requestVersion;
+    final entries = _selected.values.toList()
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+    bool current() =>
+        mounted &&
+        _selectionEpoch == epoch &&
+        _requestVersion == revision &&
+        _owner == session &&
+        (_detail || _search.text == _query);
+    setState(() {
+      _bulkBusy = true;
+      _bulkNotice = null;
+    });
+    try {
+      final applied = await appendSelectedTracks(
+        b,
+        session,
+        entries.map((e) => e.$2).toList(),
+        next: next,
+        isCurrent: current,
+      );
+      if (current()) {
+        setState(() {
+          if (applied) {
+            _clearSelection();
+          } else {
+            // No automatic retry after an ambiguous result. Keep the user
+            // from accidentally duplicating an already appended selection.
+            _clearSelection();
+            _bulkNotice =
+                'Добавление не подтверждено. Проверьте очередь перед повтором.';
+          }
+        });
+      }
+    } catch (_) {
+      if (current()) {
+        setState(() {
+          // A timed-out bridge call might already have changed the queue.
+          // Reconciliation is handled by appendSelectedTracks; clear the
+          // selection so pressing again cannot accidentally append twice.
+          _clearSelection();
+          _bulkNotice =
+              'Добавление не подтверждено. Проверьте очередь перед повтором.';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _bulkBusy = false);
+    }
+  }
+
+  Widget _selectionBar() => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              IconButton(
+                tooltip: 'Закрыть выбор',
+                onPressed: _bulkBusy ? null : () => setState(_clearSelection),
+                icon: const Icon(Icons.close),
+              ),
+              Text('Выбрано: ${_selected.length}'),
+              TextButton(
+                onPressed: _selectionAvailable ? _selectLoaded : null,
+                child: const Text('Выбрать загруженные строки'),
+              ),
+              ValueListenableBuilder(
+                valueListenable: b.queue,
+                builder: (context, queue, _) => Wrap(
+                  spacing: 4,
+                  children: [
+                    IconButton(
+                      tooltip: 'Выбранные в очередь',
+                      onPressed:
+                          _selectionAvailable &&
+                              _selected.isNotEmpty &&
+                              queue != null
+                          ? () => _appendSelection(next: false)
+                          : null,
+                      icon: const Icon(Icons.queue_music),
+                    ),
+                    IconButton(
+                      tooltip: 'Выбранные следующими',
+                      onPressed:
+                          _selectionAvailable &&
+                              _selected.isNotEmpty &&
+                              queue != null
+                          ? () => _appendSelection(next: true)
+                          : null,
+                      icon: const Icon(Icons.playlist_play),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (_bulkBusy) const LinearProgressIndicator(),
+          if (_bulkNotice != null) Text(_bulkNotice!),
+        ],
+      ),
+    ),
+  );
 
   void _prefetchOnScroll() {
     if (!_mobileScroll.hasClients || _page.loading || _page.error != null) {
@@ -115,6 +345,28 @@ class _LibraryViewState extends State<LibraryView> {
   @override
   void didUpdateWidget(LibraryView old) {
     super.didUpdateWidget(old);
+    if (old.backend != b) {
+      old.backend.removeListener(_observeProfile);
+      old.backend.libraryRevision.removeListener(_refresh);
+      old.backend.favoriteRevision.removeListener(_refreshFavoriteCollection);
+      b.addListener(_observeProfile);
+      b.libraryRevision.addListener(_refresh);
+      b.favoriteRevision.addListener(_refreshFavoriteCollection);
+      _resetResults();
+    } else if ((
+          old.location.destination,
+          old.location.id,
+          old.location.title,
+          old.location.artist,
+        ) !=
+        (
+          widget.location.destination,
+          widget.location.id,
+          widget.location.title,
+          widget.location.artist,
+        )) {
+      _resetResults();
+    }
     if ((!widget.mobile || widget.externalSearch) &&
         old.search != widget.search &&
         _query != widget.search) {
@@ -189,6 +441,7 @@ class _LibraryViewState extends State<LibraryView> {
     _mobileScroll.dispose();
     b.libraryRevision.removeListener(_refresh);
     b.favoriteRevision.removeListener(_refreshFavoriteCollection);
+    b.removeListener(_observeProfile);
     _page.removeListener(_refreshVisibleFavorites);
     _page.dispose();
     _search.dispose();
@@ -196,13 +449,15 @@ class _LibraryViewState extends State<LibraryView> {
   }
 
   Future<void> _refresh({bool preserveItems = true}) {
+    _clearSelection();
     _requestVersion++;
     _favoriteFetchEpoch++;
     _favoriteQueryKey = null;
     _total = null;
     final session = b.session?.sessionId;
-    final sameSession = session != null && session == _lastSession;
+    final sameSession = session != null && b.session == _owner;
     _lastSession = session;
+    _owner = b.session;
     if (!sameSession) {
       _favoriteStates.clear();
       _favoritePending.clear();
@@ -701,6 +956,17 @@ class _LibraryViewState extends State<LibraryView> {
                       ),
                     ),
                   ],
+                  if ((_detail || _trackFilter) && _page.items.isNotEmpty)
+                    TextButton.icon(
+                      onPressed: _selectionAvailable && !_selecting
+                          ? () => setState(() {
+                              _selecting = true;
+                              _bulkNotice = null;
+                            })
+                          : null,
+                      icon: const Icon(Icons.checklist),
+                      label: const Text('Выбрать композиции'),
+                    ),
                   if (_page.loading)
                     const Padding(
                       padding: EdgeInsets.only(top: 16),
@@ -743,7 +1009,7 @@ class _LibraryViewState extends State<LibraryView> {
           const SliverToBoxAdapter(child: SizedBox(height: 24)),
         ],
       );
-      return widget.mobile
+      final body = widget.mobile
           ? NotificationListener<ScrollUpdateNotification>(
               onNotification: (notification) {
                 if (notification.depth == 0 &&
@@ -760,6 +1026,18 @@ class _LibraryViewState extends State<LibraryView> {
               child: RefreshIndicator(onRefresh: _refresh, child: scroll),
             )
           : scroll;
+      return Column(
+        children: [
+          Expanded(child: body),
+          if (_selecting)
+            _selectionBar()
+          else if (_bulkNotice != null)
+            Padding(
+              padding: const EdgeInsets.all(8),
+              child: Text(_bulkNotice!),
+            ),
+        ],
+      );
     },
   );
 
@@ -985,6 +1263,16 @@ class _LibraryViewState extends State<LibraryView> {
     if (object is api.Track || object is edits.PlaylistEntry) {
       final entry = object is edits.PlaylistEntry ? object : null;
       final track = entry?.track ?? object as api.Track;
+      final rowSession = _owner;
+      final rowVersion = _requestVersion;
+      bool validRow() =>
+          mounted &&
+          rowSession != null &&
+          rowSession == b.session &&
+          !b.switchingProfile &&
+          rowVersion == _requestVersion &&
+          index < _page.items.length &&
+          _rowIdentity(_page.items[index]) == _rowIdentity(object);
       return TrackRow(
         backend: b,
         track: track,
@@ -992,7 +1280,29 @@ class _LibraryViewState extends State<LibraryView> {
         ownerSession: _lastSession,
         favorite: _favoriteStates[track.id],
         onFavorite: () => _toggleFavorite(track.id),
-        onPlay: () => _play(index),
+        selecting: _selecting,
+        selected: _selected.containsKey(_rowIdentity(object)),
+        onSelect: _selectionAvailable
+            ? () {
+                if (validRow())
+                  _selectRow(
+                    index,
+                    range: HardwareKeyboard.instance.isShiftPressed,
+                  );
+              }
+            : null,
+        onPlay: () {
+          if (!validRow()) return;
+          final keyboard = HardwareKeyboard.instance;
+          if (_selecting ||
+              keyboard.isControlPressed ||
+              keyboard.isMetaPressed ||
+              keyboard.isShiftPressed) {
+            _selectRow(index, range: keyboard.isShiftPressed);
+          } else {
+            _play(index);
+          }
+        },
         onMenu: (anchor) => showTrackActions(
           context,
           b,
@@ -1137,72 +1447,85 @@ class TrackRow extends StatelessWidget {
     this.ownerSession,
     this.favorite,
     this.onFavorite,
+    this.selecting = false,
+    this.selected = false,
+    this.onSelect,
   });
   final BackendController backend;
   final String? ownerSession;
   final bool? favorite;
   final VoidCallback? onFavorite;
+  final bool selecting, selected;
+  final VoidCallback? onSelect;
   final api.Track track;
   final VoidCallback onPlay;
   final void Function(Offset?) onMenu;
   final bool mobile;
   @override
   Widget build(BuildContext context) => GestureDetector(
-    onSecondaryTapDown: (d) => onMenu(d.globalPosition),
+    onSecondaryTapDown: selecting ? null : (d) => onMenu(d.globalPosition),
     child: ListTile(
       contentPadding: EdgeInsets.symmetric(
         horizontal: mobile ? 16 : 24,
         vertical: mobile ? 4 : 2,
       ),
-      leading: MusicArtwork(
-        sessionId: backend.sessionId,
-        trackId: track.id,
-        digest: track.artworkDigest,
-      ),
+      selected: selected,
+      leading: selecting
+          ? Checkbox(
+              value: selected,
+              onChanged: onSelect == null ? null : (_) => onSelect!(),
+            )
+          : MusicArtwork(
+              sessionId: backend.sessionId,
+              trackId: track.id,
+              digest: track.artworkDigest,
+            ),
       title: Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(
         track.artist,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!mobile && MediaQuery.sizeOf(context).width >= 900)
-            Text(
-              musicTime(track.durationMs.toInt()),
-              style: Theme.of(context).textTheme.bodySmall,
+      trailing: selecting
+          ? null
+          : Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!mobile && MediaQuery.sizeOf(context).width >= 900)
+                  Text(
+                    musicTime(track.durationMs.toInt()),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                IconButton(
+                  tooltip: favorite == true
+                      ? 'Убрать из избранного'
+                      : 'Добавить в избранное',
+                  icon: Icon(
+                    favorite == true ? Icons.favorite : Icons.favorite_border,
+                    size: 20,
+                  ),
+                  onPressed:
+                      favorite != null &&
+                          onFavorite != null &&
+                          backend.session?.sessionId == ownerSession &&
+                          canEditLocalFavorite(backend)
+                      ? onFavorite
+                      : null,
+                ),
+                Builder(
+                  builder: (context) => IconButton(
+                    tooltip: 'Действия с композицией',
+                    icon: const Icon(Icons.more_horiz),
+                    onPressed: () {
+                      final box = context.findRenderObject() as RenderBox?;
+                      onMenu(box?.localToGlobal(Offset.zero));
+                    },
+                  ),
+                ),
+              ],
             ),
-          IconButton(
-            tooltip: favorite == true
-                ? 'Убрать из избранного'
-                : 'Добавить в избранное',
-            icon: Icon(
-              favorite == true ? Icons.favorite : Icons.favorite_border,
-              size: 20,
-            ),
-            onPressed:
-                favorite != null &&
-                    onFavorite != null &&
-                    backend.session?.sessionId == ownerSession &&
-                    canEditLocalFavorite(backend)
-                ? onFavorite
-                : null,
-          ),
-          Builder(
-            builder: (context) => IconButton(
-              tooltip: 'Действия с композицией',
-              icon: const Icon(Icons.more_horiz),
-              onPressed: () {
-                final box = context.findRenderObject() as RenderBox?;
-                onMenu(box?.localToGlobal(Offset.zero));
-              },
-            ),
-          ),
-        ],
-      ),
       onTap: onPlay,
-      onLongPress: () => onMenu(null),
+      onLongPress: selecting ? onSelect : () => onMenu(null),
     ),
   );
 }

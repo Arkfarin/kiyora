@@ -13,6 +13,78 @@ import '../../core/state/sync_capabilities.dart';
 import '../../core/state/paged_query.dart';
 import 'track_offline.dart';
 
+/// Append the selected occurrences in one revision-checked bridge call. Run
+/// through the existing interactive lane, but fence again at actual dispatch:
+/// another command may have changed the queue while this one was waiting.
+Future<bool> appendSelectedTracks(
+  BackendController b,
+  api.Session session,
+  List<String> trackIds, {
+  required bool next,
+  required bool Function() isCurrent,
+}) async {
+  final queue = b.queue.value;
+  if (queue == null ||
+      trackIds.isEmpty ||
+      b.session != session ||
+      b.switchingProfile ||
+      !isCurrent())
+    return false;
+  final ids = List<String>.unmodifiable(trackIds);
+  var committed = false;
+  bool valid() => b.session == session && !b.switchingProfile && isCurrent();
+  await b.playContext((sessionId) async {
+    final current = b.queue.value;
+    if (!valid() ||
+        sessionId != session.sessionId ||
+        current?.id != queue.id ||
+        current?.revision != queue.revision) {
+      throw const api.BridgeError(
+        code: 'Conflict',
+        message: 'Selection or queue changed',
+        retryable: false,
+      );
+    }
+    try {
+      final result = await api.editQueue(
+        sessionId: session.sessionId,
+        queueId: queue.id,
+        revision: queue.revision,
+        edit: api.QueueEdit.append(trackIds: ids, next: next),
+      );
+      // The selection may be dismissed after dispatch, but the queue result
+      // still belongs to this profile. Never install another profile's result.
+      if (b.session != session || b.switchingProfile) {
+        throw const api.BridgeError(
+          code: 'Conflict',
+          message: 'Profile changed',
+          retryable: false,
+        );
+      }
+      committed = true;
+      return result;
+    } catch (_) {
+      // Like the single-track queue action, reconcile on failure; never retry
+      // the mutation automatically (a lost response may have committed it).
+      if (b.session == session && !b.switchingProfile) {
+        try {
+          final fresh = await api.queue(
+            sessionId: session.sessionId,
+            offset: 0,
+            limit: 1,
+          );
+          if (b.session == session && !b.switchingProfile)
+            b.queue.value = fresh.queue;
+        } catch (_) {
+          /* Preserve the original mutation error. */
+        }
+      }
+      rethrow;
+    }
+  });
+  return committed;
+}
+
 Future<String?> askName(
   BuildContext context,
   String title, {
