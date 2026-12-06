@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/updates/github_releases.dart';
+import '../../core/theme/kiyora_theme.dart';
 
 typedef VersionLoader = Future<(String, String)> Function();
 typedef ReleaseLoader = Future<ReleaseInfo?> Function(UpdatePlatform platform);
@@ -137,6 +138,8 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
 
   @override
   Widget build(BuildContext context) {
+    final colors = KiyoraColors.of(context);
+    final textTheme = Theme.of(context).textTheme;
     final current = AppVersion.parse(_installed?.$1 ?? '');
     final updateAvailable =
         _checked &&
@@ -147,35 +150,85 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.info_outline),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: KiyoraMetrics.space8,
+          ),
+          leading: const Icon(
+            Icons.info_outline,
+            size: KiyoraMetrics.iconNormal,
+          ),
           title: const Text('Версия Kiyora'),
           subtitle: Text(
             _installed == null
                 ? 'Определение версии…'
                 : '${_installed!.$1} (${_installed!.$2})',
+            style: textTheme.bodySmall,
           ),
           trailing: IconButton(
             tooltip: 'Проверить обновления',
             onPressed: _checking || _installed == null ? null : _check,
+            constraints: const BoxConstraints(
+              minWidth: KiyoraMetrics.interactiveTarget,
+              minHeight: KiyoraMetrics.interactiveTarget,
+            ),
             icon: _checking
                 ? const SizedBox(
-                    width: 20,
-                    height: 20,
+                    width: KiyoraMetrics.iconNormal,
+                    height: KiyoraMetrics.iconNormal,
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
-                : const Icon(Icons.refresh),
+                : const Icon(Icons.refresh, size: KiyoraMetrics.iconNormal),
           ),
         ),
         if (_message != null)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: Text(_message!, key: const ValueKey('release-check-status')),
+            padding: const EdgeInsets.only(bottom: KiyoraMetrics.space8),
+            child: Semantics(
+              liveRegion: true,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: colors.raised,
+                  borderRadius: BorderRadius.circular(
+                    KiyoraMetrics.surfaceRadius,
+                  ),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(KiyoraMetrics.space12),
+                  child: Row(
+                    children: [
+                      Icon(
+                        updateAvailable
+                            ? Icons.system_update_alt
+                            : Icons.info_outline,
+                        size: KiyoraMetrics.iconNormal,
+                        color: updateAvailable
+                            ? Theme.of(context).colorScheme.primary
+                            : colors.secondary,
+                      ),
+                      const SizedBox(width: KiyoraMetrics.space12),
+                      Expanded(
+                        child: Text(
+                          _message!,
+                          key: const ValueKey('release-check-status'),
+                          style: textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         if (updateAvailable)
           ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.system_update_alt),
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: KiyoraMetrics.space8,
+            ),
+            leading: Icon(
+              Icons.system_update_alt,
+              size: KiyoraMetrics.iconNormal,
+              color: Theme.of(context).colorScheme.primary,
+            ),
             title: Text(
               _platform == UpdatePlatform.androidArm64
                   ? 'Скачать APK ${_latest!.version}'
@@ -190,8 +243,13 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
             onTap: () => _open(_latest!.preferredUrl),
           ),
         ListTile(
-          contentPadding: EdgeInsets.zero,
-          leading: const Icon(Icons.new_releases_outlined),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: KiyoraMetrics.space8,
+          ),
+          leading: const Icon(
+            Icons.new_releases_outlined,
+            size: KiyoraMetrics.iconNormal,
+          ),
           title: const Text('Все релизы GitHub'),
           trailing: const Icon(Icons.open_in_new),
           onTap: () => _open(Uri.parse(kiyoraReleasesUrl)),

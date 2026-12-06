@@ -7,6 +7,7 @@ import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/notifications/user_error.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/theme/kiyora_theme.dart';
 
 class DownloadsView extends StatefulWidget {
   const DownloadsView({super.key, required this.backend});
@@ -277,6 +278,76 @@ class _DownloadsViewState extends State<DownloadsView>
       ? '${(bytes.toDouble() / 1024).toStringAsFixed(1)} КиБ'
       : '${(bytes.toDouble() / 1048576).toStringAsFixed(1)} МиБ';
 
+  IconData _statusIcon(offline.Availability state) => switch (state) {
+    offline.Availability.queued => Icons.schedule,
+    offline.Availability.downloading => Icons.downloading,
+    offline.Availability.paused => Icons.pause_circle_outline,
+    offline.Availability.fullyCached => Icons.download_done,
+    offline.Availability.cancelled => Icons.cancel_outlined,
+    offline.Availability.failedRetryable ||
+    offline.Availability.failedPermanent ||
+    offline.Availability.unavailable => Icons.error_outline,
+    offline.Availability.partiallyCached => Icons.cloud_download_outlined,
+    offline.Availability.remoteOnly => Icons.cloud_outlined,
+  };
+
+  Color _statusColor(BuildContext context, offline.Availability state) {
+    final colors = KiyoraColors.of(context);
+    return switch (state) {
+      offline.Availability.fullyCached => colors.success,
+      offline.Availability.failedRetryable ||
+      offline.Availability.failedPermanent ||
+      offline.Availability.unavailable => Theme.of(context).colorScheme.error,
+      offline.Availability.paused => colors.warning,
+      offline.Availability.downloading => Theme.of(context).colorScheme.primary,
+      _ => colors.secondary,
+    };
+  }
+
+  Widget _rowActions(
+    offline.Download d, {
+    required bool active,
+    required bool cancelling,
+    required bool changing,
+    required bool canPause,
+    required bool canResume,
+  }) => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (canPause || canResume)
+        IconButton(
+          tooltip: canPause
+              ? 'Приостановить загрузку'
+              : d.state == offline.Availability.failedRetryable
+              ? 'Повторить загрузку'
+              : 'Продолжить загрузку',
+          onPressed: cancelling || changing || widget.backend.switchingProfile
+              ? null
+              : () => _change(d, pause: canPause),
+          constraints: const BoxConstraints(
+            minWidth: KiyoraMetrics.interactiveTarget,
+            minHeight: KiyoraMetrics.interactiveTarget,
+          ),
+          icon: Icon(
+            canPause ? Icons.pause : Icons.play_arrow,
+            size: KiyoraMetrics.iconNormal,
+          ),
+        ),
+      if (active)
+        IconButton(
+          tooltip: 'Отменить загрузку',
+          onPressed: cancelling || changing || widget.backend.switchingProfile
+              ? null
+              : () => _cancel(d),
+          constraints: const BoxConstraints(
+            minWidth: KiyoraMetrics.interactiveTarget,
+            minHeight: KiyoraMetrics.interactiveTarget,
+          ),
+          icon: const Icon(Icons.close, size: KiyoraMetrics.iconNormal),
+        ),
+    ],
+  );
+
   Widget _row(offline.DownloadRow row) {
     final d = row.download;
     final active = _active(d);
@@ -288,14 +359,36 @@ class _DownloadsViewState extends State<DownloadsView>
     final progress = total != null && total > BigInt.zero
         ? (d.bytesDownloaded.toDouble() / total.toDouble()).clamp(0.0, 1.0)
         : null;
+    final compact = MediaQuery.sizeOf(context).width < 400;
+    final actions = active || canResume
+        ? _rowActions(
+            d,
+            active: active,
+            cancelling: cancelling,
+            changing: changing,
+            canPause: canPause,
+            canResume: canResume,
+          )
+        : null;
     return Padding(
       key: ValueKey(d.id),
-      padding: const EdgeInsets.symmetric(vertical: 8),
+      padding: const EdgeInsets.symmetric(vertical: KiyoraMetrics.space4),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           ListTile(
-            contentPadding: EdgeInsets.zero,
+            dense: true,
+            minVerticalPadding: KiyoraMetrics.space4,
+            minLeadingWidth: KiyoraMetrics.iconNormal,
+            horizontalTitleGap: KiyoraMetrics.space12,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: KiyoraMetrics.space8,
+            ),
+            leading: Icon(
+              _statusIcon(d.state),
+              color: _statusColor(context, d.state),
+              size: KiyoraMetrics.iconNormal,
+            ),
             title: Text(
               row.title?.isNotEmpty == true
                   ? row.title!
@@ -314,57 +407,59 @@ class _DownloadsViewState extends State<DownloadsView>
                 if (active)
                   d.pinned ? 'Для офлайн-доступа' : 'Автоматический кэш',
               ].join(' · '),
+              style: Theme.of(context).textTheme.bodySmall,
             ),
-            trailing: active || canResume
-                ? Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (canPause || canResume)
-                        IconButton(
-                          tooltip: canPause
-                              ? 'Приостановить загрузку'
-                              : d.state == offline.Availability.failedRetryable
-                              ? 'Повторить загрузку'
-                              : 'Продолжить загрузку',
-                          onPressed:
-                              cancelling ||
-                                  changing ||
-                                  widget.backend.switchingProfile
-                              ? null
-                              : () => _change(d, pause: canPause),
-                          icon: Icon(canPause ? Icons.pause : Icons.play_arrow),
-                        ),
-                      if (active)
-                        IconButton(
-                          tooltip: 'Отменить загрузку',
-                          onPressed:
-                              cancelling ||
-                                  changing ||
-                                  widget.backend.switchingProfile
-                              ? null
-                              : () => _cancel(d),
-                          icon: const Icon(Icons.close),
-                        ),
-                    ],
-                  )
-                : null,
+            trailing: compact ? null : actions,
           ),
+          if (compact && actions != null)
+            Align(alignment: Alignment.centerRight, child: actions),
           if (d.state == offline.Availability.downloading ||
               d.state == offline.Availability.paused) ...[
-            LinearProgressIndicator(value: progress),
-            const SizedBox(height: 4),
-            Text(
-              '${_size(d.bytesDownloaded)}${total == null ? '' : ' / ${_size(total)}'}',
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: KiyoraMetrics.space8,
+              ),
+              child: Semantics(
+                label: 'Прогресс загрузки ${row.title ?? d.trackId}',
+                value: progress == null
+                    ? null
+                    : '${(progress * 100).round()} процентов',
+                child: LinearProgressIndicator(value: progress),
+              ),
+            ),
+            const SizedBox(height: KiyoraMetrics.space4),
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: KiyoraMetrics.space8,
+              ),
+              child: Text(
+                '${_size(d.bytesDownloaded)}${total == null ? '' : ' / ${_size(total)}'}',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             ),
           ],
-          if (_cancelErrors[d.id] case final Object error)
-            Text(userErrorMessage(error)),
-          if (_changeErrors[d.id] case final Object error)
-            Text(userErrorMessage(error)),
+          if (_cancelErrors[d.id] case final Object error) _rowError(error),
+          if (_changeErrors[d.id] case final Object error) _rowError(error),
+          const SizedBox(height: KiyoraMetrics.space8),
+          Divider(height: 1, color: KiyoraColors.of(context).border),
         ],
       ),
     );
   }
+
+  Widget _rowError(Object error) => Semantics(
+    liveRegion: true,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(
+        horizontal: KiyoraMetrics.space8,
+        vertical: KiyoraMetrics.space4,
+      ),
+      child: Text(
+        userErrorMessage(error),
+        style: TextStyle(color: Theme.of(context).colorScheme.error),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -372,13 +467,14 @@ class _DownloadsViewState extends State<DownloadsView>
     final active = rows.where((r) => _active(r.download)).toList();
     final history = rows.where((r) => !_active(r.download)).toList();
     return Scaffold(
+      backgroundColor: KiyoraColors.of(context).canvas,
       appBar: AppBar(
         title: const Text('Загрузки'),
         actions: [
           IconButton(
             tooltip: 'Обновить загрузки',
             onPressed: _valid && !_loading ? _refresh : null,
-            icon: const Icon(Icons.refresh),
+            icon: const Icon(Icons.refresh, size: KiyoraMetrics.iconNormal),
           ),
         ],
       ),
@@ -387,44 +483,67 @@ class _DownloadsViewState extends State<DownloadsView>
           constraints: const BoxConstraints(maxWidth: 760),
           child: _invalid || _session == null
               ? const Padding(
-                  padding: EdgeInsets.all(24),
+                  padding: EdgeInsets.all(KiyoraMetrics.space24),
                   child: Text(
                     'Активный профиль изменился. Откройте загрузки заново.',
                   ),
                 )
               : ListView(
-                  padding: const EdgeInsets.all(16),
+                  padding: EdgeInsets.all(
+                    MediaQuery.sizeOf(context).width <
+                            KiyoraMetrics.mobileBreakpoint
+                        ? KiyoraMetrics.space16
+                        : KiyoraMetrics.space24,
+                  ),
                   children: [
                     if (_loading && _snapshot == null)
                       const LinearProgressIndicator(),
                     if (_readError != null) ...[
-                      Text(
-                        'Не удалось обновить загрузки: ${userErrorMessage(_readError!)}',
+                      Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          'Не удалось обновить загрузки: ${userErrorMessage(_readError!)}',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
                       ),
                       if (_snapshot != null)
-                        const Text('Показано последнее полученное состояние.'),
+                        Text(
+                          'Показано последнее полученное состояние.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
                       TextButton(
                         onPressed: _loading ? null : _refresh,
                         child: const Text('Повторить'),
                       ),
                     ],
                     if (_snapshot != null && rows.isEmpty)
-                      const Text('Загрузок пока нет.'),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(
+                          vertical: KiyoraMetrics.space24,
+                        ),
+                        child: Text(
+                          'Загрузок пока нет.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
                     if (active.isNotEmpty) ...[
                       Text(
                         'Активные и ожидающие (${active.length})',
-                        style: Theme.of(context).textTheme.titleLarge,
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
                       for (final row in active) _row(row),
                     ],
                     if (history.isNotEmpty) ...[
-                      const SizedBox(height: 16),
+                      const SizedBox(height: KiyoraMetrics.space24),
                       Text(
                         'История загрузок',
-                        style: Theme.of(context).textTheme.titleLarge,
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
-                      const Text(
+                      Text(
                         'Завершённая загрузка не гарантирует, что файл всё ещё в кэше.',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
                       for (final row in history) _row(row),
                     ],

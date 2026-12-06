@@ -14,6 +14,7 @@ import 'diagnostics_view.dart';
 import 'downloads_view.dart';
 import 'release_updates.dart';
 import '../../core/notifications/user_error.dart';
+import '../../core/theme/kiyora_theme.dart';
 
 class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -274,300 +275,343 @@ class _SettingsViewState extends State<SettingsView> {
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
-        child: ListView(
-          padding: EdgeInsets.all(widget.mobile ? 16 : 24),
-          children: [
-            if (!widget.mobile) ...[
+        child: ListTileTheme(
+          data: ListTileTheme.of(context).copyWith(
+            dense: true,
+            minVerticalPadding: KiyoraMetrics.space8,
+            minLeadingWidth: KiyoraMetrics.iconLarge,
+            horizontalTitleGap: KiyoraMetrics.space12,
+            iconColor: KiyoraColors.of(context).secondary,
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: KiyoraMetrics.space8,
+            ),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
+            ),
+          ),
+          child: ListView(
+            padding: EdgeInsets.all(
+              widget.mobile ||
+                      MediaQuery.sizeOf(context).width <
+                          KiyoraMetrics.mobileBreakpoint
+                  ? KiyoraMetrics.space16
+                  : KiyoraMetrics.space24,
+            ),
+            children: [
+              if (!widget.mobile) ...[
+                Text(
+                  'Настройки',
+                  style: Theme.of(context).textTheme.headlineSmall,
+                ),
+                const SizedBox(height: KiyoraMetrics.space24),
+              ],
+              _title('Аккаунт'),
               Text(
-                'Настройки',
-                style: Theme.of(context).textTheme.headlineMedium
-                    ?.copyWith(fontWeight: FontWeight.w800),
+                'Выберите профиль или создайте новый. Медиатеки каждого профиля сохраняются отдельно.',
+                style: Theme.of(context).textTheme.bodySmall,
               ),
-              const SizedBox(height: 28),
-            ],
-            _title('Аккаунт'),
-            Text(
-              'Выберите профиль или создайте новый. Медиатеки каждого профиля сохраняются отдельно.',
-              style: Theme.of(context).textTheme.bodyMedium,
-            ),
-            const SizedBox(height: 12),
-            RadioGroup<String>(
-              groupValue: b.session?.profileId,
-              onChanged: (id) {
-                if (!b.busy && id != null) b.chooseProfile(id);
-              },
-              child: Column(
-                children: [
-                  for (final profile in b.profiles)
-                    RadioListTile<String>(
-                      value: profile.id,
-                      title: Text(profile.label),
-                      enabled: !b.busy,
-                      secondary: PopupMenuButton<String>(
+              const SizedBox(height: KiyoraMetrics.space12),
+              RadioGroup<String>(
+                groupValue: b.session?.profileId,
+                onChanged: (id) {
+                  if (!b.busy && id != null) b.chooseProfile(id);
+                },
+                child: Column(
+                  children: [
+                    for (final profile in b.profiles)
+                      RadioListTile<String>(
+                        value: profile.id,
+                        title: Text(profile.label),
+                        dense: true,
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: KiyoraMetrics.space8,
+                        ),
                         enabled: !b.busy,
-                        onSelected: (value) async {
-                          if (value == 'rename') {
-                            await showRenameProfileDialog(
-                              context,
-                              b,
-                              profile.id,
-                              profile.label,
-                            );
-                          } else {
-                            await confirmDeleteProfile(
-                              context,
-                              b,
-                              profile.id,
-                              profile.label,
-                            );
-                          }
-                        },
-                        itemBuilder: (_) => const [
-                          PopupMenuItem(
-                            value: 'rename',
-                            child: Text('Переименовать'),
-                          ),
-                          PopupMenuItem(
-                            value: 'delete',
-                            child: Text('Удалить'),
-                          ),
-                        ],
-                      ),
-                    ),
-                ],
-              ),
-            ),
-            ListTile(
-              leading: const Icon(Icons.person_add_alt_1_outlined),
-              title: const Text('Добавить профиль'),
-              onTap: b.busy ? null : () => showCreateProfileDialog(context, b),
-            ),
-            ListTile(
-              title: const Text('Подключиться снова'),
-              subtitle: Text(_connectionLabel(b.details?.connection)),
-              trailing: const Icon(Icons.refresh),
-              onTap: b.busy ? null : b.reconnect,
-            ),
-            ListTile(
-              leading: const Icon(Icons.logout),
-              title: const Text('Выйти из Telegram'),
-              subtitle: const Text(
-                'Локальная медиатека останется на устройстве',
-              ),
-              onTap: b.busy ? null : () => confirmTelegramLogout(context, b),
-            ),
-            if (widget.onLogin != null &&
-                b.hasLibrary &&
-                b.authorization is! auth.Authorization_Ready)
-              ListTile(
-                leading: const Icon(Icons.login),
-                title: const Text('Войти в Telegram'),
-                subtitle: const Text('Для синхронизации музыки'),
-                onTap: b.busy ? null : widget.onLogin,
-              ),
-            const SizedBox(height: 28),
-            _title('Оформление'),
-            DropdownButtonFormField<ThemeMode>(
-              initialValue: widget.themeMode,
-              decoration: const InputDecoration(labelText: 'Тема'),
-              items: const [
-                DropdownMenuItem(
-                  value: ThemeMode.system,
-                  child: Text('Как в системе'),
-                ),
-                DropdownMenuItem(value: ThemeMode.dark, child: Text('Тёмная')),
-                DropdownMenuItem(
-                  value: ThemeMode.light,
-                  child: Text('Светлая'),
-                ),
-              ],
-              onChanged: (value) {
-                if (value != null) widget.onThemeChanged(value);
-              },
-            ),
-            const SizedBox(height: 28),
-            _title('Воспроизведение'),
-            DropdownButtonFormField<int>(
-              key: ValueKey((b.session?.sessionId, _audioEffects?.crossfadeMs)),
-              initialValue: _audioSession == b.session?.sessionId
-                  ? _audioEffects?.crossfadeMs
-                  : null,
-              decoration: const InputDecoration(
-                labelText: 'Crossfade между треками',
-              ),
-              items: const [
-                DropdownMenuItem(value: 0, child: Text('Выключен (Gapless)')),
-                DropdownMenuItem(value: 500, child: Text('0,5 секунды')),
-                DropdownMenuItem(value: 1000, child: Text('1 секунда')),
-                DropdownMenuItem(value: 2000, child: Text('2 секунды')),
-                DropdownMenuItem(value: 3000, child: Text('3 секунды')),
-                DropdownMenuItem(value: 5000, child: Text('5 секунд')),
-              ],
-              onChanged:
-                  _audioSaving ||
-                      _audioLoading ||
-                      _audioEffects == null ||
-                      b.switchingProfile
-                  ? null
-                  : (value) {
-                      if (value != null)
-                        unawaited(_setAudioEffects(crossfadeMs: value));
-                    },
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Нормализация громкости'),
-              subtitle: const Text(
-                'Мягкое выравнивание уровня между композициями',
-              ),
-              value: _audioEffects?.normalization ?? false,
-              onChanged:
-                  _audioSaving ||
-                      _audioLoading ||
-                      _audioEffects == null ||
-                      b.switchingProfile
-                  ? null
-                  : (value) =>
-                        unawaited(_setAudioEffects(normalization: value)),
-            ),
-            Text(
-              _audioLoading
-                  ? 'Загрузка аудионастроек…'
-                  : 'Crossfade работает, когда следующий трек подготовлен. '
-                        'Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            const SizedBox(height: 28),
-            _title('Хранилище и загрузки'),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.download_outlined),
-              title: const Text('Загрузки'),
-              subtitle: const Text('Очередь, прогресс и история загрузок'),
-              trailing: const Icon(Icons.chevron_right),
-              onTap: !b.hasLibrary || b.switchingProfile
-                  ? null
-                  : () => Navigator.of(context).push<void>(
-                      MaterialPageRoute<void>(
-                        builder: (_) => DownloadsView(backend: b),
-                      ),
-                    ),
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Локальный кэш'),
-              subtitle: Text(
-                _cacheLoading && _cache == null
-                    ? 'Загрузка размера кэша…'
-                    : _cache == null || _cacheSession != b.session?.sessionId
-                    ? 'Доступность музыки офлайн зависит от скачанных файлов.'
-                    : '${_fileSize(_cache!.usedBytes)} из ${_fileSize(_cache!.quotaBytes)}',
-              ),
-              trailing: _cacheLoading
-                  ? const SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : IconButton(
-                      tooltip: 'Обновить размер кэша',
-                      onPressed: b.busy || !b.hasLibrary ? null : _loadCache,
-                      icon: const Icon(Icons.refresh),
-                    ),
-            ),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.storage_outlined),
-              title: const Text('Изменить лимит кэша'),
-              onTap: b.busy || _cacheLoading || !b.hasLibrary
-                  ? null
-                  : _chooseQuota,
-            ),
-            TextButton(
-              onPressed: b.busy || _cacheLoading || !b.hasLibrary
-                  ? null
-                  : () async {
-                      final session = b.sessionId;
-                      final confirmed = await showDialog<bool>(
-                        context: context,
-                        builder: (context) => AlertDialog(
-                          title: const Text('Очистить незакреплённый кэш?'),
-                          content: const Text(
-                            'Эти файлы понадобится скачать снова. Закреплённая музыка и файлы в Telegram сохранятся.',
-                          ),
-                          actions: [
-                            TextButton(
-                              onPressed: () => Navigator.pop(context, false),
-                              child: const Text('Отмена'),
+                        secondary: PopupMenuButton<String>(
+                          enabled: !b.busy,
+                          onSelected: (value) async {
+                            if (value == 'rename') {
+                              await showRenameProfileDialog(
+                                context,
+                                b,
+                                profile.id,
+                                profile.label,
+                              );
+                            } else {
+                              await confirmDeleteProfile(
+                                context,
+                                b,
+                                profile.id,
+                                profile.label,
+                              );
+                            }
+                          },
+                          itemBuilder: (_) => const [
+                            PopupMenuItem(
+                              value: 'rename',
+                              child: Text('Переименовать'),
                             ),
-                            FilledButton(
-                              onPressed: () => Navigator.pop(context, true),
-                              child: const Text('Очистить'),
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text('Удалить'),
                             ),
                           ],
                         ),
-                      );
-                      if (confirmed == true &&
-                          mounted &&
-                          b.session?.sessionId == session) {
-                        await b.operate((op) async {
-                          await offline.clearUnpinned(
-                            sessionId: b.sessionId,
-                            operation: op,
-                          );
-                        });
-                        if (mounted && b.session?.sessionId == session)
-                          await _loadCache();
-                      }
-                    },
-              child: const Text('Очистить незакреплённые файлы'),
-            ),
-            const SizedBox(height: 28),
-            _title('Синхронизация'),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Синхронизировать библиотеку'),
-              subtitle: Text(_runtimeLabel(b.runtime?.mode)),
-              trailing: const Icon(Icons.sync),
-              onTap: b.busy ? null : b.synchronize,
-            ),
-            const SizedBox(height: 28),
-            if (b.error != null && !isSilentError(b.error))
-              Text(userErrorMessage(b.error)),
-            const DiagnosticsView(),
-            const SizedBox(height: 28),
-            _title('О приложении'),
-            const ListTile(
-              contentPadding: EdgeInsets.zero,
-              title: Text('KIYORA'),
-              subtitle: Text('Ваша музыка в Telegram. Автор: arkfarin.'),
-            ),
-            const ReleaseUpdates(),
-            ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: const Icon(Icons.code),
-              title: const Text('GitHub'),
-              subtitle: const Text('Arkfarin/kiyora'),
-              trailing: const Icon(Icons.open_in_new),
-              onTap: _openProject,
-            ),
-            TextButton(
-              onPressed: () =>
-                  showLicensePage(context: context, applicationName: 'KIYORA'),
-              child: const Text('Лицензии'),
-            ),
-          ],
+                      ),
+                  ],
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.person_add_alt_1_outlined),
+                title: const Text('Добавить профиль'),
+                onTap: b.busy
+                    ? null
+                    : () => showCreateProfileDialog(context, b),
+              ),
+              ListTile(
+                title: const Text('Подключиться снова'),
+                subtitle: Text(_connectionLabel(b.details?.connection)),
+                trailing: const Icon(Icons.refresh),
+                onTap: b.busy ? null : b.reconnect,
+              ),
+              ListTile(
+                leading: const Icon(Icons.logout),
+                title: const Text('Выйти из Telegram'),
+                subtitle: const Text(
+                  'Локальная медиатека останется на устройстве',
+                ),
+                onTap: b.busy ? null : () => confirmTelegramLogout(context, b),
+              ),
+              if (widget.onLogin != null &&
+                  b.hasLibrary &&
+                  b.authorization is! auth.Authorization_Ready)
+                ListTile(
+                  leading: const Icon(Icons.login),
+                  title: const Text('Войти в Telegram'),
+                  subtitle: const Text('Для синхронизации музыки'),
+                  onTap: b.busy ? null : widget.onLogin,
+                ),
+              const Divider(height: KiyoraMetrics.space32),
+              _title('Оформление'),
+              DropdownButtonFormField<ThemeMode>(
+                initialValue: widget.themeMode,
+                isExpanded: true,
+                decoration: const InputDecoration(labelText: 'Тема'),
+                items: const [
+                  DropdownMenuItem(
+                    value: ThemeMode.system,
+                    child: Text('Как в системе'),
+                  ),
+                  DropdownMenuItem(
+                    value: ThemeMode.dark,
+                    child: Text('Тёмная'),
+                  ),
+                  DropdownMenuItem(
+                    value: ThemeMode.light,
+                    child: Text('Светлая'),
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) widget.onThemeChanged(value);
+                },
+              ),
+              const Divider(height: KiyoraMetrics.space32),
+              _title('Воспроизведение'),
+              DropdownButtonFormField<int>(
+                key: ValueKey((
+                  b.session?.sessionId,
+                  _audioEffects?.crossfadeMs,
+                )),
+                isExpanded: true,
+                initialValue: _audioSession == b.session?.sessionId
+                    ? _audioEffects?.crossfadeMs
+                    : null,
+                decoration: const InputDecoration(
+                  labelText: 'Crossfade между треками',
+                ),
+                items: const [
+                  DropdownMenuItem(value: 0, child: Text('Выключен (Gapless)')),
+                  DropdownMenuItem(value: 500, child: Text('0,5 секунды')),
+                  DropdownMenuItem(value: 1000, child: Text('1 секунда')),
+                  DropdownMenuItem(value: 2000, child: Text('2 секунды')),
+                  DropdownMenuItem(value: 3000, child: Text('3 секунды')),
+                  DropdownMenuItem(value: 5000, child: Text('5 секунд')),
+                ],
+                onChanged:
+                    _audioSaving ||
+                        _audioLoading ||
+                        _audioEffects == null ||
+                        b.switchingProfile
+                    ? null
+                    : (value) {
+                        if (value != null)
+                          unawaited(_setAudioEffects(crossfadeMs: value));
+                      },
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Нормализация громкости'),
+                subtitle: const Text(
+                  'Мягкое выравнивание уровня между композициями',
+                ),
+                value: _audioEffects?.normalization ?? false,
+                onChanged:
+                    _audioSaving ||
+                        _audioLoading ||
+                        _audioEffects == null ||
+                        b.switchingProfile
+                    ? null
+                    : (value) =>
+                          unawaited(_setAudioEffects(normalization: value)),
+              ),
+              Text(
+                _audioLoading
+                    ? 'Загрузка аудионастроек…'
+                    : 'Crossfade работает, когда следующий трек подготовлен. '
+                          'Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const Divider(height: KiyoraMetrics.space32),
+              _title('Хранилище и загрузки'),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.download_outlined),
+                title: const Text('Загрузки'),
+                subtitle: const Text('Очередь, прогресс и история загрузок'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: !b.hasLibrary || b.switchingProfile
+                    ? null
+                    : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DownloadsView(backend: b),
+                        ),
+                      ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Локальный кэш'),
+                subtitle: Text(
+                  _cacheLoading && _cache == null
+                      ? 'Загрузка размера кэша…'
+                      : _cache == null || _cacheSession != b.session?.sessionId
+                      ? 'Доступность музыки офлайн зависит от скачанных файлов.'
+                      : '${_fileSize(_cache!.usedBytes)} из ${_fileSize(_cache!.quotaBytes)}',
+                ),
+                trailing: _cacheLoading
+                    ? const SizedBox(
+                        width: 24,
+                        height: 24,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : IconButton(
+                        tooltip: 'Обновить размер кэша',
+                        onPressed: b.busy || !b.hasLibrary ? null : _loadCache,
+                        icon: const Icon(Icons.refresh),
+                      ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.storage_outlined),
+                title: const Text('Изменить лимит кэша'),
+                onTap: b.busy || _cacheLoading || !b.hasLibrary
+                    ? null
+                    : _chooseQuota,
+              ),
+              TextButton(
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(context).colorScheme.error,
+                ),
+                onPressed: b.busy || _cacheLoading || !b.hasLibrary
+                    ? null
+                    : () async {
+                        final session = b.sessionId;
+                        final confirmed = await showDialog<bool>(
+                          context: context,
+                          builder: (context) => AlertDialog(
+                            title: const Text('Очистить незакреплённый кэш?'),
+                            content: const Text(
+                              'Эти файлы понадобится скачать снова. Закреплённая музыка и файлы в Telegram сохранятся.',
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(context, false),
+                                child: const Text('Отмена'),
+                              ),
+                              FilledButton(
+                                onPressed: () => Navigator.pop(context, true),
+                                child: const Text('Очистить'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (confirmed == true &&
+                            mounted &&
+                            b.session?.sessionId == session) {
+                          await b.operate((op) async {
+                            await offline.clearUnpinned(
+                              sessionId: b.sessionId,
+                              operation: op,
+                            );
+                          });
+                          if (mounted && b.session?.sessionId == session)
+                            await _loadCache();
+                        }
+                      },
+                child: const Text('Очистить незакреплённые файлы'),
+              ),
+              const Divider(height: KiyoraMetrics.space32),
+              _title('Синхронизация'),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Синхронизировать библиотеку'),
+                subtitle: Text(_runtimeLabel(b.runtime?.mode)),
+                trailing: const Icon(Icons.sync),
+                onTap: b.busy ? null : b.synchronize,
+              ),
+              const Divider(height: KiyoraMetrics.space32),
+              if (b.error != null && !isSilentError(b.error))
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    userErrorMessage(b.error),
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                  ),
+                ),
+              const DiagnosticsView(),
+              const Divider(height: KiyoraMetrics.space32),
+              _title('О приложении'),
+              const ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text('KIYORA'),
+                subtitle: Text('Ваша музыка в Telegram. Автор: arkfarin.'),
+              ),
+              const ReleaseUpdates(),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.code),
+                title: const Text('GitHub'),
+                subtitle: const Text('Arkfarin/kiyora'),
+                trailing: const Icon(Icons.open_in_new),
+                onTap: _openProject,
+              ),
+              TextButton(
+                onPressed: () => showLicensePage(
+                  context: context,
+                  applicationName: 'KIYORA',
+                ),
+                child: const Text('Лицензии'),
+              ),
+            ],
+          ),
         ),
       ),
     ),
   );
   Widget _title(String title) => Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: Text(
-      title,
-      style: Theme.of(context).textTheme.titleLarge
-          ?.copyWith(fontWeight: FontWeight.bold),
-    ),
+    padding: const EdgeInsets.only(bottom: KiyoraMetrics.space12),
+    child: Text(title, style: Theme.of(context).textTheme.titleMedium),
   );
 }
 

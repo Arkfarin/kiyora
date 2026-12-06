@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/state/backend_controller.dart';
+import '../../core/theme/kiyora_theme.dart';
 
 /// A single place to find account switching, a new local profile and logout.
 /// This also works before a Telegram library has been attached.
@@ -23,6 +24,12 @@ class ProfileMenuButton extends StatelessWidget {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: backend,
     builder: (context, _) {
+      final colors = KiyoraColors.of(context);
+      final menuWidth =
+          (MediaQuery.sizeOf(context).width - KiyoraMetrics.space32).clamp(
+            240.0,
+            328.0,
+          );
       final selected = backend.session?.profileId;
       final current = [
         for (final profile in backend.profiles)
@@ -33,7 +40,7 @@ class ProfileMenuButton extends StatelessWidget {
         enabled: !backend.busy,
         tooltip: 'Сменить профиль или выйти',
         position: PopupMenuPosition.under,
-        constraints: const BoxConstraints(minWidth: 300, maxWidth: 360),
+        constraints: BoxConstraints(minWidth: 224, maxWidth: menuWidth),
         onSelected: (value) async {
           if (value == 'create') {
             await showCreateProfileDialog(context, backend);
@@ -52,27 +59,45 @@ class ProfileMenuButton extends StatelessWidget {
           }
         },
         itemBuilder: (context) => [
-          const PopupMenuItem<String>(
+          PopupMenuItem<String>(
             enabled: false,
-            child: Text('Сменить профиль'),
+            height: KiyoraMetrics.interactiveTarget,
+            child: Text(
+              'Сменить профиль',
+              style: Theme.of(context).textTheme.labelMedium,
+            ),
           ),
           for (final profile in backend.profiles)
             PopupMenuItem<String>(
               value: 'profile:${profile.id}',
+              height: KiyoraMetrics.interactiveTarget,
               enabled: !backend.busy && profile.id != selected,
-              child: Row(
-                children: [
-                  Icon(
-                    profile.id == selected
-                        ? Icons.check_circle
-                        : Icons.account_circle_outlined,
-                    size: 20,
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Text(profile.label, overflow: TextOverflow.ellipsis),
-                  ),
-                ],
+              child: Semantics(
+                selected: profile.id == selected,
+                child: Row(
+                  children: [
+                    Icon(
+                      profile.id == selected
+                          ? Icons.check_circle
+                          : Icons.account_circle_outlined,
+                      color: profile.id == selected
+                          ? Theme.of(context).colorScheme.primary
+                          : colors.secondary,
+                      size: KiyoraMetrics.iconNormal,
+                    ),
+                    const SizedBox(width: KiyoraMetrics.space12),
+                    Expanded(
+                      child: Text(
+                        profile.label,
+                        overflow: TextOverflow.ellipsis,
+                        style: profile.id == selected
+                            ? Theme.of(context).textTheme.bodyMedium
+                                  ?.copyWith(fontWeight: FontWeight.w600)
+                            : null,
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ),
           if (backend.profiles.isNotEmpty) const PopupMenuDivider(),
@@ -146,21 +171,46 @@ class ProfileMenuButton extends StatelessWidget {
             ),
           ],
         ],
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.account_circle_outlined, size: 28),
-              if (showName) ...[
-                const SizedBox(width: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 136),
-                  child: Text(name, overflow: TextOverflow.ellipsis),
-                ),
-              ],
-              const Icon(Icons.arrow_drop_down),
-            ],
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.raised,
+            borderRadius: BorderRadius.circular(KiyoraMetrics.controlRadius),
+          ),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              minHeight: KiyoraMetrics.interactiveTarget,
+            ),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: KiyoraMetrics.space12,
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.account_circle_outlined,
+                    size: KiyoraMetrics.iconLarge,
+                  ),
+                  if (showName) ...[
+                    const SizedBox(width: KiyoraMetrics.space8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 120),
+                      child: Text(
+                        name,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: KiyoraMetrics.space4),
+                  Icon(
+                    Icons.arrow_drop_down,
+                    color: colors.secondary,
+                    size: KiyoraMetrics.iconNormal,
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
       );
@@ -177,6 +227,7 @@ Future<void> showCreateProfileDialog(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, rebuild) => AlertDialog(
+        backgroundColor: KiyoraColors.of(context).panel,
         title: const Text('Добавить профиль'),
         content: TextField(
           autofocus: true,
@@ -216,6 +267,7 @@ Future<void> confirmTelegramLogout(
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
+      backgroundColor: KiyoraColors.of(context).panel,
       title: const Text('Выйти из Telegram?'),
       content: const Text(
         'Вход в Telegram будет завершён для текущего профиля. '
@@ -248,10 +300,12 @@ Future<void> showRenameProfileDialog(
     context: context,
     builder: (context) => StatefulBuilder(
       builder: (context, rebuild) => AlertDialog(
+        backgroundColor: KiyoraColors.of(context).panel,
         title: const Text('Переименовать профиль'),
         content: TextFormField(
           initialValue: name,
           maxLength: 80,
+          decoration: const InputDecoration(labelText: 'Название профиля'),
           onChanged: (value) => rebuild(() => label = value),
         ),
         actions: [
@@ -281,6 +335,7 @@ Future<void> confirmDeleteProfile(
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
+      backgroundColor: KiyoraColors.of(context).panel,
       title: Text('Удалить профиль «$name»?'),
       content: const Text(
         'Локальные данные, скачанная музыка и вход на этом устройстве будут удалены. Хранилище и музыка в Telegram сохранятся.',
@@ -291,6 +346,9 @@ Future<void> confirmDeleteProfile(
           child: const Text('Отмена'),
         ),
         FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: Theme.of(context).colorScheme.error,
+          ),
           onPressed: () => Navigator.pop(context, true),
           child: const Text('Удалить'),
         ),

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/notifications/diagnostics.dart';
+import '../../core/theme/kiyora_theme.dart';
 
 /// Safe, bounded local diagnostics. Entries contain only application-owned
 /// event codes, never exception messages or Telegram session details.
@@ -88,58 +89,103 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
     listenable: KiyoraDiagnostics.instance,
     builder: (context, _) {
       final events = KiyoraDiagnostics.instance.entries.reversed.toList();
+      final colors = KiyoraColors.of(context);
+      final textTheme = Theme.of(context).textTheme;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('Диагностика', style: Theme.of(context).textTheme.titleLarge),
-          const SizedBox(height: 8),
-          const Text(
+          Text('Диагностика', style: textTheme.titleMedium),
+          const SizedBox(height: KiyoraMetrics.space8),
+          Text(
             'Технические события хранятся локально без ключей, токенов и содержимого сообщений.',
+            style: textTheme.bodySmall,
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: KiyoraMetrics.space8,
+            runSpacing: KiyoraMetrics.space8,
             children: [
               OutlinedButton.icon(
                 onPressed: events.isEmpty ? null : _copy,
-                icon: const Icon(Icons.copy_outlined),
+                icon: const Icon(
+                  Icons.copy_outlined,
+                  size: KiyoraMetrics.iconNormal,
+                ),
                 label: const Text('Скопировать'),
               ),
               OutlinedButton.icon(
                 onPressed: events.isEmpty || _exporting ? null : _export,
-                icon: const Icon(Icons.save_alt_outlined),
+                icon: const Icon(
+                  Icons.save_alt_outlined,
+                  size: KiyoraMetrics.iconNormal,
+                ),
                 label: const Text('Экспорт'),
               ),
               TextButton.icon(
+                style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(context).colorScheme.error,
+                  minimumSize: const Size(0, KiyoraMetrics.interactiveTarget),
+                ),
                 onPressed: events.isEmpty ? null : _clear,
-                icon: const Icon(Icons.delete_outline),
+                icon: const Icon(
+                  Icons.delete_outline,
+                  size: KiyoraMetrics.iconNormal,
+                ),
                 label: const Text('Очистить'),
               ),
             ],
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: KiyoraMetrics.space8),
           if (events.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text('В журнале пока нет событий'),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(KiyoraMetrics.space16),
+              decoration: BoxDecoration(
+                color: colors.raised,
+                borderRadius: BorderRadius.circular(
+                  KiyoraMetrics.surfaceRadius,
+                ),
+              ),
+              child: Text(
+                'В журнале пока нет событий',
+                style: textTheme.bodySmall,
+              ),
             )
           else
-            SizedBox(
-              height: 200,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 240),
               child: ListView.builder(
+                shrinkWrap: true,
                 itemCount: events.length,
                 itemBuilder: (context, index) {
                   final event = events[index];
-                  return ListTile(
-                    dense: true,
-                    title: Text(
-                      event.code,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                  return DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: colors.raised,
+                      border: Border(bottom: BorderSide(color: colors.border)),
                     ),
-                    subtitle: Text(event.timestamp.toLocal().toString()),
-                    trailing: event.count > 1 ? Text('×${event.count}') : null,
+                    child: ListTile(
+                      dense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: KiyoraMetrics.space12,
+                      ),
+                      title: Text(
+                        event.code,
+                        style: textTheme.bodyMedium,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      subtitle: Text(
+                        event.timestamp.toLocal().toString(),
+                        style: textTheme.bodySmall,
+                      ),
+                      trailing: event.count > 1
+                          ? Text(
+                              '×${event.count}',
+                              style: textTheme.labelMedium,
+                            )
+                          : null,
+                    ),
                   );
                 },
               ),
