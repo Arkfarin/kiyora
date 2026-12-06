@@ -46,6 +46,7 @@ class _Native extends TestApi {
   String title = 'Playlist title';
   String revision = '10';
   String? digest = 'existing-cover';
+  int artworkReads = 0;
   int serial = 0;
   bool conflict = false, unknown = false;
   final sent = <_Edit>[];
@@ -79,6 +80,7 @@ class _Native extends TestApi {
     id: 'list',
     title: title,
     revision: revision,
+    artworkDigest: digest,
     total: BigInt.zero,
     offset: offset,
     items: [],
@@ -89,7 +91,10 @@ class _Native extends TestApi {
     required String sessionId,
     required String playlistId,
     required auth.Operation operation,
-  }) async => null;
+  }) async {
+    artworkReads++;
+    return null;
+  }
 
   @override
   Future<String> crateApiNewOperationId() async => 'op-${++serial}';
@@ -222,6 +227,18 @@ XFile _file(List<int> bytes) =>
     XFile.fromData(Uint8List.fromList(bytes), name: 'cover.png');
 
 void main() {
+  testWidgets('detail with no cover skips unnecessary native artwork read', (
+    tester,
+  ) async {
+    final native = _Native()..digest = null;
+    await _mount(tester, native, _Picker(), detail: true);
+    expect(native.artworkReads, 0);
+    await tester.tap(find.byKey(const ValueKey('playlist-actions-list')));
+    await tester.pumpAndSettle();
+    expect(find.text('Убрать обложку'), findsNothing);
+    expect(find.text('Изменить обложку'), findsOneWidget);
+  });
+
   testWidgets('replace and clear preserve title and use current revision', (
     tester,
   ) async {

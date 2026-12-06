@@ -309,6 +309,7 @@ pub struct PlaylistPage {
     pub id: String,
     pub title: String,
     pub revision: String,
+    pub artwork_digest: Option<String>,
     pub total: u64,
     pub offset: u32,
     pub items: Vec<PlaylistEntry>,
@@ -323,11 +324,12 @@ pub async fn playlist(
     if query.len() > 1024 || limit == 0 || limit > 500 {
         return Err(invalid());
     }
-    match runtime()
-        .await?
+    let state = runtime().await?;
+    let session = id(&session_id)?;
+    let response = state
         .backend
         .query(
-            id(&session_id)?,
+            session,
             LocalQuery::PlaylistSearch {
                 playlist_id: id(&playlist_id)?,
                 query,
@@ -335,23 +337,33 @@ pub async fn playlist(
                 limit,
             },
         )
-        .await?
-    {
-        LocalResponse::Playlist(p) => Ok(p.map(|p| PlaylistPage {
-            id: p.playlist.playlist_id.to_string(),
-            title: p.playlist.title,
-            revision: p.playlist.updated_order.to_string(),
-            total: p.total,
-            offset: p.offset,
-            items: p
-                .items
-                .into_iter()
-                .map(|i| PlaylistEntry {
-                    entry_id: i.entry.entry_id.to_string(),
-                    position: i.position,
-                    track: i.track.into(),
-                })
-                .collect(),
+        .await?;
+    let reader = state.backend.local_reader(session).await?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    state.backend.local_reader(session).await?;
+    match response {
+        LocalResponse::Playlist(p) => Ok(p.map(|mut p| {
+            overlay.playlist(&mut p.playlist);
+            for item in &mut p.items {
+                overlay.track(&mut item.track);
+            }
+            PlaylistPage {
+                id: p.playlist.playlist_id.to_string(),
+                title: p.playlist.title,
+                revision: p.playlist.updated_order.to_string(),
+                artwork_digest: p.playlist.artwork.map(|art| art.sha256),
+                total: p.total,
+                offset: p.offset,
+                items: p
+                    .items
+                    .into_iter()
+                    .map(|i| PlaylistEntry {
+                        entry_id: i.entry.entry_id.to_string(),
+                        position: i.position,
+                        track: i.track.into(),
+                    })
+                    .collect(),
+            }
         })),
         _ => Err(ApiError::new(ErrorCode::Internal).into()),
     }
@@ -371,24 +383,33 @@ pub async fn favorites(
     if limit == 0 || limit > 500 {
         return Err(invalid());
     }
-    match runtime()
-        .await?
+    let state = runtime().await?;
+    let session = id(&session_id)?;
+    let response = state
         .backend
         .query(
-            id(&session_id)?,
+            session,
             LocalQuery::Favorites {
                 set_name,
                 offset,
                 limit,
             },
         )
-        .await?
-    {
-        LocalResponse::Favorites(p) => Ok(TrackPage {
-            total: p.total,
-            offset: p.offset,
-            tracks: p.tracks.into_iter().map(Into::into).collect(),
-        }),
+        .await?;
+    let reader = state.backend.local_reader(session).await?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    state.backend.local_reader(session).await?;
+    match response {
+        LocalResponse::Favorites(mut p) => {
+            for track in &mut p.tracks {
+                overlay.track(track);
+            }
+            Ok(TrackPage {
+                total: p.total,
+                offset: p.offset,
+                tracks: p.tracks.into_iter().map(Into::into).collect(),
+            })
+        }
         _ => Err(ApiError::new(ErrorCode::Internal).into()),
     }
 }

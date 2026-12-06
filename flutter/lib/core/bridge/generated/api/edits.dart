@@ -293,6 +293,7 @@ class PlaylistPage {
   final String id;
   final String title;
   final String revision;
+  final String? artworkDigest;
   final BigInt total;
   final int offset;
   final List<PlaylistEntry> items;
@@ -301,6 +302,7 @@ class PlaylistPage {
     required this.id,
     required this.title,
     required this.revision,
+    this.artworkDigest,
     required this.total,
     required this.offset,
     required this.items,
@@ -311,6 +313,7 @@ class PlaylistPage {
       id.hashCode ^
       title.hashCode ^
       revision.hashCode ^
+      artworkDigest.hashCode ^
       total.hashCode ^
       offset.hashCode ^
       items.hashCode;
@@ -323,6 +326,7 @@ class PlaylistPage {
           id == other.id &&
           title == other.title &&
           revision == other.revision &&
+          artworkDigest == other.artworkDigest &&
           total == other.total &&
           offset == other.offset &&
           items == other.items;

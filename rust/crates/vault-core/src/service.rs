@@ -533,18 +533,17 @@ impl VaultService {
             };
             self.events
                 .emit(&self.context, EventData::Command(Box::new(command.clone())));
-            if favorite {
-                // Favorites have an immediate local read overlay. Other
-                // queued edits intentionally retain the authoritative
-                // projection until a remote receipt is reconciled.
-                if let Ok(cursor) = self.reader.cursor().await {
-                    self.events.emit(
-                        &self.context,
-                        EventData::Library {
-                            cursor: cursor.to_string(),
-                        },
-                    );
-                }
+            // Favorite and versioned metadata/playlist edits both have a
+            // read-only local overlay. Invalidate the visible library after
+            // committing the durable intent, not before. Never advance the
+            // authoritative remote projection or fabricate a revision.
+            if let Ok(cursor) = self.reader.cursor().await {
+                self.events.emit(
+                    &self.context,
+                    EventData::Library {
+                        cursor: cursor.to_string(),
+                    },
+                );
             }
             self.favorite_wake.notify_one();
             return Ok(VaultResponse::Command(Box::new(command)));

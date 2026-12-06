@@ -4746,15 +4746,16 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   PlaylistPage dco_decode_playlist_page(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 6)
-      throw Exception('unexpected arr length: expect 6 but see ${arr.length}');
+    if (arr.length != 7)
+      throw Exception('unexpected arr length: expect 7 but see ${arr.length}');
     return PlaylistPage(
       id: dco_decode_String(arr[0]),
       title: dco_decode_String(arr[1]),
       revision: dco_decode_String(arr[2]),
-      total: dco_decode_u_64(arr[3]),
-      offset: dco_decode_u_32(arr[4]),
-      items: dco_decode_list_playlist_entry(arr[5]),
+      artworkDigest: dco_decode_opt_String(arr[3]),
+      total: dco_decode_u_64(arr[4]),
+      offset: dco_decode_u_32(arr[5]),
+      items: dco_decode_list_playlist_entry(arr[6]),
     );
   }
 
@@ -6401,6 +6402,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_id = sse_decode_String(deserializer);
     var var_title = sse_decode_String(deserializer);
     var var_revision = sse_decode_String(deserializer);
+    var var_artworkDigest = sse_decode_opt_String(deserializer);
     var var_total = sse_decode_u_64(deserializer);
     var var_offset = sse_decode_u_32(deserializer);
     var var_items = sse_decode_list_playlist_entry(deserializer);
@@ -6408,6 +6410,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       id: var_id,
       title: var_title,
       revision: var_revision,
+      artworkDigest: var_artworkDigest,
       total: var_total,
       offset: var_offset,
       items: var_items,
@@ -7918,6 +7921,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_String(self.id, serializer);
     sse_encode_String(self.title, serializer);
     sse_encode_String(self.revision, serializer);
+    sse_encode_opt_String(self.artworkDigest, serializer);
     sse_encode_u_64(self.total, serializer);
     sse_encode_u_32(self.offset, serializer);
     sse_encode_list_playlist_entry(self.items, serializer);

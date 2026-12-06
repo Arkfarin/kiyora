@@ -1289,6 +1289,7 @@ class _LibraryViewState extends State<LibraryView> {
                 widget.location.id!,
                 playlist?.title ?? _title,
                 revision: playlist?.revision,
+                canClearArtwork: playlist?.artworkDigest != null,
               ),
             ],
           )
@@ -1317,9 +1318,11 @@ class _LibraryViewState extends State<LibraryView> {
       size: narrow ? 156 : 190,
       round: widget.location.destination == Destination.artist,
     );
-    final art = playlist != null && validPlaylistRevision(playlist.revision)
+    final art = playlist != null &&
+            validPlaylistRevision(playlist.revision) &&
+            playlist.artworkDigest != null
         ? _PlaylistCover(
-            key: ValueKey((b.sessionId, playlist.id, playlist.revision)),
+            key: ValueKey((b.sessionId, playlist.id, playlist.revision, playlist.artworkDigest)),
             sessionId: b.sessionId,
             playlistId: playlist.id,
             size: narrow ? 156 : 190,

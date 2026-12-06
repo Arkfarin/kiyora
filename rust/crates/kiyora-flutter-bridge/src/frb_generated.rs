@@ -5571,6 +5571,7 @@ impl SseDecode for crate::api::edits::PlaylistPage {
         let mut var_id = <String>::sse_decode(deserializer);
         let mut var_title = <String>::sse_decode(deserializer);
         let mut var_revision = <String>::sse_decode(deserializer);
+        let mut var_artworkDigest = <Option<String>>::sse_decode(deserializer);
         let mut var_total = <u64>::sse_decode(deserializer);
         let mut var_offset = <u32>::sse_decode(deserializer);
         let mut var_items = <Vec<crate::api::edits::PlaylistEntry>>::sse_decode(deserializer);
@@ -5578,6 +5579,7 @@ impl SseDecode for crate::api::edits::PlaylistPage {
             id: var_id,
             title: var_title,
             revision: var_revision,
+            artwork_digest: var_artworkDigest,
             total: var_total,
             offset: var_offset,
             items: var_items,
@@ -7057,6 +7059,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::edits::PlaylistPage {
             self.id.into_into_dart().into_dart(),
             self.title.into_into_dart().into_dart(),
             self.revision.into_into_dart().into_dart(),
+            self.artwork_digest.into_into_dart().into_dart(),
             self.total.into_into_dart().into_dart(),
             self.offset.into_into_dart().into_dart(),
             self.items.into_into_dart().into_dart(),
@@ -8516,6 +8519,7 @@ impl SseEncode for crate::api::edits::PlaylistPage {
         <String>::sse_encode(self.id, serializer);
         <String>::sse_encode(self.title, serializer);
         <String>::sse_encode(self.revision, serializer);
+        <Option<String>>::sse_encode(self.artwork_digest, serializer);
         <u64>::sse_encode(self.total, serializer);
         <u32>::sse_encode(self.offset, serializer);
         <Vec<crate::api::edits::PlaylistEntry>>::sse_encode(self.items, serializer);

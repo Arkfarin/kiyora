@@ -556,13 +556,17 @@ pub async fn library(
         return Err(invalid());
     }
     let state = runtime().await?;
-    let tracks = state
-        .backend
-        .local_reader(id(&session_id)?)
-        .await?
+    let session = id(&session_id)?;
+    let reader = state.backend.local_reader(session).await?;
+    let mut tracks = reader
         .library(query, offset, limit)
         .await
         .map_err(ApiError::from)?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    for track in &mut tracks {
+        overlay.track(track);
+    }
+    state.backend.local_reader(session).await?;
     Ok(tracks.into_iter().map(Into::into).collect())
 }
 
@@ -593,17 +597,17 @@ pub async fn library_filtered(
         TrackSort::Album => vault_db::TrackSort::Album,
     };
     let state = runtime().await?;
-    let tracks = state
+    let session = id(&session_id)?;
+    let mut tracks = state
         .backend
-        .filtered_library(
-            id(&session_id)?,
-            query,
-            downloaded_only,
-            sort,
-            offset,
-            limit,
-        )
+        .filtered_library(session, query, downloaded_only, sort, offset, limit)
         .await?;
+    let reader = state.backend.local_reader(session).await?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    for track in &mut tracks {
+        overlay.track(track);
+    }
+    state.backend.local_reader(session).await?;
     Ok(tracks.into_iter().map(Into::into).collect())
 }
 

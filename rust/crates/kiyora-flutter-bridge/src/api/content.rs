@@ -12,17 +12,19 @@ pub async fn catalog_tracks(
     if album.as_ref().is_some_and(|v| v.len() > 1024) {
         return Err(invalid());
     }
-    Ok(runtime()
-        .await?
-        .backend
-        .local_reader(id(&session_id)?)
-        .await?
+    let state = runtime().await?;
+    let session = id(&session_id)?;
+    let reader = state.backend.local_reader(session).await?;
+    let mut tracks = reader
         .catalog_tracks(album, artist, offset, limit)
         .await
-        .map_err(ApiError::from)?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        .map_err(ApiError::from)?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    for track in &mut tracks {
+        overlay.track(track);
+    }
+    state.backend.local_reader(session).await?;
+    Ok(tracks.into_iter().map(Into::into).collect())
 }
 
 pub async fn play_playlist(
@@ -131,8 +133,10 @@ pub async fn recently_played(
 ) -> Result<Vec<super::Track>, BridgeError> {
     page("", limit)?;
     let runtime = runtime().await?;
-    let reader = runtime.backend.local_reader(id(&session_id)?).await?;
+    let session = id(&session_id)?;
+    let reader = runtime.backend.local_reader(session).await?;
     let history = reader.listening_history().await.map_err(ApiError::from)?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
     // Fetch rows in indexed batches so a home section never issues one
     // SQLite/FRB roundtrip per listening-history entry. Ignore tracks removed
     // from the library and preserve recency among the surviving entries.
@@ -146,13 +150,16 @@ pub async fn recently_played(
             .tracks_by_ids(window.to_vec())
             .await
             .map_err(ApiError::from)?;
-        for track in details.into_iter().flatten() {
+        for mut track in details.into_iter().flatten() {
+            overlay.track(&mut track);
             tracks.push(track.into());
             if tracks.len() >= limit as usize {
+                runtime.backend.local_reader(session).await?;
                 return Ok(tracks);
             }
         }
     }
+    runtime.backend.local_reader(session).await?;
     Ok(tracks)
 }
 
@@ -386,14 +393,19 @@ pub async fn playlists(
     limit: u32,
 ) -> Result<Vec<Playlist>, BridgeError> {
     page(query.as_deref().unwrap_or_default(), limit)?;
-    Ok(runtime()
-        .await?
-        .backend
-        .local_reader(id(&session_id)?)
-        .await?
+    let state = runtime().await?;
+    let session = id(&session_id)?;
+    let reader = state.backend.local_reader(session).await?;
+    let mut playlists = reader
         .playlists(query, offset, limit)
         .await
-        .map_err(ApiError::from)?
+        .map_err(ApiError::from)?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    for playlist in &mut playlists {
+        overlay.playlist(playlist);
+    }
+    state.backend.local_reader(session).await?;
+    Ok(playlists
         .into_iter()
         .map(|p| Playlist {
             id: p.playlist_id.to_string(),
@@ -482,15 +494,16 @@ pub async fn track(
     session_id: String,
     track_id: String,
 ) -> Result<Option<TrackDetail>, BridgeError> {
-    Ok(runtime()
-        .await?
-        .backend
-        .local_reader(id(&session_id)?)
-        .await?
-        .track(id(&track_id)?)
-        .await
-        .map_err(ApiError::from)?
-        .map(Into::into))
+    let state = runtime().await?;
+    let session = id(&session_id)?;
+    let reader = state.backend.local_reader(session).await?;
+    let mut track = reader.track(id(&track_id)?).await.map_err(ApiError::from)?;
+    let overlay = crate::local_overlay::LocalOverlay::load(&reader).await?;
+    if let Some(track) = &mut track {
+        overlay.track(track);
+    }
+    state.backend.local_reader(session).await?;
+    Ok(track.map(Into::into))
 }
 
 #[cfg(test)]
