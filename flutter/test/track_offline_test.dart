@@ -295,13 +295,10 @@ void main() {
     );
     await tester.tap(find.text('Open'));
     await tester.pump(const Duration(milliseconds: 250));
-    await tester.drag(
-      find.byType(SingleChildScrollView).last,
-      const Offset(0, -850),
-    );
+    await tester.ensureVisible(find.text('Добавить в плейлист'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Добавить в плейлист'));
-    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
     expect(find.text('Плейлист 0'), findsOneWidget);
     expect(find.text('Показать ещё'), findsNothing);
     for (var index = 0; index < 4; index++) {
