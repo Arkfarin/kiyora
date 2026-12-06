@@ -18,15 +18,20 @@ class _QueueViewState extends State<QueueView> {
   final ScrollController _scroll = ScrollController();
   late final PagedQuery<(int, String, content.TrackDetail?)> _page;
   api.Queue? _revision;
+  String? _session;
   int _generation = 0;
   bool _initialized = false;
 
   bool _sameRevision(api.Queue? a, api.Queue? b) =>
       a?.id == b?.id && a?.revision == b?.revision;
 
-  void _edit(api.Queue? expected, api.QueueEdit edit) {
+  void _edit(int generation, api.Queue? expected, api.QueueEdit edit) {
     if (mounted &&
+        generation == _generation &&
+        _session != null &&
+        _session == widget.backend.session?.sessionId &&
         !_page.loading &&
+        _page.error == null &&
         expected != null &&
         _sameRevision(expected, widget.backend.queue.value)) {
       widget.backend.editQueue(edit);
@@ -40,7 +45,8 @@ class _QueueViewState extends State<QueueView> {
     _page = PagedQuery((offset, limit) async {
       final generation = _generation;
       final backend = widget.backend;
-      final session = backend.sessionId;
+      final session = _session;
+      if (session == null) return [];
       final page = await api.queue(
         sessionId: session,
         offset: offset,
@@ -53,8 +59,19 @@ class _QueueViewState extends State<QueueView> {
         return [];
       }
       if (!_sameRevision(_revision, page.queue)) {
+        final expected = _revision;
+        if (expected?.id == page.queue.id &&
+            page.queue.revision < expected!.revision) {
+          throw StateError('Stale queue page');
+        }
         backend.queue.value = page.queue;
         return [];
+      }
+      final expectedCount = (page.queue.total.toInt() - offset).clamp(0, limit);
+      if (page.offset != offset ||
+          page.trackIds.length != expectedCount ||
+          page.details.length != page.trackIds.length) {
+        throw StateError('Incomplete queue page');
       }
       return [
         for (var i = 0; i < page.trackIds.length; i++)
@@ -62,6 +79,7 @@ class _QueueViewState extends State<QueueView> {
       ];
     });
     widget.backend.queue.addListener(_changed);
+    widget.backend.addListener(_changed);
     _changed();
   }
 
@@ -71,23 +89,38 @@ class _QueueViewState extends State<QueueView> {
     if (_page.firstOffset > 0 &&
         position.pixels <= _page.firstOffset * _itemExtent + 400) {
       _page.previous();
-    } else if (_page.hasMore && position.extentAfter < 800) {
+    } else if (_hasMore && position.extentAfter < 800) {
       _page.next();
     }
   }
 
+  bool get _hasMore =>
+      _page.hasMore &&
+      _page.firstOffset + _page.items.length < (_revision?.total.toInt() ?? 0);
+
+  void _retry() {
+    _generation++;
+    _page.reset(preserveItems: true);
+  }
+
   void _changed() {
+    final session = widget.backend.session?.sessionId;
     final latest = widget.backend.queue.value;
-    if (!_initialized || !_sameRevision(latest, _revision)) {
+    final sameSession = session == _session;
+    if (!_initialized || !sameSession || !_sameRevision(latest, _revision)) {
       final preserve =
           _initialized &&
+          sameSession &&
           latest != null &&
           latest.id == _revision?.id &&
           BigInt.from(_page.firstOffset) < latest.total;
       _initialized = true;
       _generation++;
+      _session = session;
       _revision = latest;
       _page.reset(preserveItems: preserve);
+    } else if (latest != _revision) {
+      setState(() => _revision = latest);
     }
   }
 
@@ -96,7 +129,9 @@ class _QueueViewState extends State<QueueView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backend != widget.backend) {
       oldWidget.backend.queue.removeListener(_changed);
+      oldWidget.backend.removeListener(_changed);
       widget.backend.queue.addListener(_changed);
+      widget.backend.addListener(_changed);
       _initialized = false;
       _changed();
     }
@@ -107,6 +142,7 @@ class _QueueViewState extends State<QueueView> {
     _scroll.removeListener(_prefetchOnScroll);
     _scroll.dispose();
     widget.backend.queue.removeListener(_changed);
+    widget.backend.removeListener(_changed);
     _page.dispose();
     super.dispose();
   }
@@ -120,6 +156,9 @@ class _QueueViewState extends State<QueueView> {
       });
       final revision = _revision;
       final items = _page.items;
+      final generation = _generation;
+      final editable =
+          !_page.loading && _page.error == null && revision != null;
       return Column(
         children: [
           Padding(
@@ -132,35 +171,41 @@ class _QueueViewState extends State<QueueView> {
               ),
             ),
           ),
+          if (revision != null) Text('Всего: ${revision.total}'),
           if (_page.loading) const LinearProgressIndicator(),
           if (_page.error != null)
             TextButton(
-              onPressed: _page.reset,
+              onPressed: _retry,
               child: const Text('Не удалось загрузить очередь. Повторить'),
             ),
-          if (_page.items.isEmpty && !_page.loading && _page.error == null)
+          if (revision?.total == BigInt.zero &&
+              items.isEmpty &&
+              !_page.loading &&
+              _page.error == null)
             const Expanded(
               child: Center(child: Text('Добавьте музыку в очередь')),
             )
           else
             Expanded(
               child: ReorderableListView.builder(
+                key: ValueKey((generation, _page.firstOffset, items.length)),
                 buildDefaultDragHandles: false,
                 scrollController: _scroll,
                 itemExtent: _itemExtent,
                 header: _page.firstOffset > 0
                     ? SizedBox(height: _page.firstOffset * _itemExtent)
                     : null,
-                footer: _page.hasMore ? const SizedBox(height: 16) : null,
+                footer: _hasMore ? const SizedBox(height: 16) : null,
                 itemCount: items.length,
                 onReorderItem: (from, to) {
-                  if (from == to) return;
+                  if (!identical(items, _page.items) || from == to) return;
                   if (from < 0 ||
                       to < 0 ||
                       from >= items.length ||
                       to >= items.length)
                     return;
                   _edit(
+                    generation,
                     revision,
                     api.QueueEdit.move(from: items[from].$1, to: items[to].$1),
                   );
@@ -181,15 +226,19 @@ class _QueueViewState extends State<QueueView> {
                           : position == (current ?? -2) + 1
                           ? 'Далее в очереди'
                           : null,
-                      onJump: () =>
-                          _edit(revision, api.QueueEdit.jump(index: position)),
+                      onJump: () => _edit(
+                        generation,
+                        revision,
+                        api.QueueEdit.jump(index: position),
+                      ),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           PopupMenuButton<String>(
+                            enabled: editable,
                             tooltip: 'Действия с композицией',
                             onSelected: (action) =>
-                                _edit(revision, switch (action) {
+                                _edit(generation, revision, switch (action) {
                                   'up' => api.QueueEdit.move(
                                     from: position,
                                     to: position - 1,
@@ -218,6 +267,7 @@ class _QueueViewState extends State<QueueView> {
                             ],
                           ),
                           ReorderableDragStartListener(
+                            enabled: editable,
                             index: i,
                             child: const Padding(
                               padding: EdgeInsets.all(12),
