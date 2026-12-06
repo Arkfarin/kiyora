@@ -277,6 +277,17 @@ impl PcmController {
             != self.shared.epoch.load(Ordering::Acquire)
             || self.shared.buffering.load(Ordering::Acquire)
     }
+    /// Decoder readiness before the source has ever been consumed. The
+    /// terminal flag allows short, fully decoded tracks to start immediately.
+    pub fn ready(&self) -> bool {
+        if self.shared.stopped.load(Ordering::Acquire) || self.failure().is_some() {
+            return false;
+        }
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        let available = self.shared.ring.len();
+        available >= 2
+            || (available > 0 && self.shared.terminal_epoch.load(Ordering::Acquire) == epoch)
+    }
     /// Count transitions from successfully decoded audio to PCM starvation.
     /// Startup/seek buffering is excluded until the first decoded block.
     pub fn underruns(&self) -> u64 {
@@ -744,8 +755,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("two-tones.wav");
         let mut bytes = wav(48_000);
-        for sample in bytes[44 + 24_000 * 2..].chunks_exact_mut(2) {
-            sample.copy_from_slice(&(-8192i16).to_le_bytes());
+        for sample in bytes[44 + 24_000 * 2..].as_chunks_mut::<2>().0 {
+            *sample = (-8192i16).to_le_bytes();
         }
         File::create(&path).unwrap().write_all(&bytes).unwrap();
         let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();

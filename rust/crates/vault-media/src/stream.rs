@@ -391,6 +391,52 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_prepared_track_cancels_inflight_remote_probe() {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let (cancelled, mut cancellations) = tokio::sync::mpsc::unbounded_channel();
+        let source = RemoteStream {
+            size: STREAM_CHUNK_BYTES as u64,
+            runtime: tokio::runtime::Handle::current(),
+            lifetime: CancellationToken::new(),
+            fetch: Arc::new(move |offset, _, cancel| {
+                let started = started.clone();
+                let cancelled = cancelled.clone();
+                Box::pin(async move {
+                    started.send(offset).unwrap();
+                    cancel.cancelled().await;
+                    cancelled.send(offset).unwrap();
+                    Err(TelegramError::Cancelled.into())
+                })
+            }),
+        };
+        let candidate = crate::PreparedPlayback::start(
+            crate::PlaybackMetadata {
+                track_id: uuid::Uuid::new_v4(),
+                title: String::new(),
+                performer: String::new(),
+                duration_ms: 1000,
+            },
+            crate::PlaybackInput::Remote(source),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), starts.recv())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+        assert!(!candidate.is_ready());
+        drop(candidate);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), cancellations.recv())
+                .await
+                .unwrap(),
+            Some(0)
+        );
+    }
+
     #[tokio::test]
     async fn recently_read_ranges_are_reused_after_short_backward_seek() {
         let requested = Arc::new(std::sync::Mutex::new(Vec::new()));

@@ -1,4 +1,7 @@
-use crate::{CacheLease, MediaError, PlaybackInput, pcm::PcmController};
+use crate::{
+    CacheLease, MediaError, PlaybackInput,
+    pcm::{PcmController, PcmSource},
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc, Mutex,
@@ -68,6 +71,133 @@ pub struct PlaybackMetadata {
     pub title: String,
     pub performer: String,
     pub duration_ms: u64,
+}
+
+/// A decoder primed off the audio callback. Ownership is transferred to the
+/// engine when the queue commits to this track; dropping an unused candidate
+/// cancels its decoder and releases its input lease asynchronously.
+pub struct PreparedPlayback {
+    metadata: PlaybackMetadata,
+    controller: PcmController,
+    source: PcmSource,
+}
+impl PreparedPlayback {
+    pub fn start(
+        metadata: PlaybackMetadata,
+        input: PlaybackInput,
+        position_ms: u64,
+    ) -> Result<Self, PlaybackError> {
+        let (controller, source) =
+            PcmController::start_at(input, metadata.duration_ms, position_ms)?;
+        Ok(Self {
+            metadata,
+            controller,
+            source,
+        })
+    }
+    pub fn is_ready(&self) -> bool {
+        self.controller.ready()
+    }
+    pub fn failure(&self) -> Option<&'static str> {
+        self.controller.failure()
+    }
+    pub fn track_id(&self) -> Uuid {
+        self.metadata.track_id
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod prepared_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::time::{Duration, Instant};
+
+    fn prepare_tone(cache: &crate::CacheManager, root: &Path, sample: i16) -> PreparedPlayback {
+        let frames = 480usize;
+        let mut bytes = Vec::new();
+        bytes.extend(b"RIFF");
+        bytes.extend((36 + frames as u32 * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(96_000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((frames as u32 * 2).to_le_bytes());
+        for _ in 0..frames {
+            bytes.extend(sample.to_le_bytes());
+        }
+        let path = root.join(format!("{sample}.wav"));
+        std::fs::write(&path, &bytes).unwrap();
+        let lease = cache
+            .insert(
+                sample.to_string(),
+                &path,
+                &hex::encode(Sha256::digest(&bytes)),
+                false,
+            )
+            .unwrap();
+        PreparedPlayback::start(
+            PlaybackMetadata {
+                track_id: Uuid::new_v4(),
+                title: String::new(),
+                performer: String::new(),
+                duration_ms: 10,
+            },
+            PlaybackInput::Cached(lease),
+            0,
+        )
+        .unwrap()
+    }
+
+    fn wait_ready(prepared: &PreparedPlayback) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !prepared.is_ready() {
+            assert_eq!(prepared.failure(), None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn prepared_sources_retain_first_sample_and_exact_frame_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let next = prepare_tone(&cache, root.path(), -8192);
+        wait_ready(&first);
+        wait_ready(&next);
+        assert_eq!(first.controller.position_ms(), 0);
+        assert_eq!(next.controller.position_ms(), 0);
+        let samples: Vec<_> = first.source.chain(next.source).collect();
+        assert_eq!(samples.len(), 1920);
+        assert!(samples[..960].iter().all(|s| *s == 0.25));
+        assert!(samples[960..].iter().all(|s| *s == -0.25));
+        assert_eq!(first.controller.underruns(), 0);
+        assert_eq!(next.controller.underruns(), 0);
+    }
+
+    #[test]
+    fn discarded_candidate_releases_lease_without_consuming_pcm() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let old = prepare_tone(&cache, root.path(), 8192);
+        wait_ready(&old);
+        let mut next = prepare_tone(&cache, root.path(), -8192);
+        drop(old);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cache.clear_unpinned().unwrap() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        wait_ready(&next);
+        assert_eq!(next.controller.position_ms(), 0);
+        assert_eq!(next.source.next(), Some(-0.25));
+    }
 }
 
 /// Native OS integration. All methods run on the playback worker and must have
@@ -211,9 +341,7 @@ pub struct PlaybackEngine {
 enum Command {
     Play {
         playback_id: Uuid,
-        metadata: PlaybackMetadata,
-        input: Box<PlaybackInput>,
-        position_ms: u64,
+        request: Box<PlayRequest>,
     },
     Pause,
     Resume,
@@ -227,6 +355,15 @@ enum Command {
     Shutdown,
     #[cfg(test)]
     DeviceFailure,
+}
+
+enum PlayRequest {
+    Input {
+        metadata: PlaybackMetadata,
+        input: PlaybackInput,
+        position_ms: u64,
+    },
+    Prepared(PreparedPlayback),
 }
 
 fn open_output(failed: Arc<AtomicBool>) -> Result<rodio::OutputStream, rodio::StreamError> {
@@ -315,19 +452,29 @@ impl PlaybackEngine {
                 let mut native_updated = std::time::Instant::now();
                 while !closed.load(Ordering::Acquire) {
                     match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(Command::Play {
-                            metadata,
-                            input,
-                            playback_id,
-                            position_ms,
-                        }) => {
-                            let track = metadata.track_id;
-                            let duration_ms = metadata.duration_ms;
+                        Ok(Command::Play { playback_id, request }) => {
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }
                             active = None;
                             progress_tx.send_replace(None);
+                            let prepared = match *request {
+                                PlayRequest::Prepared(prepared) => prepared,
+                                PlayRequest::Input { metadata, input, position_ms } => {
+                                    let track = metadata.track_id;
+                                    match PreparedPlayback::start(metadata, input, position_ms) {
+                                        Ok(prepared) => prepared,
+                                        Err(_) => {
+                                            if let Some(native) = &mut platform { native.stop(); }
+                                            state_tx.send_replace(PlaybackState::Failed { track_id: Some(track), code: "DECODER_ERROR".into() });
+                                            continue;
+                                        }
+                                    }
+                                }
+                            };
+                            let PreparedPlayback { metadata, controller, source } = prepared;
+                            let track = metadata.track_id;
+                            let duration_ms = metadata.duration_ms;
                             if device_failed.swap(false, Ordering::AcqRel) {
                                 stream = None;
                             }
@@ -351,28 +498,14 @@ impl PlaybackEngine {
                             if closed.load(Ordering::Acquire) {
                                 break;
                             }
-                            match PcmController::start_at(*input, duration_ms, position_ms) {
-                                Ok((controller, source)) => {
-                                    let next = rodio::Sink::connect_new(output.mixer());
-                                    next.set_volume(volume);
-                                    next.append(source);
-                                    next.play();
-                                    sink = Some(next);
-                                    active = Some((track, controller, duration_ms, playback_id));
-                                    reported_underruns = 0;
-                                    paused = false;
-                                }
-                                Err(_) => {
-                                    if let Some(native) = &mut platform {
-                                        native.stop();
-                                    }
-                                    state_tx.send_replace(PlaybackState::Failed {
-                                        track_id: Some(track),
-                                        code: "DECODER_ERROR".into(),
-                                    });
-                                    continue;
-                                }
-                            }
+                            let next = rodio::Sink::connect_new(output.mixer());
+                            next.set_volume(volume);
+                            next.append(source);
+                            next.play();
+                            sink = Some(next);
+                            active = Some((track, controller, duration_ms, playback_id));
+                            reported_underruns = 0;
+                            paused = false;
                         }
                         Ok(Command::Pause) => {
                             if let Some(current) = &sink {
@@ -645,10 +778,22 @@ impl PlaybackEngine {
     ) -> Result<Uuid, PlaybackError> {
         let playback_id = Uuid::new_v4();
         self.send(Command::Play {
-            metadata,
-            input: Box::new(input),
             playback_id,
-            position_ms,
+            request: Box::new(PlayRequest::Input {
+                metadata,
+                input,
+                position_ms,
+            }),
+        })?;
+        Ok(playback_id)
+    }
+    /// Adopt a previously prepared decoder. The queue owner must fence the
+    /// candidate against its current navigation ticket before calling this.
+    pub fn play_prepared(&self, prepared: PreparedPlayback) -> Result<Uuid, PlaybackError> {
+        let playback_id = Uuid::new_v4();
+        self.send(Command::Play {
+            playback_id,
+            request: Box::new(PlayRequest::Prepared(prepared)),
         })?;
         Ok(playback_id)
     }
