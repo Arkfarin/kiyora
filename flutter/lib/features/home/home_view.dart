@@ -7,6 +7,8 @@ import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/widgets/artwork.dart';
+import '../../core/widgets/kiyora_controls.dart';
+import '../../core/theme/kiyora_theme.dart';
 import '../library/track_actions.dart';
 
 class HomeView extends StatefulWidget {
@@ -483,11 +485,9 @@ class _HomeViewState extends State<HomeView> {
                           width: width,
                           height: 64,
                           child: Material(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .surfaceContainerHighest,
+                            color: KiyoraColors.of(context).card,
                             borderRadius: BorderRadius.circular(
-                              widget.mobile ? 12 : 4,
+                              KiyoraMetrics.surfaceRadius,
                             ),
                             clipBehavior: Clip.antiAlias,
                             child: InkWell(
@@ -501,7 +501,9 @@ class _HomeViewState extends State<HomeView> {
                               child: Row(
                                 children: [
                                   SizedBox.square(
-                                    dimension: widget.mobile ? 48 : 64,
+                                    dimension: widget.mobile
+                                        ? KiyoraMetrics.artworkRow
+                                        : KiyoraMetrics.playlistRowHeight,
                                     child: const Icon(
                                       Icons.playlist_play,
                                       size: 28,
@@ -535,30 +537,14 @@ class _HomeViewState extends State<HomeView> {
       );
 
   Widget _emptyLibrary(MusicNavigation nav) => SliverToBoxAdapter(
-    child: Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'Начните со своей любимой музыки',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Добавьте файлы — KIYORA сохранит их в вашей библиотеке Telegram.',
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 24),
-            FilledButton.icon(
-              onPressed: () => nav.go(const MusicLocation(Destination.imports)),
-              icon: const Icon(Icons.add),
-              label: const Text('Добавить музыку'),
-            ),
-          ],
-        ),
+    child: KiyoraEmptyState(
+      title: 'Начните со своей любимой музыки',
+      message:
+          'Добавьте файлы — KIYORA сохранит их в вашей библиотеке Telegram.',
+      action: KiyoraPrimaryButton(
+        label: 'Добавить музыку',
+        icon: Icons.add,
+        onPressed: () => nav.go(const MusicLocation(Destination.imports)),
       ),
     ),
   );
@@ -632,21 +618,10 @@ class _HomeViewState extends State<HomeView> {
                 padding: EdgeInsets.symmetric(
                   horizontal: widget.mobile ? 16 : 24,
                 ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        title,
-                        style: Theme.of(context).textTheme.titleLarge
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      ),
-                    ),
-                    if (open != null)
-                      TextButton(
-                        onPressed: open,
-                        child: const Text('Показать всё'),
-                      ),
-                  ],
+                child: KiyoraSectionHeader(
+                  title: title,
+                  action: open == null ? null : 'Показать всё',
+                  onAction: open,
                 ),
               ),
               const SizedBox(height: 12),
@@ -693,7 +668,7 @@ class _QuickLink extends StatelessWidget {
       width: width,
       child: Material(
         color: colors.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
@@ -703,7 +678,7 @@ class _QuickLink extends StatelessWidget {
               padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
-                  Icon(icon, color: colors.primary),
+                  Icon(icon, color: colors.onSurface),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -747,14 +722,12 @@ class _TrackCardState extends State<_TrackCard> {
     child: SizedBox(
       width: widget.mobile ? 144 : 176,
       child: Material(
-        color: _hover
-            ? Theme.of(context).colorScheme.surfaceContainerHighest
-            : Colors.transparent,
-        borderRadius: BorderRadius.circular(widget.mobile ? 12 : 6),
+        color: _hover ? KiyoraColors.of(context).hover : Colors.transparent,
+        borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
         child: InkWell(
           onTap: widget.onTap,
           onLongPress: widget.onMenu,
-          borderRadius: BorderRadius.circular(widget.mobile ? 12 : 6),
+          borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
           child: Padding(
             padding: const EdgeInsets.all(8),
             child: Column(
@@ -766,7 +739,9 @@ class _TrackCardState extends State<_TrackCard> {
                       sessionId: widget.sessionId,
                       trackId: widget.track.id,
                       digest: widget.track.artworkDigest,
-                      size: widget.mobile ? 128 : 160,
+                      size: widget.mobile
+                          ? KiyoraMetrics.artworkGridMobile
+                          : KiyoraMetrics.artworkGridDesktop,
                     ),
                     if (widget.mobile)
                       Positioned(

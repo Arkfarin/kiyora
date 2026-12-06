@@ -1,15 +1,22 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// The single source of Kiyora's Midnight Blue visual language. Album artwork
-/// is never tinted with these colours.
+/// OLED Blue surfaces. Album artwork retains its original colours.
 @immutable
 class KiyoraColors extends ThemeExtension<KiyoraColors> {
+  /// Component tests may supply a plain Material theme. Keep a deterministic
+  /// fallback while the app itself installs the extension in [kiyoraTheme].
+  static KiyoraColors of(BuildContext context) =>
+      Theme.of(context).extension<KiyoraColors>() ??
+      (Theme.of(context).brightness == Brightness.dark ? dark : light);
+
   const KiyoraColors({
     required this.canvas,
     required this.panel,
     required this.raised,
+    required this.card,
     required this.hover,
+    required this.pressed,
     required this.border,
     required this.secondary,
     required this.muted,
@@ -25,7 +32,9 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
   final Color canvas;
   final Color panel;
   final Color raised;
+  final Color card;
   final Color hover;
+  final Color pressed;
   final Color border;
   final Color secondary;
   final Color muted;
@@ -33,13 +42,15 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
   final Color warning;
 
   static const dark = KiyoraColors(
-    canvas: Color(0xFF080D18),
-    panel: Color(0xFF101827),
-    raised: Color(0xFF19263B),
-    hover: Color(0xFF22314A),
-    border: Color(0xFF24334A),
-    secondary: Color(0xFF82B1FF),
-    muted: Color(0xFF64748B),
+    canvas: Color(0xFF000000),
+    panel: Color(0xFF121212),
+    raised: Color(0xFF181818),
+    card: Color(0xFF242424),
+    hover: Color(0xFF2A2A2A),
+    pressed: Color(0xFF333333),
+    border: Color(0xFF292929),
+    secondary: Color(0xFFB3B3B3),
+    muted: Color(0xFF808080),
     success: Color(0xFF34D399),
     warning: Color(0xFFFBBF24),
   );
@@ -48,7 +59,9 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
     canvas: Color(0xFFF2F6FF),
     panel: Color(0xFFFFFFFF),
     raised: Color(0xFFE6EDF9),
+    card: Color(0xFFF2F4F8),
     hover: Color(0xFFDCE7F8),
+    pressed: Color(0xFFD2DDEA),
     border: Color(0xFFCBD8EB),
     secondary: Color(0xFF1D4ED8),
     muted: Color(0xFF596B86),
@@ -61,7 +74,9 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
     Color? canvas,
     Color? panel,
     Color? raised,
+    Color? card,
     Color? hover,
+    Color? pressed,
     Color? border,
     Color? secondary,
     Color? muted,
@@ -71,7 +86,9 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
     canvas: canvas ?? this.canvas,
     panel: panel ?? this.panel,
     raised: raised ?? this.raised,
+    card: card ?? this.card,
     hover: hover ?? this.hover,
+    pressed: pressed ?? this.pressed,
     border: border ?? this.border,
     secondary: secondary ?? this.secondary,
     muted: muted ?? this.muted,
@@ -86,7 +103,9 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
           canvas: Color.lerp(canvas, other.canvas, t)!,
           panel: Color.lerp(panel, other.panel, t)!,
           raised: Color.lerp(raised, other.raised, t)!,
+          card: Color.lerp(card, other.card, t)!,
           hover: Color.lerp(hover, other.hover, t)!,
+          pressed: Color.lerp(pressed, other.pressed, t)!,
           border: Color.lerp(border, other.border, t)!,
           secondary: Color.lerp(secondary, other.secondary, t)!,
           muted: Color.lerp(muted, other.muted, t)!,
@@ -95,25 +114,73 @@ class KiyoraColors extends ThemeExtension<KiyoraColors> {
         );
 }
 
-/// Spacing and shape are shared by the shell, onboarding and settings.
+/// Shared geometry for Spotify-density Android and Linux layouts.
 abstract final class KiyoraMetrics {
-  static const spacing = 8.0;
-  static const compact = 4.0;
-  static const section = 24.0;
-  static const controlRadius = 10.0;
-  static const surfaceRadius = 14.0;
-  static const overlayRadius = 18.0;
+  static const space4 = 4.0;
+  static const space8 = 8.0;
+  static const space12 = 12.0;
+  static const space16 = 16.0;
+  static const space20 = 20.0;
+  static const space24 = 24.0;
+  static const space32 = 32.0;
+  static const space40 = 40.0;
+  static const space48 = 48.0;
+  static const spacing = space8;
+  static const compact = space4;
+  static const section = space24;
+  static const controlRadius = 8.0;
+  static const surfaceRadius = 8.0;
+  static const overlayRadius = 12.0;
+  static const iconSmall = 16.0;
+  static const iconNormal = 20.0;
+  static const iconLarge = 24.0;
+  static const trackRowHeight = 56.0;
+  static const playlistRowHeight = 64.0;
+  static const artworkSmall = 40.0;
+  static const artworkRow = 48.0;
+  static const artworkGridMobile = 128.0;
+  static const artworkGridDesktop = 160.0;
+  static const interactiveTarget = 48.0;
+  static const compactControlHeight = 36.0;
+  static const inputHeight = 48.0;
+  static const desktopTopBarHeight = 64.0;
+  static const desktopPlayerHeight = 80.0;
+  static const mobileMiniPlayerHeight = 64.0;
+  static const sidebarCompactWidth = 72.0;
+  static const sidebarDefaultWidth = 280.0;
+  static const contextDefaultWidth = 320.0;
+  static const mobileBreakpoint = 700.0;
+  static const compactDesktopBreakpoint = 1040.0;
+  static const contextPanelBreakpoint = 1184.0;
+  static const press = Duration(milliseconds: 90);
   static const fast = Duration(milliseconds: 120);
   static const transition = Duration(milliseconds: 200);
+  static const motionCurve = Curves.easeOutCubic;
+}
+
+/// Semantic text scale. Do not guess typography separately in each screen:
+/// use Theme.of(context).textTheme and the role-specific sizes below.
+abstract final class KiyoraTypography {
+  static const headlineLarge = 32.0;
+  static const headlineMedium = 28.0;
+  static const headlineSmall = 24.0;
+  static const titleLarge = 22.0;
+  static const titleMedium = 16.0;
+  static const bodyLarge = 16.0;
+  static const bodyMedium = 14.0;
+  static const bodySmall = 12.0;
+  static const labelMedium = 12.0;
+  static const headingLineHeight = 1.2;
+  static const bodyLineHeight = 1.4;
 }
 
 ThemeData kiyoraTheme(Brightness brightness) {
   final isDark = brightness == Brightness.dark;
   final tokens = isDark ? KiyoraColors.dark : KiyoraColors.light;
   final primary = isDark ? KiyoraColors.accent : const Color(0xFF1D4ED8);
-  final onSurface = isDark ? const Color(0xFFF1F5FF) : const Color(0xFF142238);
+  final onSurface = isDark ? const Color(0xFFF5F5F5) : const Color(0xFF142238);
   final secondaryText = isDark
-      ? const Color(0xFF94A3B8)
+      ? const Color(0xFFB3B3B3)
       : const Color(0xFF4B607D);
   final scheme =
       ColorScheme.fromSeed(
@@ -135,7 +202,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
         surfaceContainerLow: tokens.panel,
         surfaceContainer: tokens.raised,
         surfaceContainerHigh: tokens.hover,
-        surfaceContainerHighest: tokens.hover,
+        surfaceContainerHighest: tokens.card,
         error: isDark ? KiyoraColors.danger : const Color(0xFFB42336),
         onError: Colors.white,
       );
@@ -155,19 +222,60 @@ ThemeData kiyoraTheme(Brightness brightness) {
     dividerColor: tokens.border,
     disabledColor: secondaryText.withValues(alpha: 0.42),
     extensions: [tokens],
-    splashFactory: InkRipple.splashFactory,
+    splashFactory: NoSplash.splashFactory,
     visualDensity: VisualDensity.standard,
     typography: Typography.material2021(platform: TargetPlatform.android),
     textTheme: TextTheme(
-      headlineLarge: TextStyle(color: onSurface, fontWeight: FontWeight.w800),
-      headlineMedium: TextStyle(color: onSurface, fontWeight: FontWeight.w700),
-      headlineSmall: TextStyle(color: onSurface, fontWeight: FontWeight.w700),
-      titleLarge: TextStyle(color: onSurface, fontWeight: FontWeight.w700),
-      titleMedium: TextStyle(color: onSurface, fontWeight: FontWeight.w600),
-      bodyLarge: TextStyle(color: onSurface),
-      bodyMedium: TextStyle(color: onSurface),
-      bodySmall: TextStyle(color: secondaryText),
-      labelMedium: TextStyle(color: secondaryText),
+      headlineLarge: TextStyle(
+        color: onSurface,
+        fontWeight: FontWeight.w800,
+        fontSize: KiyoraTypography.headlineLarge,
+        height: KiyoraTypography.headingLineHeight,
+      ),
+      headlineMedium: TextStyle(
+        color: onSurface,
+        fontWeight: FontWeight.w700,
+        fontSize: KiyoraTypography.headlineMedium,
+        height: KiyoraTypography.headingLineHeight,
+      ),
+      headlineSmall: TextStyle(
+        color: onSurface,
+        fontWeight: FontWeight.w700,
+        fontSize: KiyoraTypography.headlineSmall,
+        height: KiyoraTypography.headingLineHeight,
+      ),
+      titleLarge: TextStyle(
+        color: onSurface,
+        fontWeight: FontWeight.w700,
+        fontSize: KiyoraTypography.titleLarge,
+        height: KiyoraTypography.headingLineHeight,
+      ),
+      titleMedium: TextStyle(
+        color: onSurface,
+        fontWeight: FontWeight.w600,
+        fontSize: KiyoraTypography.titleMedium,
+        height: KiyoraTypography.headingLineHeight,
+      ),
+      bodyLarge: TextStyle(
+        color: onSurface,
+        fontSize: KiyoraTypography.bodyLarge,
+        height: KiyoraTypography.bodyLineHeight,
+      ),
+      bodyMedium: TextStyle(
+        color: onSurface,
+        fontSize: KiyoraTypography.bodyMedium,
+        height: KiyoraTypography.bodyLineHeight,
+      ),
+      bodySmall: TextStyle(
+        color: secondaryText,
+        fontSize: KiyoraTypography.bodySmall,
+        height: KiyoraTypography.bodyLineHeight,
+      ),
+      labelMedium: TextStyle(
+        color: secondaryText,
+        fontSize: KiyoraTypography.labelMedium,
+        height: KiyoraTypography.bodyLineHeight,
+      ),
     ),
     appBarTheme: AppBarTheme(
       backgroundColor: tokens.canvas,
@@ -187,7 +295,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
     navigationBarTheme: NavigationBarThemeData(
       backgroundColor: tokens.canvas,
       indicatorColor: tokens.raised,
-      height: 72,
+      height: 64,
       labelTextStyle: WidgetStatePropertyAll(
         TextStyle(color: onSurface, fontSize: 12, fontWeight: FontWeight.w600),
       ),
@@ -198,7 +306,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
       selectedIconTheme: IconThemeData(color: primary),
     ),
     cardTheme: CardThemeData(
-      color: tokens.panel,
+      color: tokens.card,
       elevation: 0,
       shape: overlayShape,
       margin: EdgeInsets.zero,
@@ -218,7 +326,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
       ),
     ),
     popupMenuTheme: PopupMenuThemeData(
-      color: tokens.raised,
+      color: tokens.card,
       surfaceTintColor: Colors.transparent,
       shape: overlayShape,
       elevation: 8,
@@ -230,15 +338,15 @@ ThemeData kiyoraTheme(Brightness brightness) {
     ),
     chipTheme: ChipThemeData(
       backgroundColor: tokens.raised,
-      selectedColor: tokens.hover,
+      selectedColor: tokens.pressed,
       side: BorderSide(color: tokens.border),
       shape: controlShape,
       labelStyle: TextStyle(color: onSurface),
     ),
     progressIndicatorTheme: ProgressIndicatorThemeData(
       color: primary,
-      linearTrackColor: tokens.raised,
-      circularTrackColor: tokens.raised,
+      linearTrackColor: tokens.card,
+      circularTrackColor: tokens.card,
     ),
     sliderTheme: SliderThemeData(
       activeTrackColor: primary,
@@ -272,7 +380,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
         disabledBackgroundColor: tokens.raised,
         disabledForegroundColor: secondaryText,
         shape: controlShape,
-        minimumSize: const Size(48, 44),
+        minimumSize: const Size(48, KiyoraMetrics.interactiveTarget),
         padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 13),
       ),
     ),
@@ -281,7 +389,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
         foregroundColor: onSurface,
         side: BorderSide(color: tokens.border),
         shape: controlShape,
-        minimumSize: const Size(48, 44),
+        minimumSize: const Size(48, KiyoraMetrics.interactiveTarget),
       ),
     ),
     textButtonTheme: TextButtonThemeData(

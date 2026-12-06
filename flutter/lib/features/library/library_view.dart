@@ -14,6 +14,8 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
+import '../../core/theme/kiyora_theme.dart';
+import '../../core/widgets/kiyora_controls.dart';
 import '../player/player.dart';
 import 'track_actions.dart';
 
@@ -43,6 +45,7 @@ class LibraryView extends StatefulWidget {
     this.initialFilter = LibraryFilter.tracks,
     this.search = '',
     this.mobile = false,
+    this.compactSidebar = false,
     this.externalSearch = false,
     this.onFilterChanged,
     this.onLocalSearchChanged,
@@ -52,7 +55,7 @@ class LibraryView extends StatefulWidget {
   final MusicLocation location;
   final LibraryFilter initialFilter;
   final String search;
-  final bool mobile, externalSearch;
+  final bool mobile, compactSidebar, externalSearch;
   final ValueChanged<LibraryFilter>? onFilterChanged;
   final ValueChanged<String>? onLocalSearchChanged;
   @override
@@ -81,7 +84,7 @@ class _DownloadBatch {
 }
 
 class _LibraryViewState extends State<LibraryView> {
-  static const double _rowExtent = 76;
+  static const double _rowExtent = KiyoraMetrics.playlistRowHeight;
   late LibraryFilter _filter;
   api.TrackSort _sort = api.TrackSort.existing;
   late final PagedQuery<Object> _page;
@@ -1049,10 +1052,10 @@ class _LibraryViewState extends State<LibraryView> {
     _ => 'Моя медиатека',
   };
 
-  Widget _filterChip(LibraryFilter filter) => ChoiceChip(
-    label: Text(filterLabel(filter)),
+  Widget _filterChip(LibraryFilter filter) => KiyoraFilterChip(
+    label: filterLabel(filter),
     selected: _filter == filter,
-    onSelected: (_) {
+    onTap: () {
       if (_filter == filter) return;
       setState(() => _filter = filter);
       widget.onFilterChanged?.call(filter);
@@ -1194,7 +1197,7 @@ class _LibraryViewState extends State<LibraryView> {
                 children: [
                   if (_detail)
                     _detailHeader(context)
-                  else if (!widget.mobile)
+                  else if (!widget.mobile && !widget.compactSidebar)
                     Row(
                       children: [
                         Expanded(
@@ -1221,34 +1224,40 @@ class _LibraryViewState extends State<LibraryView> {
                     ),
                   if (widget.mobile &&
                       widget.location.destination == Destination.library) ...[
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        ActionChip(
-                          avatar: const Icon(Icons.favorite_outline, size: 20),
-                          label: const Text('Любимое'),
-                          onPressed: () => widget.navigation.go(
-                            const MusicLocation(Destination.favorites),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          ActionChip(
+                            avatar: const Icon(
+                              Icons.favorite_outline,
+                              size: 20,
+                            ),
+                            label: const Text('Любимое'),
+                            onPressed: () => widget.navigation.go(
+                              const MusicLocation(Destination.favorites),
+                            ),
                           ),
-                        ),
-                        ActionChip(
-                          avatar: const Icon(Icons.add, size: 20),
-                          label: const Text('Плейлист'),
-                          onPressed: () =>
-                              createPlaylist(context, b, widget.navigation),
-                        ),
-                        ActionChip(
-                          avatar: const Icon(
-                            Icons.file_upload_outlined,
-                            size: 20,
+                          const SizedBox(width: KiyoraMetrics.space8),
+                          ActionChip(
+                            avatar: const Icon(Icons.add, size: 20),
+                            label: const Text('Плейлист'),
+                            onPressed: () =>
+                                createPlaylist(context, b, widget.navigation),
                           ),
-                          label: const Text('Импорт'),
-                          onPressed: () => widget.navigation.go(
-                            const MusicLocation(Destination.imports),
+                          const SizedBox(width: KiyoraMetrics.space8),
+                          ActionChip(
+                            avatar: const Icon(
+                              Icons.file_upload_outlined,
+                              size: 20,
+                            ),
+                            label: const Text('Импорт'),
+                            onPressed: () => widget.navigation.go(
+                              const MusicLocation(Destination.imports),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 8),
                   ],
@@ -1322,32 +1331,34 @@ class _LibraryViewState extends State<LibraryView> {
                     ),
                   ],
                   if ((_detail || _trackFilter) && _page.items.isNotEmpty)
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        TextButton.icon(
-                          onPressed: _selectionAvailable && !_selecting
-                              ? () => setState(() {
-                                  _selecting = true;
-                                  _bulkNotice = null;
-                                })
-                              : null,
-                          icon: const Icon(Icons.checklist),
-                          label: const Text('Выбрать композиции'),
-                        ),
-                        if (_collectionDownloadSource() != null)
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
                           TextButton.icon(
-                            onPressed: _collectionDownloadAvailable
-                                ? _downloadCollection
+                            onPressed: _selectionAvailable && !_selecting
+                                ? () => setState(() {
+                                    _selecting = true;
+                                    _bulkNotice = null;
+                                  })
                                 : null,
-                            icon: const Icon(
-                              Icons.download_for_offline_outlined,
-                            ),
-                            label: const Text('Скачать всю коллекцию'),
+                            icon: const Icon(Icons.checklist),
+                            label: const Text('Выбрать композиции'),
                           ),
-                      ],
+                          if (_collectionDownloadSource() != null)
+                            const SizedBox(width: KiyoraMetrics.space8),
+                          if (_collectionDownloadSource() != null)
+                            TextButton.icon(
+                              onPressed: _collectionDownloadAvailable
+                                  ? _downloadCollection
+                                  : null,
+                              icon: const Icon(
+                                Icons.download_for_offline_outlined,
+                              ),
+                              label: const Text('Скачать всю коллекцию'),
+                            ),
+                        ],
+                      ),
                     ),
                   if (_page.loading)
                     const Padding(

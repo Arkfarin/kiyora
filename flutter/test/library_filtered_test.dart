@@ -6,6 +6,7 @@ import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/routing/navigation.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
+import 'package:kiyora/core/widgets/kiyora_controls.dart';
 import 'package:kiyora/features/library/library_view.dart';
 
 import 'backend_controller_test.dart' show TestApi;
@@ -118,8 +119,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(native.requests, isEmpty); // Existing order keeps legacy endpoint.
       // Narrow Android screens keep filter controls on one horizontal row.
-      final tracksChip = find.widgetWithText(ChoiceChip, 'Композиции');
-      final downloadsChip = find.widgetWithText(ChoiceChip, 'Скачанные');
+      final tracksChip = find.widgetWithText(KiyoraFilterChip, 'Композиции');
+      final downloadsChip = find.widgetWithText(KiyoraFilterChip, 'Скачанные');
       expect(
         tester.getTopLeft(tracksChip).dy,
         tester.getTopLeft(downloadsChip).dy,

@@ -285,8 +285,8 @@ class TransportControls extends StatelessWidget {
           child: IconButton.filled(
             tooltip: playbackWantsAudio(state) ? 'Пауза' : 'Воспроизвести',
             style: IconButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.onSurface,
-              foregroundColor: Theme.of(context).colorScheme.surface,
+              backgroundColor: Theme.of(context).colorScheme.primary,
+              foregroundColor: Colors.white,
             ),
             onPressed: !enabled
                 ? null
@@ -333,6 +333,16 @@ class TransportControls extends StatelessWidget {
       ];
       return LayoutBuilder(
         builder: (context, constraints) {
+          // The desktop player is a fixed-height bar. When side controls
+          // temporarily squeeze its center, scale this one transport row
+          // rather than wrapping buttons into two vertically overflowing rows.
+          if (!large && constraints.maxWidth < 240) {
+            return FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.center,
+              child: Row(mainAxisSize: MainAxisSize.min, children: controls),
+            );
+          }
           if (constraints.maxWidth < (large ? 264 : 240)) {
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -604,28 +614,29 @@ class PlayerBar extends StatelessWidget {
           ),
         );
       return SizedBox(
-        height: 92,
+        height: 80,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
           child: Row(
             children: [
-              Expanded(
-                flex: 3,
+              SizedBox(
+                width: 270,
                 child: InkWell(onTap: openPlayer, child: identity),
               ),
               Expanded(
-                flex: 5,
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 600),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      TransportControls(backend: backend),
-                      SizedBox(
-                        height: 28,
-                        child: PlaybackProgress(backend: backend),
-                      ),
-                    ],
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 600),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        TransportControls(backend: backend),
+                        SizedBox(
+                          height: 24,
+                          child: PlaybackProgress(backend: backend),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -989,7 +1000,12 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                   builder: (context, constraints) {
                     final width = constraints.maxWidth;
                     final height = constraints.maxHeight;
-                    final wide = width >= 720 || (width >= 600 && height < 500);
+                    // On portrait tablets, preserve the phone reading order.
+                    // Two columns only fit meaningfully in landscape or a
+                    // short-window layout, even if the display width is 800dp.
+                    final wide =
+                        (width >= 720 && width >= height * .85) ||
+                        (width >= 600 && height < 500);
                     final available = math.max(80.0, width - 32);
                     final size = wide
                         ? math.min(

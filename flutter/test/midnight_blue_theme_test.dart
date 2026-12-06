@@ -4,14 +4,19 @@ import 'package:kiyora/core/theme/kiyora_theme.dart';
 
 void main() {
   test(
-    'Midnight Blue tokens remain consistent across application surfaces',
+    'OLED Blue tokens remain consistent across application surfaces',
     () {
       final theme = kiyoraTheme(Brightness.dark);
       final tokens = theme.extension<KiyoraColors>()!;
-      expect(tokens.canvas, const Color(0xFF080D18));
-      expect(tokens.panel, const Color(0xFF101827));
-      expect(tokens.raised, const Color(0xFF19263B));
-      expect(tokens.hover, const Color(0xFF22314A));
+      expect(tokens.canvas, const Color(0xFF000000));
+      expect(tokens.panel, const Color(0xFF121212));
+      expect(tokens.raised, const Color(0xFF181818));
+      expect(tokens.card, const Color(0xFF242424));
+      expect(tokens.hover, const Color(0xFF2A2A2A));
+      expect(tokens.pressed, const Color(0xFF333333));
+      expect(tokens.border, const Color(0xFF292929));
+      expect(tokens.secondary, const Color(0xFFB3B3B3));
+      expect(tokens.muted, const Color(0xFF808080));
       expect(KiyoraColors.accent, const Color(0xFF3B82F6));
       expect(theme.scaffoldBackgroundColor, tokens.canvas);
       expect(theme.colorScheme.surface, tokens.panel);

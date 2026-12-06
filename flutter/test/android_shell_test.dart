@@ -7,6 +7,7 @@ import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
+import 'package:kiyora/core/widgets/kiyora_controls.dart';
 
 import 'backend_controller_test.dart' show TestApi;
 import 'desktop_shell_test.dart' show EmptyLibrary;
@@ -243,7 +244,7 @@ void main() {
     await tester.pumpAndSettle(const Duration(milliseconds: 250));
     expect(native.searches, contains(('tracks', 'Kiyora')));
 
-    final albums = find.widgetWithText(ChoiceChip, 'Альбомы');
+    final albums = find.widgetWithText(KiyoraFilterChip, 'Альбомы');
     await tester.ensureVisible(albums);
     await tester.tap(albums);
     await tester.pumpAndSettle();
@@ -257,7 +258,9 @@ void main() {
     expect(tester.widget<TextField>(search).focusNode!.hasFocus, isFalse);
     expect(
       tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Альбомы'))
+          .widget<KiyoraFilterChip>(
+            find.widgetWithText(KiyoraFilterChip, 'Альбомы'),
+          )
           .selected,
       isTrue,
     );
@@ -283,7 +286,7 @@ void main() {
     await _mount(tester, const Size(360, 740));
     await tester.tap(_tab('Медиатека'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Плейлисты'));
+    await tester.tap(find.widgetWithText(KiyoraFilterChip, 'Плейлисты'));
     await tester.pumpAndSettle();
     await tester.tap(find.widgetWithText(ActionChip, 'Любимое'));
     await tester.pumpAndSettle();
@@ -296,7 +299,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Плейлисты'))
+          .widget<KiyoraFilterChip>(
+            find.widgetWithText(KiyoraFilterChip, 'Плейлисты'),
+          )
           .selected,
       isTrue,
     );
@@ -386,7 +391,7 @@ void main() {
     await _mount(tester, const Size(390, 844), populated: true);
     await tester.tap(_tab('Медиатека'));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Плейлисты'));
+    await tester.tap(find.widgetWithText(KiyoraFilterChip, 'Плейлисты'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), 'different');
     await tester.pumpAndSettle(const Duration(milliseconds: 250));
@@ -402,7 +407,9 @@ void main() {
     );
     expect(
       tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Композиции'))
+          .widget<KiyoraFilterChip>(
+            find.widgetWithText(KiyoraFilterChip, 'Композиции'),
+          )
           .selected,
       isTrue,
     );
