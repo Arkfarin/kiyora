@@ -14,36 +14,56 @@ Future<String?> askName(
   BuildContext context,
   String title, {
   String initial = '',
-}) async {
-  final input = TextEditingController(text: initial);
-  final value = await showDialog<String>(
-    context: context,
-    builder: (context) => AlertDialog(
-      title: Text(title),
-      content: TextField(
-        controller: input,
-        autofocus: true,
-        onSubmitted: (v) {
-          if (v.trim().isNotEmpty) Navigator.pop(context, v.trim());
-        },
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text('Отмена'),
-        ),
-        FilledButton(
-          onPressed: () {
-            if (input.text.trim().isNotEmpty)
-              Navigator.pop(context, input.text.trim());
-          },
-          child: const Text('Сохранить'),
-        ),
-      ],
-    ),
+}) => showDialog<String>(
+  context: context,
+  builder: (_) => _NameDialog(title: title, initial: initial),
+);
+
+class _NameDialog extends StatefulWidget {
+  const _NameDialog({required this.title, required this.initial});
+
+  final String title;
+  final String initial;
+
+  @override
+  State<_NameDialog> createState() => _NameDialogState();
+}
+
+class _NameDialogState extends State<_NameDialog> {
+  late final TextEditingController _input = TextEditingController(
+    text: widget.initial,
   );
-  input.dispose();
-  return value;
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: TextField(
+      controller: _input,
+      autofocus: true,
+      onSubmitted: (v) {
+        if (v.trim().isNotEmpty) Navigator.pop(context, v.trim());
+      },
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Отмена'),
+      ),
+      FilledButton(
+        onPressed: () {
+          if (_input.text.trim().isNotEmpty)
+            Navigator.pop(context, _input.text.trim());
+        },
+        child: const Text('Сохранить'),
+      ),
+    ],
+  );
 }
 
 Future<void> createPlaylist(
@@ -52,21 +72,135 @@ Future<void> createPlaylist(
   MusicNavigation nav,
 ) async {
   if (!canWriteSharedLibrary(b)) return;
+  final session = b.session?.sessionId;
+  if (session == null) return;
   final title = await askName(context, 'Новый плейлист');
-  if (title == null) return;
+  if (title == null ||
+      !context.mounted ||
+      b.session?.sessionId != session ||
+      !canWriteSharedLibrary(b)) {
+    return;
+  }
   await b.operate((op) async {
     final id = await api.newOperationId();
+    if (b.session?.sessionId != session) return;
     final result = await edits.edit(
-      sessionId: b.sessionId,
+      sessionId: session,
       operationId: await api.newOperationId(),
       entityId: id,
       edit: edits.LibraryEdit.createPlaylist(title: title),
       operation: op,
     );
+    if (b.session?.sessionId != session) return;
     b.commandResults.value = result;
     if (result.state == edits.CommandState.applied) {
       b.libraryRevision.value++;
       nav.go(MusicLocation(Destination.playlist, id: id, title: title));
+    }
+  });
+}
+
+/// Playlist titles are a shared Telegram edit. Update navigation only after
+/// the current profile has received a confirmed projection change.
+Future<void> renamePlaylist(
+  BuildContext context,
+  BackendController b,
+  MusicNavigation nav, {
+  required String playlistId,
+  required String currentTitle,
+}) async {
+  if (!canWriteSharedLibrary(b)) return;
+  final session = b.session?.sessionId;
+  if (session == null) return;
+  final title = await askName(
+    context,
+    'Переименовать плейлист',
+    initial: currentTitle,
+  );
+  if (title == null ||
+      title == currentTitle ||
+      !context.mounted ||
+      b.session?.sessionId != session ||
+      !canWriteSharedLibrary(b)) {
+    return;
+  }
+  await b.operate((op) async {
+    final operationId = await api.newOperationId();
+    if (b.session?.sessionId != session) return;
+    final result = await edits.edit(
+      sessionId: session,
+      operationId: operationId,
+      entityId: playlistId,
+      edit: edits.LibraryEdit.renamePlaylist(title: title),
+      operation: op,
+    );
+    if (b.session?.sessionId != session) return;
+    b.commandResults.value = result;
+    if (result.state == edits.CommandState.applied) {
+      b.libraryRevision.value++;
+      if (nav.current.destination == Destination.playlist &&
+          nav.current.id == playlistId) {
+        nav.go(
+          MusicLocation(Destination.playlist, id: playlistId, title: title),
+        );
+      }
+    }
+  });
+}
+
+Future<void> deletePlaylist(
+  BuildContext context,
+  BackendController b,
+  MusicNavigation nav, {
+  required String playlistId,
+  required String title,
+}) async {
+  if (!canWriteSharedLibrary(b)) return;
+  final session = b.session?.sessionId;
+  if (session == null) return;
+  final confirmed = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text('Удалить плейлист «$title»?'),
+      content: const Text(
+        'Будет удалён только плейлист. Сами композиции останутся в медиатеке и Telegram-хранилище.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('Удалить плейлист'),
+        ),
+      ],
+    ),
+  );
+  if (confirmed != true ||
+      !context.mounted ||
+      b.session?.sessionId != session ||
+      !canWriteSharedLibrary(b)) {
+    return;
+  }
+  await b.operate((op) async {
+    final operationId = await api.newOperationId();
+    if (b.session?.sessionId != session) return;
+    final result = await edits.edit(
+      sessionId: session,
+      operationId: operationId,
+      entityId: playlistId,
+      edit: const edits.LibraryEdit.deletePlaylist(),
+      operation: op,
+    );
+    if (b.session?.sessionId != session) return;
+    b.commandResults.value = result;
+    if (result.state == edits.CommandState.applied) {
+      b.libraryRevision.value++;
+      if (nav.current.destination == Destination.playlist &&
+          nav.current.id == playlistId) {
+        nav.go(const MusicLocation(Destination.library));
+      }
     }
   });
 }

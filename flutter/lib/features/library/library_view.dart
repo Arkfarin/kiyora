@@ -9,6 +9,7 @@ import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
+import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../player/player.dart';
 import 'track_actions.dart';
@@ -627,13 +628,29 @@ class _LibraryViewState extends State<LibraryView> {
     final title = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          _title,
-          style: Theme.of(context).textTheme.headlineLarge
-              ?.copyWith(fontWeight: FontWeight.w900),
-          maxLines: 3,
-          overflow: TextOverflow.ellipsis,
-        ),
+        if (widget.location.destination == Destination.playlist)
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  _title,
+                  style: Theme.of(context).textTheme.headlineLarge
+                      ?.copyWith(fontWeight: FontWeight.w900),
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              _playlistMenuButton(widget.location.id!, _title),
+            ],
+          )
+        else
+          Text(
+            _title,
+            style: Theme.of(context).textTheme.headlineLarge
+                ?.copyWith(fontWeight: FontWeight.w900),
+            maxLines: 3,
+            overflow: TextOverflow.ellipsis,
+          ),
         if (widget.location.artist != null) Text(widget.location.artist!),
         if (_total != null) Text('$_total композиций'),
         const SizedBox(height: 16),
@@ -720,6 +737,42 @@ class _LibraryViewState extends State<LibraryView> {
     }
   }
 
+  Widget _playlistMenuButton(String playlistId, String title) =>
+      ListenableBuilder(
+        listenable: b,
+        builder: (context, _) => PopupMenuButton<String>(
+          key: ValueKey('playlist-actions-$playlistId'),
+          tooltip: canWriteSharedLibrary(b)
+              ? 'Действия с плейлистом'
+              : sharedLibraryOfflineHint,
+          enabled: canWriteSharedLibrary(b),
+          onSelected: (action) {
+            if (action == 'rename') {
+              renamePlaylist(
+                context,
+                b,
+                widget.navigation,
+                playlistId: playlistId,
+                currentTitle: title,
+              );
+            } else if (action == 'delete') {
+              deletePlaylist(
+                context,
+                b,
+                widget.navigation,
+                playlistId: playlistId,
+                title: title,
+              );
+            }
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem(value: 'rename', child: Text('Переименовать')),
+            PopupMenuItem(value: 'delete', child: Text('Удалить плейлист')),
+          ],
+          icon: const Icon(Icons.more_vert),
+        ),
+      );
+
   Widget _row(Object object, int index) {
     if (object is api.Track || object is edits.PlaylistEntry) {
       final entry = object is edits.PlaylistEntry ? object : null;
@@ -779,6 +832,9 @@ class _LibraryViewState extends State<LibraryView> {
       ),
       title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
+      trailing: object is content.Playlist
+          ? _playlistMenuButton(object.id, object.title)
+          : null,
       onTap: () => widget.navigation.go(destination),
     );
   }
