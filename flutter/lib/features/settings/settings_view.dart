@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -33,21 +34,101 @@ class SettingsView extends StatefulWidget {
 class _SettingsViewState extends State<SettingsView> {
   offline.Cache? _cache;
   String? _cacheSession;
+  (String?, bool)? _observedCacheContext;
+  bool _cacheLoading = false;
+  int _cacheRequest = 0;
   BackendController get b => widget.backend;
-  Future<void> _loadCache({BigInt? quota}) => b.operate((op) async {
-    final session = b.sessionId;
-    final cache = await offline.cache(
-      sessionId: session,
-      quotaBytes: quota,
-      operation: op,
-    );
-    if (mounted && b.session?.sessionId == session) {
-      setState(() {
-        _cache = cache;
-        _cacheSession = session;
+
+  @override
+  void initState() {
+    super.initState();
+    b.addListener(_observeCacheContext);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _observeCacheContext();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant SettingsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != widget.backend) {
+      oldWidget.backend.removeListener(_observeCacheContext);
+      widget.backend.addListener(_observeCacheContext);
+      _observedCacheContext = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _observeCacheContext();
       });
     }
-  });
+  }
+
+  @override
+  void dispose() {
+    _cacheRequest++;
+    b.removeListener(_observeCacheContext);
+    super.dispose();
+  }
+
+  void _observeCacheContext() {
+    final contextKey = (b.session?.sessionId, b.hasLibrary);
+    if (_observedCacheContext == contextKey) return;
+    _observedCacheContext = contextKey;
+    _cacheRequest++;
+    setState(() {
+      _cache = null;
+      _cacheSession = null;
+      _cacheLoading = false;
+    });
+    if (contextKey.$1 != null && contextKey.$2) {
+      unawaited(_loadCache());
+    }
+  }
+
+  /// Cache stats are local and should populate automatically on profile open.
+  /// A cache read or quota change must not block unrelated player controls.
+  Future<void> _loadCache({BigInt? quota}) async {
+    final session = b.session?.sessionId;
+    if (session == null || !b.hasLibrary) return;
+    final version = ++_cacheRequest;
+    if (mounted) setState(() => _cacheLoading = true);
+    try {
+      final operation = await auth.Operation.newInstance();
+      try {
+        if (!mounted ||
+            b.session?.sessionId != session ||
+            version != _cacheRequest)
+          return;
+        final cache = await offline.cache(
+          sessionId: session,
+          quotaBytes: quota,
+          operation: operation,
+        );
+        if (mounted &&
+            b.session?.sessionId == session &&
+            version == _cacheRequest) {
+          setState(() {
+            _cache = cache;
+            _cacheSession = session;
+          });
+        }
+      } finally {
+        await operation.cancel();
+      }
+    } catch (error) {
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _cacheRequest &&
+          quota != null) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(userErrorMessage(error))));
+      }
+    } finally {
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _cacheRequest) {
+        setState(() => _cacheLoading = false);
+      }
+    }
+  }
 
   Future<void> _chooseQuota() async {
     final session = b.sessionId;
@@ -73,6 +154,7 @@ class _SettingsViewState extends State<SettingsView> {
     if (selected != null &&
         mounted &&
         !b.busy &&
+        !_cacheLoading &&
         b.session?.sessionId == session) {
       await _loadCache(quota: BigInt.from(selected * 1024 * 1024 * 1024));
     }
@@ -224,24 +306,34 @@ class _SettingsViewState extends State<SettingsView> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Локальный кэш'),
               subtitle: Text(
-                _cache == null || _cacheSession != b.session?.sessionId
+                _cacheLoading && _cache == null
+                    ? 'Загрузка размера кэша…'
+                    : _cache == null || _cacheSession != b.session?.sessionId
                     ? 'Доступность музыки офлайн зависит от скачанных файлов.'
                     : '${_fileSize(_cache!.usedBytes)} из ${_fileSize(_cache!.quotaBytes)}',
               ),
-              trailing: IconButton(
-                tooltip: 'Обновить размер кэша',
-                onPressed: b.busy || !b.hasLibrary ? null : _loadCache,
-                icon: const Icon(Icons.refresh),
-              ),
+              trailing: _cacheLoading
+                  ? const SizedBox(
+                      width: 24,
+                      height: 24,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : IconButton(
+                      tooltip: 'Обновить размер кэша',
+                      onPressed: b.busy || !b.hasLibrary ? null : _loadCache,
+                      icon: const Icon(Icons.refresh),
+                    ),
             ),
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.storage_outlined),
               title: const Text('Изменить лимит кэша'),
-              onTap: b.busy || !b.hasLibrary ? null : _chooseQuota,
+              onTap: b.busy || _cacheLoading || !b.hasLibrary
+                  ? null
+                  : _chooseQuota,
             ),
             TextButton(
-              onPressed: b.busy || !b.hasLibrary
+              onPressed: b.busy || _cacheLoading || !b.hasLibrary
                   ? null
                   : () async {
                       final session = b.sessionId;
