@@ -59,8 +59,10 @@ impl Database {
         let query = query.map(str::trim).filter(|q| !q.is_empty());
         let indexed = query.and_then(crate::indexed_substring_query);
         let cached = cached_keys.map(serde_json::to_string).transpose()?;
+        // An FTS match should enumerate candidates before indexed track lookup,
+        // rather than scan a newly available sort index against the FTS table.
         let source = if indexed.is_some() {
-            "tracks t JOIN track_grams g ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
+            "track_grams g CROSS JOIN tracks t ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
         } else {
             "tracks t"
         };
@@ -79,18 +81,37 @@ impl Database {
         } else {
             "AND ?3 IS NULL"
         };
+        // FTS candidates require a sort anyway. On UTF-8 databases, binary
+        // ordering of the folded UTF-8 string exactly matches KIYORA_TEXT's
+        // lowercased scalar iterator ordering. Compute each key once instead
+        // of repeating Unicode folding for every comparator invocation. An
+        // externally created UTF-16 database retains the original collation.
+        let folded_sort = indexed.is_some()
+            && self
+                .connection
+                .query_row("PRAGMA encoding", [], |row| row.get::<_, String>(0))?
+                == "UTF-8";
+        let (title, performer, album) = if folded_sort {
+            (
+                "KIYORA_FOLD(t.title) COLLATE BINARY",
+                "KIYORA_FOLD(t.performer) COLLATE BINARY",
+                "KIYORA_FOLD(t.album) COLLATE BINARY",
+            )
+        } else {
+            (
+                "t.title COLLATE KIYORA_TEXT",
+                "t.performer COLLATE KIYORA_TEXT",
+                "t.album COLLATE KIYORA_TEXT",
+            )
+        };
         let order = match sort {
-            crate::TrackSort::Existing if query.is_some() => {
-                "CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?2))=1 THEN 1 WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?2) THEN 2 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?2))=1 THEN 3 ELSE 4 END,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
-            crate::TrackSort::Existing => "t.track_id",
-            crate::TrackSort::Title => "t.title COLLATE KIYORA_TEXT,t.track_id",
-            crate::TrackSort::Artist => {
-                "t.performer COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
-            crate::TrackSort::Album => {
-                "t.album COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
+            crate::TrackSort::Existing if query.is_some() => format!(
+                "CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?2))=1 THEN 1 WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?2) THEN 2 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?2))=1 THEN 3 ELSE 4 END,{title},t.track_id"
+            ),
+            crate::TrackSort::Existing => "t.track_id".to_owned(),
+            crate::TrackSort::Title => format!("{title},t.track_id"),
+            crate::TrackSort::Artist => format!("{performer},{title},t.track_id"),
+            crate::TrackSort::Album => format!("{album},{title},t.track_id"),
         };
         let search = if query.is_some() {
             "AND KIYORA_SEARCH(t.title,t.performer,t.album,?2)=1"

@@ -9,6 +9,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/003_substring_search.sql"),
     include_str!("../migrations/004_local_favorite_intents.sql"),
     include_str!("../migrations/005_local_edit_intents.sql"),
+    include_str!("../migrations/006_library_order_indexes.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
