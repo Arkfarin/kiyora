@@ -60,6 +60,60 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(smoke.wait_for_window(process), "0x01")
         self.assertGreaterEqual(now, 1.5 + smoke.WINDOW_SETTLE_SECONDS)
 
+    def test_timed_out_candidate_does_not_hide_other_managed_windows(self):
+        process = Mock(pid=100)
+
+        def query(*args):
+            if args[0] == "wmctrl":
+                return ("0x01 0 101 10 20 1280 720 localhost KIYORA\n"
+                        "0x02 0 101 10 20 1280 720 localhost KIYORA")
+            if args[2] == "0x01":
+                raise subprocess.TimeoutExpired(args, 3)
+            if args[0] == "xprop":
+                return ('WM_CLASS(STRING) = "kiyora", "KIYORA"\n'
+                        'WM_PROTOCOLS(ATOM): protocols  WM_DELETE_WINDOW\n')
+            return "Map State: IsViewable"
+
+        with patch.object(smoke, "query", side_effect=query), \
+                patch.object(smoke.os, "getpgid", return_value=100):
+            self.assertEqual(smoke.managed_window(process), ("0x02", 1280, 720))
+
+    def test_failed_window_listing_restarts_settle_timer(self):
+        process = Mock()
+        process.poll.return_value = None
+        now = 0.0
+        candidate = ("0x01", 1280, 720)
+
+        def sleep(duration):
+            nonlocal now
+            now += duration
+
+        def window(_process):
+            if 1 <= now < 1.5:
+                raise subprocess.TimeoutExpired(["wmctrl", "-lpG"], 3)
+            return candidate
+
+        with patch.object(smoke.time, "monotonic", side_effect=lambda: now), \
+                patch.object(smoke.time, "sleep", side_effect=sleep), \
+                patch.object(smoke, "managed_window", side_effect=window):
+            self.assertEqual(smoke.wait_for_window(process), "0x01")
+        self.assertGreaterEqual(now, 1.5 + smoke.WINDOW_SETTLE_SECONDS)
+
+    def test_persistent_window_query_failure_still_fails_smoke(self):
+        process = Mock()
+        process.poll.return_value = None
+        now = 0.0
+
+        def sleep(duration):
+            nonlocal now
+            now += duration
+
+        with patch.object(smoke.time, "monotonic", side_effect=lambda: now), \
+                patch.object(smoke.time, "sleep", side_effect=sleep), \
+                patch.object(smoke, "managed_window", side_effect=subprocess.CalledProcessError(1, "wmctrl")):
+            with self.assertRaisesRegex(RuntimeError, "No stable, visible KIYORA window"):
+                smoke.wait_for_window(process, timeout=1)
+
     def test_early_exit_is_a_failure_even_if_status_zero(self):
         process = Mock()
         process.poll.return_value = 0

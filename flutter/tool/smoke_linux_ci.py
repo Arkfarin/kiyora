@@ -44,7 +44,7 @@ def managed_window(process):
             width, height = map(int, fields[5:7])
             if width >= 720 and height >= 540:
                 return window, width, height
-        except (ProcessLookupError, ValueError, subprocess.CalledProcessError):
+        except (ProcessLookupError, ValueError, subprocess.SubprocessError):
             # X11 windows and their owning processes can disappear between queries.
             continue
     return None
@@ -58,7 +58,12 @@ def wait_for_window(process, timeout=45):
         code = process.poll()
         if code is not None:
             raise RuntimeError(f"Application exited before normal close (status {code})")
-        current = managed_window(process)
+        try:
+            current = managed_window(process)
+        except subprocess.SubprocessError:
+            # A busy X server can temporarily fail the client-list query.
+            # Require a fresh uninterrupted settling interval before close.
+            current = None
         now = time.monotonic()
         if current != previous:
             previous, since = current, now
