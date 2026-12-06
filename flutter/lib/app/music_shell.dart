@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import '../core/bridge/generated/api.dart' as api;
 import '../core/bridge/generated/api/edits.dart' as edits;
 import '../core/routing/navigation.dart';
 import '../core/notifications/notice_presenter.dart';
@@ -575,6 +576,38 @@ class _MusicShellState extends State<MusicShell> {
                     ?.findAncestorStateOfType<EditableTextState>() !=
                 null)
               return KeyEventResult.ignored;
+            // Desktop shortcuts operate on the active queue, never on a
+            // text editor or an in-flight profile switch. Keep Ctrl+arrows
+            // available to editable fields for word-by-word navigation.
+            if (!mobile &&
+                HardwareKeyboard.instance.isControlPressed &&
+                !HardwareKeyboard.instance.isAltPressed &&
+                !HardwareKeyboard.instance.isMetaPressed) {
+              if (event.logicalKey == LogicalKeyboardKey.keyL) {
+                _go(Destination.library);
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.comma) {
+                _go(Destination.settings);
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
+                  event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                final queue = b.queue.value;
+                if (queue != null &&
+                    queue.total > BigInt.zero &&
+                    !b.switchingProfile) {
+                  unawaited(
+                    b.transport(
+                      event.logicalKey == LogicalKeyboardKey.arrowLeft
+                          ? const api.Transport.previous()
+                          : const api.Transport.next(),
+                    ),
+                  );
+                }
+                return KeyEventResult.handled;
+              }
+            }
             if (event.logicalKey == LogicalKeyboardKey.space) {
               b.togglePlayback();
               return KeyEventResult.handled;

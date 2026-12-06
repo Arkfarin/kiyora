@@ -344,7 +344,8 @@ String _runtimeLabel(vault.Mode? mode) => switch (mode) {
   vault.Mode.syncing => 'Синхронизация…',
   vault.Mode.onlineReady => 'Медиатека подключена',
   vault.Mode.reconnecting => 'Восстановление подключения…',
-  vault.Mode.degradedReadonly => 'Офлайн: только чтение',
+  vault.Mode.degradedReadonly =>
+    'Офлайн: музыка и избранное доступны; правки плейлистов после подключения',
   null => 'Статус подключения доступен после входа',
 };
 
