@@ -142,6 +142,59 @@ void main() {
     expect(saved, [0.34]);
   });
 
+  testWidgets(
+    'Android mini player swipes navigate occurrences once, taps still open player',
+    (tester) async {
+      var opened = 0;
+      backend.playback.value = playing('first');
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            bottomNavigationBar: PlayerBar(
+              backend: backend,
+              mobile: true,
+              openPlayer: () => opened++,
+              openQueue: () {},
+              openLyrics: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final target = find.byKey(const ValueKey('mini-player-swipe-target'));
+      expect(target, findsOneWidget);
+      await tester.drag(target, const Offset(-100, 0));
+      await tester.pump();
+      expect(backend.transports, [const api.Transport.next()]);
+      await tester.drag(target, const Offset(100, 0));
+      await tester.pump();
+      expect(backend.transports, [
+        const api.Transport.next(),
+        const api.Transport.previous(),
+      ]);
+      await tester.drag(target, const Offset(-25, 0));
+      await tester.pump();
+      expect(backend.transports, hasLength(2));
+      await tester.tap(target);
+      await tester.pump();
+      expect(opened, 1);
+      backend.queue.value = api.Queue(
+        id: 'single',
+        revision: BigInt.zero,
+        total: BigInt.one,
+        shuffle: false,
+        repeat: api.Repeat.off,
+      );
+      await tester.drag(target, const Offset(-110, 0));
+      await tester.pump();
+      expect(
+        backend.transports,
+        hasLength(2),
+        reason: 'a single occurrence has nowhere to skip',
+      );
+    },
+  );
+
   testWidgets('desktop player keeps volume and transport within 900 px', (
     tester,
   ) async {

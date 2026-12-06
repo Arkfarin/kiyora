@@ -554,33 +554,47 @@ class PlayerBar extends StatelessWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                InkWell(
-                  onTap: openPlayer,
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 8, top: 6, bottom: 6),
-                    child: Row(
-                      children: [
-                        Expanded(child: identity),
-                        SelectedBuilder(
-                          listenable: Listenable.merge([
-                            backend.playback,
-                            backend.queue,
-                            backend,
-                          ]),
-                          select: () => _transportSelection(backend),
-                          builder: (context, _) => IconButton(
-                            tooltip: playbackWantsAudio(backend.playback.value)
-                                ? 'Пауза'
-                                : 'Воспроизвести',
-                            onPressed:
-                                (backend.queue.value?.total ?? BigInt.zero) ==
-                                    BigInt.zero
-                                ? null
-                                : backend.togglePlayback,
-                            icon: _PlaybackIcon(state: backend.playback.value),
+                _MiniPlayerSwipe(
+                  enabled: () =>
+                      (backend.queue.value?.total ?? BigInt.zero) > BigInt.one,
+                  onNext: () => backend.transport(const api.Transport.next()),
+                  onPrevious: () =>
+                      backend.transport(const api.Transport.previous()),
+                  child: InkWell(
+                    onTap: openPlayer,
+                    child: Padding(
+                      padding: const EdgeInsets.only(
+                        left: 8,
+                        top: 6,
+                        bottom: 6,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(child: identity),
+                          SelectedBuilder(
+                            listenable: Listenable.merge([
+                              backend.playback,
+                              backend.queue,
+                              backend,
+                            ]),
+                            select: () => _transportSelection(backend),
+                            builder: (context, _) => IconButton(
+                              tooltip:
+                                  playbackWantsAudio(backend.playback.value)
+                                  ? 'Пауза'
+                                  : 'Воспроизвести',
+                              onPressed:
+                                  (backend.queue.value?.total ?? BigInt.zero) ==
+                                      BigInt.zero
+                                  ? null
+                                  : backend.togglePlayback,
+                              icon: _PlaybackIcon(
+                                state: backend.playback.value,
+                              ),
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -648,6 +662,47 @@ class PlayerBar extends StatelessWidget {
         ),
       );
     },
+  );
+}
+
+/// A deliberate horizontal swipe on the Android mini-player changes one
+/// occurrence in the Rust queue. Small accidental drags never enqueue a skip.
+/// The progress scrubber is a sibling and retains exclusive seek gestures.
+class _MiniPlayerSwipe extends StatefulWidget {
+  const _MiniPlayerSwipe({
+    required this.enabled,
+    required this.onNext,
+    required this.onPrevious,
+    required this.child,
+  });
+
+  final bool Function() enabled;
+  final VoidCallback onNext;
+  final VoidCallback onPrevious;
+  final Widget child;
+
+  @override
+  State<_MiniPlayerSwipe> createState() => _MiniPlayerSwipeState();
+}
+
+class _MiniPlayerSwipeState extends State<_MiniPlayerSwipe> {
+  double _distance = 0;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    key: const ValueKey('mini-player-swipe-target'),
+    behavior: HitTestBehavior.opaque,
+    onHorizontalDragStart: (_) => _distance = 0,
+    onHorizontalDragUpdate: (details) => _distance += details.delta.dx,
+    onHorizontalDragCancel: () => _distance = 0,
+    onHorizontalDragEnd: (_) {
+      final distance = _distance;
+      _distance = 0;
+      if (!widget.enabled()) return;
+      if (distance <= -48) widget.onNext();
+      if (distance >= 48) widget.onPrevious();
+    },
+    child: widget.child,
   );
 }
 
