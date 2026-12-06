@@ -48,6 +48,36 @@ class _KiyoraAppState extends State<KiyoraApp> {
   UiPreferencesStore? _preferences;
   Future<void>? _loadingPreferences;
   bool _exiting = false;
+  Timer? _windowSaveTimer;
+  bool _windowSaveRunning = false;
+  bool _windowSaveNeedsRetry = false;
+
+  Future<void> _saveWindow() async {
+    if (_windowSaveRunning || _preferences == null) return;
+    _windowSaveRunning = true;
+    try {
+      final window = await _host.invokeMapMethod<String, dynamic>(
+        'windowState',
+      );
+      if (window == null || _exiting || !mounted) return;
+      final current = _preferences!.value;
+      if (_windowSaveNeedsRetry ||
+          window['width'] != current.width ||
+          window['height'] != current.height ||
+          window['maximized'] != current.maximized ||
+          window['fullscreen'] != current.fullscreen ||
+          window['minimized'] != current.minimized) {
+        await _preferences!.setWindow(window);
+        _windowSaveNeedsRetry = false;
+      }
+    } catch (_) {
+      _windowSaveNeedsRetry = true;
+      debugPrint('KIYORA: unable to save window preferences');
+    } finally {
+      _windowSaveRunning = false;
+    }
+  }
+
   final _messenger = GlobalKey<ScaffoldMessengerState>();
   bool _loading = true;
   bool _bridgeReady = false;
@@ -218,10 +248,17 @@ class _KiyoraAppState extends State<KiyoraApp> {
     // racing the initial surface configure.
     if (Platform.isLinux && !_exiting && mounted) {
       try {
-        await _host.invokeMethod<void>(
-          'restoreWindow',
-          (_preferences?.value ?? const UiPreferences()).toJson(),
-        );
+        final window = _preferences?.value ?? const UiPreferences();
+        await _host.invokeMethod<void>('restoreWindow', {
+          'width': window.width,
+          'height': window.height,
+          'maximized': window.maximized,
+          'fullscreen': window.fullscreen,
+          'minimized': window.minimized,
+        });
+        _windowSaveTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+          if (!_exiting) unawaited(_saveWindow());
+        });
       } catch (_) {
         _reportPreferencesError('Не удалось восстановить размер окна.');
       }
@@ -233,6 +270,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
     widget.backend.removeListener(_showLocalProfile);
     final raiseOperation = _raiseOperation;
     if (raiseOperation != null) unawaited(raiseOperation.cancel());
+    _windowSaveTimer?.cancel();
     _lifecycle.dispose();
     super.dispose();
   }
@@ -261,6 +299,17 @@ class _KiyoraAppState extends State<KiyoraApp> {
       _reportPreferencesError(
         'Не удалось сохранить тему. Проверьте доступ к папке настроек.',
       );
+    }
+  }
+
+  Future<void> _saveDesktopLayout(
+    String profileId,
+    DesktopLayout layout,
+  ) async {
+    try {
+      await _preferences?.setDesktopLayout(profileId, layout);
+    } catch (_) {
+      _reportPreferencesError('Не удалось сохранить расположение панелей.');
     }
   }
 
@@ -361,6 +410,14 @@ class _KiyoraAppState extends State<KiyoraApp> {
                       backend: widget.backend,
                       themeMode: _theme,
                       onThemeChanged: _changeTheme,
+                      desktopLayout:
+                          _preferences?.value.desktopLayouts[profileId] ??
+                          const DesktopLayout(),
+                      onDesktopLayoutChanged: (layout) {
+                        if (profileId != null && Platform.isLinux) {
+                          unawaited(_saveDesktopLayout(profileId, layout));
+                        }
+                      },
                       searchHistory:
                           _preferences?.value.searchHistory[profileId] ??
                           const [],

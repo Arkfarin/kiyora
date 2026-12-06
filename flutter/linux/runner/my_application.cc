@@ -15,19 +15,34 @@ struct WindowState {
   gint width;
   gint height;
   gboolean maximized;
+  gboolean fullscreen;
+  gboolean minimized;
   gboolean first_frame_ready;
   gboolean preferences_ready;
   gulong maximize_after_paint;
   gboolean first_paint_done;
   gboolean pending_maximize;
+  gboolean pending_fullscreen;
+  gboolean pending_minimize;
+  gboolean restore_idle_pending;
 };
 
 static void request_restored_maximize(GtkWidget* widget, WindowState* state) {
-  if (!state->first_paint_done || !state->pending_maximize) return;
-  state->pending_maximize = FALSE;
+  if (!state->first_paint_done || !gtk_widget_get_mapped(widget) ||
+      state->restore_idle_pending ||
+      !(state->pending_maximize || state->pending_fullscreen || state->pending_minimize)) return;
+  state->restore_idle_pending = TRUE;
   g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, [](gpointer data) -> gboolean {
     auto* window = GTK_WIDGET(data);
-    if (gtk_widget_get_realized(window)) gtk_window_maximize(GTK_WINDOW(window));
+    auto* state = static_cast<WindowState*>(g_object_get_data(G_OBJECT(window), "kiyora-window-state"));
+    state->restore_idle_pending = FALSE;
+    if (!gtk_widget_get_mapped(window)) return G_SOURCE_REMOVE;
+    if (state->pending_maximize) gtk_window_maximize(GTK_WINDOW(window));
+    if (state->pending_fullscreen) gtk_window_fullscreen(GTK_WINDOW(window));
+    if (state->pending_minimize) gtk_window_iconify(GTK_WINDOW(window));
+    state->pending_maximize = FALSE;
+    state->pending_fullscreen = FALSE;
+    state->pending_minimize = FALSE;
     return G_SOURCE_REMOVE;
   }, g_object_ref(widget), g_object_unref);
 }
@@ -39,7 +54,9 @@ static gboolean window_configured(GtkWidget* widget, GdkEventConfigure* event,
   const auto flags = native ? gdk_window_get_state(native) : GDK_WINDOW_STATE_WITHDRAWN;
   request_restored_maximize(widget, state);
   // Keep the normal size while maximized, fullscreen or minimized.
-  if (!(flags & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
+  if (state->preferences_ready &&
+      !state->pending_maximize && !state->pending_fullscreen && !state->pending_minimize &&
+      !(flags & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
                  GDK_WINDOW_STATE_ICONIFIED)) &&
       event->width >= 720 && event->height >= 540) {
     state->width = event->width;
@@ -52,6 +69,8 @@ static gboolean window_state_changed(GtkWidget* widget, GdkEventWindowState* eve
                                      gpointer user_data) {
   auto* state = static_cast<WindowState*>(user_data);
   state->maximized = (event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+  state->fullscreen = (event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+  state->minimized = (event->new_window_state & GDK_WINDOW_STATE_ICONIFIED) != 0;
   request_restored_maximize(widget, state);
   return FALSE;
 }
@@ -64,6 +83,7 @@ static void maximize_after_first_paint(GdkFrameClock* clock, gpointer user_data)
   state->maximize_after_paint = 0;
   if (handler) g_signal_handler_disconnect(clock, handler);
   state->first_paint_done = TRUE;
+  request_restored_maximize(window, state);
 }
 
 static void host_method_call(FlMethodChannel* channel, FlMethodCall* call,
@@ -78,7 +98,9 @@ static void host_method_call(FlMethodChannel* channel, FlMethodCall* call,
     g_autoptr(FlValue) result = fl_value_new_map();
     fl_value_set_string_take(result, "width", fl_value_new_int(state->width));
     fl_value_set_string_take(result, "height", fl_value_new_int(state->height));
-    fl_value_set_string_take(result, "maximized", fl_value_new_bool(state->maximized));
+    fl_value_set_string_take(result, "maximized", fl_value_new_bool(state->maximized || state->pending_maximize));
+    fl_value_set_string_take(result, "fullscreen", fl_value_new_bool(state->fullscreen || state->pending_fullscreen));
+    fl_value_set_string_take(result, "minimized", fl_value_new_bool(state->minimized || state->pending_minimize));
     fl_method_call_respond_success(call, result, nullptr);
   } else if (g_strcmp0(name, "restoreWindow") == 0) {
     FlValue* args = fl_method_call_get_args(call);
@@ -109,7 +131,11 @@ static void host_method_call(FlMethodChannel* channel, FlMethodCall* call,
     gtk_window_resize(window, state->width, state->height);
     state->maximized = fl_value_get_bool(maximized);
     state->pending_maximize = state->maximized;
-    if (state->maximized) {
+    FlValue* fullscreen = fl_value_lookup_string(args, "fullscreen");
+    FlValue* minimized = fl_value_lookup_string(args, "minimized");
+    state->pending_fullscreen = fullscreen && fl_value_get_type(fullscreen) == FL_VALUE_TYPE_BOOL && fl_value_get_bool(fullscreen);
+    state->pending_minimize = minimized && fl_value_get_type(minimized) == FL_VALUE_TYPE_BOOL && fl_value_get_bool(minimized);
+    if (state->pending_maximize || state->pending_fullscreen || state->pending_minimize) {
       // Wait for a compositor configure/state event after the first paint.
       // A request sent with the first surface commit can arrive before mapping.
       GdkFrameClock* clock = gtk_widget_get_frame_clock(GTK_WIDGET(window));
@@ -118,13 +144,17 @@ static void host_method_call(FlMethodChannel* channel, FlMethodCall* call,
         state->maximize_after_paint = g_signal_connect_object(clock, "after-paint",
             G_CALLBACK(maximize_after_first_paint), window, G_CONNECT_AFTER);
       } else {
-        gtk_window_maximize(window);
+        state->first_paint_done = TRUE;
+        request_restored_maximize(GTK_WIDGET(window), state);
       }
     } else {
       gtk_window_unmaximize(window);
     }
     state->preferences_ready = TRUE;
-    if (state->first_frame_ready) gtk_widget_show(GTK_WIDGET(window));
+    if (state->first_frame_ready) {
+      gtk_widget_show(GTK_WIDGET(window));
+      request_restored_maximize(GTK_WIDGET(window), state);
+    }
     fl_method_call_respond_success(call, nullptr, nullptr);
   } else {
     fl_method_call_respond_not_implemented(call, nullptr);
@@ -138,7 +168,10 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
   state->first_frame_ready = TRUE;
   // Do not map the surface with default geometry while Dart is still loading
   // saved preferences. Wayland controls geometry once a surface is mapped.
-  if (state->preferences_ready) gtk_widget_show(window);
+  if (state->preferences_ready) {
+    gtk_widget_show(window);
+    request_restored_maximize(window, state);
+  }
 }
 
 // Implements GApplication::activate.

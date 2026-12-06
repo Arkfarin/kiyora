@@ -24,6 +24,19 @@ class BackendController extends ChangeNotifier {
   bool get canCancel => busy && _operation != null;
   bool get switchingProfile => _switching != null;
   Object? error;
+  Object? _locallyPresentedError;
+  bool get errorPresentedLocally =>
+      error != null && identical(error, _locallyPresentedError);
+  final Set<String> _locallyPresentedCommands = <String>{};
+
+  /// Dialogs that display command outcomes inline claim their operation only
+  /// while open; later asynchronous failures can then reach the global notice.
+  void presentCommandLocally(String operationId) =>
+      _locallyPresentedCommands.add(operationId);
+  void releaseLocalCommand(String operationId) =>
+      _locallyPresentedCommands.remove(operationId);
+  bool isCommandPresentedLocally(String operationId) =>
+      _locallyPresentedCommands.contains(operationId);
   final playback = ValueNotifier<api.Playback>(const api.Playback.idle());
   final playbackVolume = ValueNotifier<double>(1.0);
   final queue = ValueNotifier<api.Queue?>(null);
@@ -163,6 +176,8 @@ class BackendController extends ChangeNotifier {
   });
 
   void _clearSession() {
+    _locallyPresentedCommands.clear();
+    _locallyPresentedError = null;
     _trackRequest++;
     _authRequest++;
     authorization = null;
@@ -495,49 +510,58 @@ class BackendController extends ChangeNotifier {
   }
 
   /// User commands aren't automatically replayed after timeout.
-  Future<void> action(Future<void> Function() command) async {
+  Future<void> action(
+    Future<void> Function() command, {
+    bool localErrorFeedback = false,
+  }) async {
     if (_closing) return;
     if (busy) {
       error = StateError('Another profile or library operation is in progress');
+      _locallyPresentedError = localErrorFeedback ? error : null;
       notifyListeners();
       return;
     }
     busy = true;
     error = null;
+    _locallyPresentedError = null;
     notifyListeners();
     try {
       await command();
     } catch (e) {
       error = e;
+      _locallyPresentedError = localErrorFeedback ? e : null;
     } finally {
       busy = false;
       notifyListeners();
     }
   }
 
-  Future<void> operate(Future<void> Function(auth.Operation) command) => action(
-    () async {
-      final operation = await auth.Operation.newInstance();
-      _operation = operation;
-      notifyListeners(); // The wait is cancellable only once the handle exists.
-      try {
-        await command(operation);
-      } finally {
-        if (identical(_operation, operation)) _operation = null;
-        await operation.cancel();
-      }
-    },
-  );
+  Future<void> operate(
+    Future<void> Function(auth.Operation) command, {
+    bool localErrorFeedback = false,
+  }) => action(() async {
+    final operation = await auth.Operation.newInstance();
+    _operation = operation;
+    notifyListeners(); // The wait is cancellable only once the handle exists.
+    try {
+      await command(operation);
+    } finally {
+      if (identical(_operation, operation)) _operation = null;
+      await operation.cancel();
+    }
+  }, localErrorFeedback: localErrorFeedback);
 
   /// Device-local edits must remain responsive during Telegram sync/import.
   /// They use their own bounded lane, independent of the audio transport lane
   /// and the global profile/long-operation busy indicator.
   Future<void> localMutation(
-    Future<void> Function(auth.Operation) command,
-  ) async {
+    Future<void> Function(auth.Operation) command, {
+    bool localErrorFeedback = false,
+  }) async {
     if (_closing || session == null || switchingProfile) return;
     if (_localMutationPending >= _maxLocalMutationPending) {
       error = StateError('Too many local edits are pending');
+      _locallyPresentedError = localErrorFeedback ? error : null;
       notifyListeners();
       return;
     }
@@ -554,6 +578,7 @@ class BackendController extends ChangeNotifier {
     } catch (e) {
       if (!_closing && epoch == _epoch) {
         error = e;
+        _locallyPresentedError = localErrorFeedback ? e : null;
         notifyListeners();
       }
     } finally {
@@ -562,8 +587,18 @@ class BackendController extends ChangeNotifier {
   }
 
   Future<void> cancel() async => _operation?.cancel();
+
+  /// Surface a failed user-initiated read that runs outside the command lanes.
+  void reportError(Object failure) {
+    if (_closing) return;
+    error = failure;
+    _locallyPresentedError = null;
+    notifyListeners();
+  }
+
   void clearError() {
     error = null;
+    _locallyPresentedError = null;
     notifyListeners();
   }
 

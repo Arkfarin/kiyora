@@ -234,9 +234,6 @@ Future<void> renamePlaylist(
           MusicLocation(Destination.playlist, id: playlistId, title: title),
         );
       }
-    } else if (result.state == edits.CommandState.created && context.mounted) {
-      ScaffoldMessenger.maybeOf(context)
-          ?.showSnackBar(SnackBar(content: Text(commandMessage(result))));
     }
   });
 }
@@ -410,7 +407,8 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
   late String _title = widget.title;
   late String _revision = widget.revision;
   String? _operationId, _message;
-  bool _saving = false, _reloadRequired = false;
+  bool _saving = false, _reloadRequired = false, _closingOnApplied = false;
+  bool _applied = false;
   BackendController get _backend => widget.backend;
   bool get _current =>
       mounted &&
@@ -422,6 +420,45 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
           ? canEditLocalVersioned(_backend)
           : canWriteSharedLibrary(_backend));
 
+  @override
+  void initState() {
+    super.initState();
+    _backend.commandResults.addListener(_commandUpdated);
+  }
+
+  void _commandUpdated() {
+    final result = _backend.commandResults.value;
+    if (!_current || result == null || result.operationId != _operationId) {
+      return;
+    }
+    if (result.state == edits.CommandState.applied) {
+      _finishApplied();
+      return;
+    }
+    setState(() {
+      _message = commandMessage(result);
+      if (result.state == edits.CommandState.rejected) {
+        _reloadRequired = true;
+      }
+    });
+  }
+
+  void _finishApplied() {
+    _applied = true;
+    if (!_current || _saving || _closingOnApplied) return;
+    _closingOnApplied = true;
+    Navigator.pop(context);
+  }
+
+  @override
+  void dispose() {
+    _backend.commandResults.removeListener(_commandUpdated);
+    if (_operationId case final operationId?) {
+      _backend.releaseLocalCommand(operationId);
+    }
+    super.dispose();
+  }
+
   Future<void> _submit() async {
     if (!_canWrite || _saving || _reloadRequired) return;
     setState(() => _saving = true);
@@ -432,6 +469,7 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
         final id = existing ?? await api.newOperationId();
         if (!_current) return;
         _operationId = id;
+        _backend.presentCommandLocally(id);
         final result = existing != null
             ? await edits.commandStatus(
                 sessionId: widget.session.sessionId,
@@ -457,7 +495,7 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
         _message = commandMessage(result);
         if (result.state == edits.CommandState.applied) {
           _backend.libraryRevision.value++;
-          Navigator.pop(context);
+          _finishApplied();
         } else if (result.state == edits.CommandState.rejected) {
           _reloadRequired = true;
         }
@@ -476,17 +514,21 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
     }
 
     if (widget.clearArtwork) {
-      await _backend.localMutation(send);
+      await _backend.localMutation(send, localErrorFeedback: true);
     } else {
-      await _backend.operate(send);
+      await _backend.operate(send, localErrorFeedback: true);
     }
-    if (mounted)
+    if (mounted) {
       setState(() {
         _saving = false;
         _message ??= _backend.error == null
             ? null
             : userErrorMessage(_backend.error);
       });
+      if (_applied) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => _finishApplied());
+      }
+    }
   }
 
   Future<void> _reload() async {
@@ -509,6 +551,9 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
       }
       _title = page.title;
       _revision = page.revision;
+      if (_operationId case final operationId?) {
+        _backend.releaseLocalCommand(operationId);
+      }
       _operationId = null;
       _reloadRequired = false;
       _message = 'Данные обновлены. Подтвердите изменение ещё раз.';
@@ -734,8 +779,12 @@ Future<void> showTrackActions(
         if (b.session?.sessionId == sessionId) {
           await setTrackFavorite(b, track.id, !current);
         }
-      } catch (_) {
-        // A changed profile or projection invalidates the old menu action.
+      } catch (error) {
+        // Ignore a stale menu from another profile, but let the user know if
+        // their favorite action failed on the profile that is still active.
+        if (b.session?.sessionId == sessionId && !b.switchingProfile) {
+          b.reportError(error);
+        }
       }
     case 'remove':
       await b.localMutation((op) async {
@@ -911,8 +960,35 @@ class _MetadataEditorState extends State<_MetadataEditor> {
   bool _rejected = false;
   edits.MetadataEdit? _attempt;
   String? _outcome;
+  String? _sessionId;
+
+  @override
+  void initState() {
+    super.initState();
+    _sessionId = widget.backend.session?.sessionId;
+    widget.backend.commandResults.addListener(_commandUpdated);
+  }
+
+  void _commandUpdated() {
+    final command = widget.backend.commandResults.value;
+    if (!mounted ||
+        widget.backend.session?.sessionId != _sessionId ||
+        command == null ||
+        command.operationId != _operationId) {
+      return;
+    }
+    setState(() {
+      _outcome = commandMessage(command);
+      _rejected = command.state == edits.CommandState.rejected;
+    });
+  }
+
   @override
   void dispose() {
+    widget.backend.commandResults.removeListener(_commandUpdated);
+    if (_operationId case final operationId?) {
+      widget.backend.releaseLocalCommand(operationId);
+    }
     _title.dispose();
     _artist.dispose();
     _album.dispose();
@@ -999,6 +1075,7 @@ class _MetadataEditorState extends State<_MetadataEditor> {
         return;
       }
       _operationId = await api.newOperationId();
+      b.presentCommandLocally(_operationId!);
       _attempt = edits.MetadataEdit(
         expectedRevision: _revision,
         title: _title.text,
@@ -1031,7 +1108,7 @@ class _MetadataEditorState extends State<_MetadataEditor> {
           _outcome = commandMessage(result);
           _rejected = result.state == edits.CommandState.rejected;
         });
-    });
+    }, localErrorFeedback: true);
     if (mounted)
       setState(() {
         _saving = false;
@@ -1055,12 +1132,15 @@ class _MetadataEditorState extends State<_MetadataEditor> {
       _album.text = latest.metadata.album;
       setState(() {
         _revision = latest.revision;
+        if (_operationId case final operationId?) {
+          b.releaseLocalCommand(operationId);
+        }
         _operationId = null;
         _attempt = null;
         _rejected = false;
         _outcome = 'Данные обновлены. Внесите изменения и сохраните.';
       });
-    });
+    }, localErrorFeedback: true);
     if (mounted)
       setState(() {
         _saving = false;

@@ -1,12 +1,105 @@
 import 'dart:convert';
 import 'dart:io';
 
+class DesktopLayout {
+  const DesktopLayout({
+    this.leftWidth = 280,
+    this.rightWidth = 320,
+    this.compact = false,
+    this.panel,
+    this.page = 'home',
+    this.id,
+    this.title,
+    this.artist,
+    this.libraryFilter = 'tracks',
+    this.searchFilter = 'tracks',
+    this.sidebarFilter = 'playlists',
+  });
+
+  final double leftWidth, rightWidth;
+  final bool compact;
+  final String? panel, id, title, artist;
+  final String page, libraryFilter, searchFilter, sidebarFilter;
+
+  factory DesktopLayout.fromJson(Map<String, dynamic> json) {
+    double width(String key, double fallback, double min, double max) {
+      final raw = json[key];
+      return raw is num && raw.isFinite
+          ? raw.toDouble().clamp(min, max)
+          : fallback;
+    }
+
+    String? bounded(String key) {
+      final raw = json[key];
+      return raw is String && raw.isNotEmpty && raw.length <= 512 ? raw : null;
+    }
+
+    String filter(String key, String fallback) =>
+        const [
+          'tracks',
+          'playlists',
+          'albums',
+          'artists',
+          'downloaded',
+        ].contains(json[key])
+        ? json[key] as String
+        : fallback;
+    final id = bounded('id');
+    final title = bounded('title');
+    final artist = bounded('artist');
+    final page = switch (json['page']) {
+      'playlist' when id != null => 'playlist',
+      'album' when title != null && artist != null => 'album',
+      'artist' when artist != null => 'artist',
+      'home' ||
+      'library' ||
+      'search' ||
+      'favorites' ||
+      'settings' ||
+      'imports' => json['page'] as String,
+      _ => 'home',
+    };
+    return DesktopLayout(
+      leftWidth: width('leftWidth', 280, 220, 420),
+      rightWidth: width('rightWidth', 320, 280, 400),
+      compact: json['compact'] == true,
+      panel: const ['playing', 'queue', 'lyrics'].contains(json['panel'])
+          ? json['panel'] as String
+          : null,
+      page: page,
+      id: id,
+      title: title,
+      artist: artist,
+      libraryFilter: filter('libraryFilter', 'tracks'),
+      searchFilter: filter('searchFilter', 'tracks'),
+      sidebarFilter: filter('sidebarFilter', 'playlists'),
+    );
+  }
+
+  Map<String, Object> toJson() => {
+    'leftWidth': leftWidth,
+    'rightWidth': rightWidth,
+    'compact': compact,
+    if (panel != null) 'panel': panel!,
+    'page': page,
+    if (id != null) 'id': id!,
+    if (title != null) 'title': title!,
+    if (artist != null) 'artist': artist!,
+    'libraryFilter': libraryFilter,
+    'searchFilter': searchFilter,
+    'sidebarFilter': sidebarFilter,
+  };
+}
+
 class UiPreferences {
   const UiPreferences({
     this.theme = 'system',
     this.width = 1280,
     this.height = 720,
     this.maximized = false,
+    this.fullscreen = false,
+    this.minimized = false,
+    this.desktopLayouts = const {},
     this.searchHistory = const {},
     this.lastAudibleVolume = const {},
   });
@@ -14,7 +107,8 @@ class UiPreferences {
   final String theme;
   final int width;
   final int height;
-  final bool maximized;
+  final bool maximized, fullscreen, minimized;
+  final Map<String, DesktopLayout> desktopLayouts;
   final Map<String, List<String>> searchHistory;
 
   /// UI-only memory of the gain immediately before a desktop mute. The actual
@@ -61,6 +155,19 @@ class UiPreferences {
         if (gain.isFinite && gain > 0 && gain <= 1) audible[entry.key] = gain;
       }
     }
+    final layouts = <String, DesktopLayout>{};
+    final rawLayouts = json['desktopLayouts'];
+    if (rawLayouts is Map<String, dynamic>) {
+      for (final entry in rawLayouts.entries.take(8)) {
+        if (entry.key.isNotEmpty &&
+            entry.key.length <= 128 &&
+            entry.value is Map<String, dynamic>) {
+          layouts[entry.key] = DesktopLayout.fromJson(
+            entry.value as Map<String, dynamic>,
+          );
+        }
+      }
+    }
     return UiPreferences(
       theme: ['system', 'light', 'dark'].contains(theme)
           ? theme as String
@@ -68,6 +175,9 @@ class UiPreferences {
       width: width is int && width >= 720 && width <= 7680 ? width : 1280,
       height: height is int && height >= 540 && height <= 4320 ? height : 720,
       maximized: json['maximized'] == true,
+      fullscreen: json['fullscreen'] == true,
+      minimized: json['minimized'] == true,
+      desktopLayouts: Map.unmodifiable(layouts),
       searchHistory: Map.unmodifiable(histories),
       lastAudibleVolume: Map.unmodifiable(audible),
     );
@@ -78,6 +188,13 @@ class UiPreferences {
     'width': width,
     'height': height,
     'maximized': maximized,
+    if (fullscreen) 'fullscreen': true,
+    if (minimized) 'minimized': true,
+    if (desktopLayouts.isNotEmpty)
+      'desktopLayouts': {
+        for (final entry in desktopLayouts.entries)
+          entry.key: entry.value.toJson(),
+      },
     if (searchHistory.isNotEmpty) 'searchHistory': searchHistory,
     if (lastAudibleVolume.isNotEmpty) 'lastAudibleVolume': lastAudibleVolume,
   };
@@ -130,10 +247,30 @@ class UiPreferencesStore {
   Future<void> setWindow(Map<String, dynamic> window) => _save(
     UiPreferences.fromJson({
       ...value.toJson(),
-      ...window,
-      'theme': value.theme,
+      for (final key in const [
+        'width',
+        'height',
+        'maximized',
+        'fullscreen',
+        'minimized',
+      ])
+        if (window.containsKey(key)) key: window[key],
     }),
   );
+
+  Future<void> setDesktopLayout(String profileId, DesktopLayout layout) {
+    if (profileId.isEmpty || profileId.length > 128) return Future.value();
+    return _save(
+      UiPreferences.fromJson({
+        ...value.toJson(),
+        'desktopLayouts': {
+          profileId: layout.toJson(),
+          for (final entry in value.desktopLayouts.entries)
+            if (entry.key != profileId) entry.key: entry.value.toJson(),
+        },
+      }),
+    );
+  }
 
   Future<void> setSearchHistory(String profileId, Iterable<String> queries) {
     if (profileId.isEmpty || profileId.length > 128) return Future.value();

@@ -284,11 +284,17 @@ void main() {
       await tester.tap(find.text('Сохранить'));
       await tester.pumpAndSettle();
       expect(native.renameRequests, [('Offline rename', '10')]);
-      expect(backend.commandResults.value?.state, edits.CommandState.created);
+      final pending = backend.commandResults.value;
+      expect(pending?.state, edits.CommandState.created);
+      expect(pending?.entityId, 'list');
+      expect(pending?.operationId, isNotEmpty);
       expect(find.text('Old title'), findsOneWidget);
+      expect(native.title, 'Old title');
+      // Pending sync is retained in the command state without a global toast.
+      expect(find.byType(SnackBar), findsNothing);
       expect(
         find.text('Изменение сохранено локально. Ожидает синхронизации.'),
-        findsOneWidget,
+        findsNothing,
       );
       expect(native.editsSent, isEmpty);
       expect(backend.busy, isFalse);

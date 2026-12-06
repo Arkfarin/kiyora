@@ -9,6 +9,7 @@ import '../core/bridge/generated/api/edits.dart' as edits;
 import '../core/routing/navigation.dart';
 import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
+import '../core/state/ui_preferences.dart';
 import '../core/theme/kiyora_theme.dart';
 import '../core/widgets/artwork.dart';
 import '../core/widgets/kiyora_brand.dart';
@@ -50,12 +51,16 @@ class MusicShell extends StatefulWidget {
     this.onSearchHistoryChanged,
     this.lastAudibleVolume = 0.7,
     this.onLastAudibleVolumeChanged,
+    this.desktopLayout = const DesktopLayout(),
+    this.onDesktopLayoutChanged,
   });
   final BackendController backend;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeChanged;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
+  final DesktopLayout desktopLayout;
+  final ValueChanged<DesktopLayout>? onDesktopLayoutChanged;
   final double lastAudibleVolume;
   final ValueChanged<double>? onLastAudibleVolumeChanged;
   @override
@@ -78,6 +83,7 @@ class _MusicShellState extends State<MusicShell> {
   int _mobileTab = 0;
   LibraryFilter _mobileLibraryFilter = LibraryFilter.tracks;
   LibraryFilter _mobileSearchFilter = LibraryFilter.tracks;
+  LibraryFilter _sidebarFilter = LibraryFilter.playlists;
   String _mobileLibraryQuery = '';
   late List<String> _searchHistory;
   BackendController get b => widget.backend;
@@ -87,6 +93,26 @@ class _MusicShellState extends State<MusicShell> {
     super.initState();
     _searchHistory = List.of(widget.searchHistory);
     _imports = ImportSelection(b);
+    if (defaultTargetPlatform == TargetPlatform.linux) {
+      final layout = widget.desktopLayout;
+      _leftWidth = layout.leftWidth;
+      _rightWidth = layout.rightWidth;
+      _compactLibrary = layout.compact;
+      _panel = layout.panel == null
+          ? null
+          : ContextPanel.values.byName(layout.panel!);
+      _mobileLibraryFilter = LibraryFilter.values.byName(layout.libraryFilter);
+      _mobileSearchFilter = LibraryFilter.values.byName(layout.searchFilter);
+      _sidebarFilter = LibraryFilter.values.byName(layout.sidebarFilter);
+      _navigation.go(
+        MusicLocation(
+          Destination.values.byName(layout.page),
+          id: layout.id,
+          title: layout.title,
+          artist: layout.artist,
+        ),
+      );
+    }
     _navigation.addListener(_rememberMobileTab);
     b.commandResults.addListener(_command);
     b.addListener(_error);
@@ -95,28 +121,48 @@ class _MusicShellState extends State<MusicShell> {
   void _command() {
     final command = b.commandResults.value;
     if (command == null || !mounted) return;
-    _notices.show(
-      context,
-      code: 'command.${command.state}',
-      message: commandMessage(command),
-    );
+    if (commandNeedsAttention(command.state) &&
+        !b.isCommandPresentedLocally(command.operationId)) {
+      _notices.show(
+        context,
+        code: 'command.${command.operationId}.${command.state.name}',
+        message: commandMessage(command),
+        level: KiyoraNoticeLevel.recoverable,
+      );
+    }
     if (command.state == edits.CommandState.applied) b.libraryRevision.value++;
   }
 
   Object? _lastError;
   void _error() {
-    if (b.error == null || identical(b.error, _lastError) || !mounted) return;
+    if (b.error == null) {
+      _lastError = null;
+      return;
+    }
+    if (identical(b.error, _lastError) || !mounted) return;
     _lastError = b.error;
+    if (b.errorPresentedLocally) return;
     _notices.showError(context, b.error!);
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // Close a docked panel when it no longer fits; do not resurrect it
-    // when the window grows again.
-    final width = MediaQuery.sizeOf(context).width;
-    if (width < 1200 || _isMobileLayout(width)) _panel = null;
+  void _saveDesktopLayout() {
+    if (defaultTargetPlatform != TargetPlatform.linux) return;
+    final location = _navigation.current;
+    widget.onDesktopLayoutChanged?.call(
+      DesktopLayout(
+        leftWidth: _leftWidth,
+        rightWidth: _rightWidth,
+        compact: _compactLibrary,
+        panel: _panel?.name,
+        page: location.destination.name,
+        id: location.id,
+        title: location.title,
+        artist: location.artist,
+        libraryFilter: _mobileLibraryFilter.name,
+        searchFilter: _mobileSearchFilter.name,
+        sidebarFilter: _sidebarFilter.name,
+      ),
+    );
   }
 
   bool _isMobileLayout(double width) =>
@@ -134,6 +180,7 @@ class _MusicShellState extends State<MusicShell> {
       _ => _tabHistory[location] ?? _mobileTab,
     };
     _tabHistory[location] = _mobileTab;
+    _saveDesktopLayout();
     if (_isMobileLayout(MediaQuery.sizeOf(context).width) &&
         location.destination != Destination.search) {
       if (wasSearching) _rememberSearch(_search.text);
@@ -161,8 +208,8 @@ class _MusicShellState extends State<MusicShell> {
     final width = MediaQuery.sizeOf(context).width;
     if (width >= 1200 && !_isMobileLayout(width)) {
       setState(() => _panel = _panel == panel ? null : panel);
+      _saveDesktopLayout();
     } else if (defaultTargetPlatform == TargetPlatform.linux) {
-      if (_panel != null) setState(() => _panel = null);
       showDialog<void>(
         context: context,
         builder: (context) => Dialog(
@@ -336,9 +383,9 @@ class _MusicShellState extends State<MusicShell> {
         location: location,
         mobile: mobile,
         externalSearch: mobile && location.destination == Destination.search,
-        initialFilter: mobile && location.destination == Destination.search
+        initialFilter: location.destination == Destination.search
             ? _mobileSearchFilter
-            : mobile && location.destination == Destination.library
+            : location.destination == Destination.library
             ? _mobileLibraryFilter
             : LibraryFilter.tracks,
         search: location.destination == Destination.search
@@ -346,13 +393,15 @@ class _MusicShellState extends State<MusicShell> {
             : mobile && location.destination == Destination.library
             ? _mobileLibraryQuery
             : '',
-        onFilterChanged: mobile
+        onFilterChanged:
+            (mobile || defaultTargetPlatform == TargetPlatform.linux)
             ? (filter) {
                 if (location.destination == Destination.search) {
                   _mobileSearchFilter = filter;
                 } else if (location.destination == Destination.library) {
                   _mobileLibraryFilter = filter;
                 }
+                _saveDesktopLayout();
               }
             : null,
         onLocalSearchChanged:
@@ -627,7 +676,7 @@ class _MusicShellState extends State<MusicShell> {
                             _mobileTitle(location),
                             style: const TextStyle(fontWeight: FontWeight.w800),
                           ),
-                    bottom: location.destination == Destination.search
+                    bottom: !rail && location.destination == Destination.search
                         ? PreferredSize(
                             preferredSize: const Size.fromHeight(68),
                             child: _mobileSearchField(),
@@ -677,7 +726,17 @@ class _MusicShellState extends State<MusicShell> {
                                     ),
                                   ],
                                 ),
-                              Expanded(child: content),
+                              Expanded(
+                                child: rail &&
+                                        location.destination == Destination.search
+                                    ? Column(
+                                        children: [
+                                          _mobileSearchField(),
+                                          Expanded(child: content),
+                                        ],
+                                      )
+                                    : content,
+                              ),
                             ],
                           ),
                         ),
@@ -755,14 +814,16 @@ class _MusicShellState extends State<MusicShell> {
                               builder: (context, c) {
                                 final right =
                                     _panel != null && c.maxWidth >= 1184;
+                                // Constrain the displayed width without changing the
+                                // preferred width when the window temporarily shrinks.
+                                final leftMax =
+                                    (c.maxWidth -
+                                            (right ? _rightWidth : 0) -
+                                            480)
+                                        .clamp(220.0, 420.0);
                                 final leftWidth = compactLibrary
                                     ? 72.0
-                                    : _leftWidth.clamp(
-                                        220.0,
-                                        right
-                                            ? c.maxWidth - _rightWidth - 480
-                                            : c.maxWidth - 480,
-                                      );
+                                    : _leftWidth.clamp(220.0, leftMax);
                                 return Row(
                                   crossAxisAlignment:
                                       CrossAxisAlignment.stretch,
@@ -787,10 +848,13 @@ class _MusicShellState extends State<MusicShell> {
                                                       ? () => _go(
                                                           Destination.library,
                                                         )
-                                                      : () => setState(
-                                                          () => _compactLibrary =
-                                                              !_compactLibrary,
-                                                        ),
+                                                      : () {
+                                                          setState(
+                                                            () => _compactLibrary =
+                                                                !_compactLibrary,
+                                                          );
+                                                          _saveDesktopLayout();
+                                                        },
                                                   icon: const Icon(
                                                     Icons.library_music,
                                                   ),
@@ -843,20 +907,31 @@ class _MusicShellState extends State<MusicShell> {
                                                   location: const MusicLocation(
                                                     Destination.library,
                                                   ),
-                                                  initialFilter:
-                                                      LibraryFilter.playlists,
+                                                  initialFilter: _sidebarFilter,
+                                                  compactSidebar: true,
+                                                  onFilterChanged: (filter) {
+                                                    _sidebarFilter = filter;
+                                                    _saveDesktopLayout();
+                                                  },
                                                 ),
                                               ),
                                           ],
                                         ),
                                       ),
                                     ),
-                                    _resize(
-                                      (dx) => setState(
-                                        () => _leftWidth = (_leftWidth + dx)
-                                            .clamp(220, 420),
+                                    if (compactLibrary)
+                                      const SizedBox(width: 8)
+                                    else
+                                      _resize(
+                                        const ValueKey(
+                                          'desktop-left-panel-resize',
+                                        ),
+                                        (dx) => setState(
+                                          () => _leftWidth = (_leftWidth + dx)
+                                              .clamp(220.0, leftMax),
+                                        ),
+                                        onStart: () => _leftWidth = leftWidth,
                                       ),
-                                    ),
                                     Expanded(
                                       child: Material(
                                         color: tokens.panel,
@@ -867,6 +942,9 @@ class _MusicShellState extends State<MusicShell> {
                                     ),
                                     if (right) ...[
                                       _resize(
+                                        const ValueKey(
+                                          'desktop-right-panel-resize',
+                                        ),
                                         (dx) => setState(
                                           () => _rightWidth = (_rightWidth - dx)
                                               .clamp(280, 400),
@@ -887,9 +965,12 @@ class _MusicShellState extends State<MusicShell> {
                                                     Alignment.centerRight,
                                                 child: IconButton(
                                                   tooltip: 'Закрыть панель',
-                                                  onPressed: () => setState(
-                                                    () => _panel = null,
-                                                  ),
+                                                  onPressed: () {
+                                                    setState(
+                                                      () => _panel = null,
+                                                    );
+                                                    _saveDesktopLayout();
+                                                  },
                                                   icon: const Icon(Icons.close),
                                                 ),
                                               ),
@@ -938,11 +1019,19 @@ class _MusicShellState extends State<MusicShell> {
       );
     },
   );
-  Widget _resize(ValueChanged<double> change) => MouseRegion(
+  Widget _resize(
+    Key key,
+    ValueChanged<double> change, {
+    VoidCallback? onStart,
+  }) => MouseRegion(
     cursor: SystemMouseCursors.resizeColumn,
     child: GestureDetector(
+      key: key,
       behavior: HitTestBehavior.opaque,
+      onHorizontalDragStart: (_) => onStart?.call(),
       onHorizontalDragUpdate: (d) => change(d.delta.dx),
+      onHorizontalDragEnd: (_) => _saveDesktopLayout(),
+
       child: const SizedBox(width: 8),
     ),
   );

@@ -149,7 +149,7 @@ void main() {
         expect(find.text('Добавьте музыку в очередь'), findsNothing);
         tester.view.physicalSize = Size(width, 720);
         await tester.pumpAndSettle();
-        expect(find.text('Добавьте музыку в очередь'), findsNothing);
+        expect(find.text('Добавьте музыку в очередь'), findsOneWidget);
       }
       await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
       await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
