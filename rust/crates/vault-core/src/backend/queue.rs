@@ -14,6 +14,126 @@ pub(super) struct Queue {
     resume_token: Uuid,
     progress: PlaybackProgress,
 }
+#[derive(Clone, Copy)]
+pub(super) struct QueueReplacementFence {
+    ticket: Uuid,
+    queue_id: Uuid,
+    revision: u64,
+}
+
+/// A candidate is valid for one particular transition, even if the two
+/// occurrences refer to the same track (or Repeat One selects itself).
+#[derive(Clone, PartialEq, Eq)]
+struct SuccessorFence {
+    context: Context,
+    ticket: Uuid,
+    playback_id: Uuid,
+    queue_id: Uuid,
+    revision: u64,
+    from: usize,
+    to: usize,
+    track_id: Uuid,
+}
+
+impl SuccessorFence {
+    fn for_session(session: &Session) -> Option<Self> {
+        let from = session.queue.position?;
+        let to = navigation_candidate(
+            session.queue.tracks.len(),
+            Some(from),
+            session.queue.repeat,
+            true,
+            session.queue.repeat == RepeatMode::Track,
+            0,
+        )?;
+        Some(Self {
+            context: session.context.clone(),
+            ticket: session.playback_ticket,
+            playback_id: session.playback_id?,
+            queue_id: session.queue.id,
+            revision: session.queue.revision,
+            from,
+            to,
+            track_id: *session.queue.tracks.get(to)?,
+        })
+    }
+
+    fn matches(&self, session: &Session) -> bool {
+        Self::for_session(session).as_ref() == Some(self)
+    }
+}
+
+struct PreparedSuccessor {
+    track: vault_domain::Track,
+    decoder: vault_media::PreparedPlayback,
+}
+
+pub(super) struct StagedSuccessor {
+    fence: SuccessorFence,
+    cancel: CancellationToken,
+    prepared: Option<PreparedSuccessor>,
+}
+
+impl Drop for StagedSuccessor {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+/// Speculation is limited to a verified complete local file. Never compete
+/// with current playback for Telegram transport or open another audio device.
+fn prepare_cached_successor(
+    track: vault_domain::Track,
+    cache: &vault_media::CacheManager,
+    cancel: &CancellationToken,
+) -> Option<PreparedSuccessor> {
+    let mut sources: Vec<_> = track.sources.values().collect();
+    if let Some(index) = sources
+        .iter()
+        .position(|source| Some(source.source_id) == track.preferred_source_id)
+    {
+        let preferred = sources.remove(index);
+        sources.insert(0, preferred);
+    }
+    for source in sources {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let Ok(Some(lease)) =
+            cache.acquire_for_playback(&media_cache_key(track.track_id, source.source_id))
+        else {
+            continue;
+        };
+        if source
+            .sha256
+            .as_ref()
+            .is_some_and(|sha| !sha.eq_ignore_ascii_case(&lease.entry.sha256))
+            || source
+                .size_bytes
+                .is_some_and(|size| size != lease.entry.size_bytes)
+        {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let metadata = vault_media::PlaybackMetadata {
+            track_id: track.track_id,
+            title: track.metadata.title.clone(),
+            performer: track.metadata.performer.clone(),
+            duration_ms: track.metadata.duration_ms,
+        };
+        if let Ok(decoder) = vault_media::PreparedPlayback::start(
+            metadata,
+            vault_media::PlaybackInput::Cached(lease),
+            0,
+        ) {
+            return Some(PreparedSuccessor { track, decoder });
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueInfo {
     pub queue_id: Uuid,
@@ -413,6 +533,81 @@ impl Queue {
     }
 }
 impl Backend {
+    /// Called with the session lock held, but only snapshots and schedules work.
+    /// Cache verification and decoder startup run outside the lock. Replacing
+    /// the slot cancels old speculative work without delaying transport calls.
+    pub(super) fn stage_successor(&self, session: &mut Session) {
+        session.staged_successor = None;
+        let Some(fence) = SuccessorFence::for_session(session) else {
+            return;
+        };
+        let Some(reader) = session.reader.clone() else {
+            return;
+        };
+        let cancel = session.playback_cancel.child_token();
+        let cache = session.cache.clone();
+        let worker = session.successor_worker.clone();
+        let weak_session = Arc::downgrade(&self.session);
+        session.staged_successor = Some(StagedSuccessor {
+            fence: fence.clone(),
+            cancel: cancel.clone(),
+            prepared: None,
+        });
+        tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                permit = worker.acquire_owned() => match permit { Ok(permit) => permit, Err(_) => return },
+            };
+            let prepared = if let Ok(Some(track)) = reader.track(fence.track_id).await
+                && !cancel.is_cancelled()
+            {
+                let token = cancel.clone();
+                tokio::task::spawn_blocking(move || prepare_cached_successor(track, &cache, &token))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Some(session) = weak_session.upgrade() else {
+                return;
+            };
+            let mut guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                guard = session.lock() => guard,
+            };
+            let Some(session) = guard.as_mut().filter(|s| fence.matches(s)) else {
+                return;
+            };
+            if let Some(slot) = session.staged_successor.as_mut().filter(|slot| {
+                slot.fence == fence && !slot.cancel.is_cancelled() && !cancel.is_cancelled()
+            }) {
+                slot.prepared = prepared;
+            }
+        });
+    }
+
+    pub(super) async fn queue_replacement_fence(
+        &self,
+        session_id: Uuid,
+    ) -> Result<QueueReplacementFence, ApiError> {
+        let guard = self.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(session, session_id)?;
+        Ok(QueueReplacementFence {
+            ticket: session.playback_ticket,
+            queue_id: session.queue.id,
+            revision: session.queue.revision,
+        })
+    }
+
     pub async fn queue_library(
         &self,
         session_id: Uuid,
@@ -422,7 +617,7 @@ impl Backend {
         selected: Option<Uuid>,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let reader = self.local_reader(session_id).await?;
         let keys = if downloaded_only {
             let cache = {
@@ -454,7 +649,7 @@ impl Backend {
         selected: Option<Uuid>,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let tracks = self
             .local_reader(session_id)
             .await?
@@ -471,7 +666,7 @@ impl Backend {
         selected: Option<Uuid>,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let tracks = self
             .local_reader(session_id)
             .await?
@@ -490,7 +685,7 @@ impl Backend {
         selected: Option<Uuid>,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let reader = self.local_reader(session_id).await?;
         let history = reader.listening_history().await?;
         let mut tracks = history
@@ -509,7 +704,7 @@ impl Backend {
         tracks: Vec<Uuid>,
         selected: Option<Uuid>,
         autoplay: bool,
-        expected: Uuid,
+        expected: QueueReplacementFence,
     ) -> Result<QueueInfo, ApiError> {
         if tracks.is_empty() || tracks.len() > 100_000 {
             return Err(ApiError::new(ErrorCode::InvalidInput));
@@ -534,7 +729,7 @@ impl Backend {
         position: u32,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         self.set_queue_fenced(session_id, tracks, position, autoplay, expected)
             .await
     }
@@ -545,7 +740,7 @@ impl Backend {
         tracks: Vec<Uuid>,
         position: u32,
         autoplay: bool,
-        expected: Uuid,
+        expected: QueueReplacementFence,
     ) -> Result<QueueInfo, ApiError> {
         let (info, pending) = self
             .replace_queue(session_id, tracks, position, autoplay, expected)
@@ -562,7 +757,7 @@ impl Backend {
         tracks: Vec<Uuid>,
         position: u32,
         autoplay: bool,
-        expected: Uuid,
+        expected: QueueReplacementFence,
     ) -> Result<(QueueInfo, Option<PendingPlayback>), ApiError> {
         if tracks.len() > 100_000
             || (tracks.is_empty() && position != 0)
@@ -584,7 +779,10 @@ impl Backend {
                 .as_mut()
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
-            s.check_playback_generation(expected)?;
+            s.check_playback_generation(expected.ticket)?;
+            if s.queue.id != expected.queue_id || s.queue.revision != expected.revision {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
             s.invalidate_playback();
             if let Some(playback) = &s.playback {
                 playback.stop()?;
@@ -605,6 +803,16 @@ impl Backend {
                 persistence,
                 ..Queue::default()
             };
+            if shuffle && !s.queue.tracks.is_empty() {
+                // A newly selected occurrence has no playback history yet.
+                // Move it to the front before shuffling all other occurrences.
+                let selected = position as usize;
+                let track = Arc::make_mut(&mut s.queue.tracks).remove(selected);
+                Arc::make_mut(&mut s.queue.tracks).insert(0, track);
+                let rank = Arc::make_mut(&mut s.queue.order).remove(selected);
+                Arc::make_mut(&mut s.queue.order).insert(0, rank);
+                s.queue.position = Some(0);
+            }
             if shuffle {
                 s.queue.edit(QueueAction::Shuffle { enabled: true })?;
             }
@@ -627,7 +835,7 @@ impl Backend {
         position: u32,
         autoplay: bool,
     ) -> Result<QueueInfo, ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let tracks = self
             .local_reader(session_id)
             .await?
@@ -834,7 +1042,7 @@ impl Backend {
             Some(generation) => generation,
             None => self.playback_generation(session_id).await?,
         };
-        let (reader, queued_tracks, position, repeat, queue_id, queue_revision) = {
+        let (reader, queued_tracks, position, repeat, queue_id, queue_revision, staged) = {
             let guard = self.session.lock().await;
             let s = guard
                 .as_ref()
@@ -849,6 +1057,15 @@ impl Backend {
                 s.queue.repeat,
                 s.queue.id,
                 s.queue.revision,
+                s.staged_successor.as_ref().and_then(|slot| {
+                    let prepared = slot.prepared.as_ref()?;
+                    (forward
+                        && ended == Some(slot.fence.playback_id)
+                        && slot.fence.matches(s)
+                        && !slot.cancel.is_cancelled()
+                        && prepared.decoder.is_ready())
+                    .then(|| (slot.fence.clone(), prepared.track.clone()))
+                }),
             )
         };
         // Most Next/Previous actions inspect one or two live tracks. Query
@@ -883,6 +1100,17 @@ impl Backend {
                 break;
             }
         }
+        // Membership alone does not validate a cached decoder: a source or
+        // its metadata may have been replaced since speculative preparation.
+        // If this lookup fails, continue through normal source resolution.
+        let validated_stage = if let Some((fence, track)) = staged
+            && next == Some(fence.to)
+            && reader.track(fence.track_id).await.ok().flatten().as_ref() == Some(&track)
+        {
+            Some(fence)
+        } else {
+            None
+        };
         let (info, context, pending) = {
             let mut guard = self.session.lock().await;
             let s = guard
@@ -898,6 +1126,16 @@ impl Backend {
             if ended.is_some() && s.playback_id != ended {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
+            let prepared = if let Some(fence) = validated_stage
+                && fence.matches(s)
+                && let Some(slot) = s.staged_successor.as_mut()
+                && slot.fence == fence
+                && !slot.cancel.is_cancelled()
+            {
+                slot.prepared.take().filter(|item| item.decoder.is_ready())
+            } else {
+                None
+            };
             s.queue.position = next;
             s.queue.reset_progress();
             s.queue.revision = s.queue.revision.wrapping_add(1);
@@ -908,7 +1146,23 @@ impl Backend {
             {
                 playback.stop()?;
             }
-            let pending = s.reserve_queue_item();
+            let mut pending = s.reserve_queue_item();
+            if let Some(prepared) = prepared
+                && let Some(reserved) = pending.as_ref()
+                && let Some(engine) = s.playback.as_ref()
+                && let Ok(playback_id) = engine.play_prepared(prepared.decoder)
+            {
+                s.playback_id = Some(playback_id);
+                self.publish_playback_artwork(
+                    session_id,
+                    reserved.track_id,
+                    reserved.ticket,
+                    &reserved.cancel,
+                    prepared.track.metadata.artwork.is_some(),
+                );
+                pending = None;
+                self.stage_successor(s);
+            }
             (s.queue.info(), s.context.clone(), pending)
         };
         self.events.emit(&context, EventData::Queue(info.clone()));
@@ -1174,6 +1428,7 @@ impl Backend {
             let pending = if restart {
                 s.reserve_queue_item()
             } else {
+                self.stage_successor(s);
                 None
             };
             (s.queue.info(), s.context.clone(), pending)
@@ -1405,7 +1660,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        let generation = backend.playback_generation(session_id).await.unwrap();
+        let generation = backend.queue_replacement_fence(session_id).await.unwrap();
         let (_, pending) = backend
             .replace_queue(session_id, vec![track_id], 0, true, generation)
             .await
@@ -1702,10 +1957,429 @@ mod tests {
         backend.shutdown().await.unwrap();
     }
 
+    async fn cache_successor_tone(
+        backend: &Backend,
+        root: &std::path::Path,
+        id: Uuid,
+    ) -> (vault_media::CacheManager, String) {
+        use sha2::{Digest, Sha256};
+        let (reader, cache) = {
+            let guard = backend.session.lock().await;
+            let session = guard.as_ref().unwrap();
+            (session.reader.clone().unwrap(), session.cache.clone())
+        };
+        let track = reader.track(id).await.unwrap().unwrap();
+        let key = media_cache_key(id, *track.sources.keys().next().unwrap());
+        let frames = 48_000u32;
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend((36 + frames * 2).to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend((frames * 2).to_le_bytes());
+        for _ in 0..frames {
+            wav.extend(8192i16.to_le_bytes());
+        }
+        let path = root.join(format!("{id}.wav"));
+        std::fs::write(&path, &wav).unwrap();
+        cache
+            .insert(
+                key.clone(),
+                &path,
+                &hex::encode(Sha256::digest(&wav)),
+                false,
+            )
+            .unwrap();
+        (cache, key)
+    }
+
+    async fn stage_for_test(backend: &Backend) -> (SuccessorFence, CancellationToken) {
+        let mut guard = backend.session.lock().await;
+        let session = guard.as_mut().unwrap();
+        session.reserve_queue_item().unwrap();
+        session.playback_id = Some(Uuid::new_v4());
+        backend.stage_successor(session);
+        let slot = session.staged_successor.as_ref().unwrap();
+        (slot.fence.clone(), slot.cancel.clone())
+    }
+
+    async fn wait_staged(backend: &Backend, fence: &SuccessorFence) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                {
+                    let guard = backend.session.lock().await;
+                    let slot = guard.as_ref().unwrap().staged_successor.as_ref().unwrap();
+                    assert!(slot.fence == *fence);
+                    if let Some(prepared) = &slot.prepared {
+                        assert_eq!(prepared.decoder.failure(), None);
+                        if prepared.decoder.is_ready() {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cached successor must become ready");
+    }
+
+    #[tokio::test]
+    async fn prestage_duplicate_occurrence_fences_edits_repeat_and_shuffle() {
+        let (temp, backend, session_id, tracks) = playback_fixture_with_count(2).await;
+        let (cache, _) = cache_successor_tone(&backend, temp.path(), tracks[0]).await;
+        cache_successor_tone(&backend, temp.path(), tracks[1]).await;
+        let queue = backend
+            .set_queue(session_id, vec![tracks[0], tracks[0], tracks[1]], 0, false)
+            .await
+            .unwrap();
+        let (fence, cancel) = stage_for_test(&backend).await;
+        wait_staged(&backend, &fence).await;
+        assert_eq!((fence.from, fence.to, fence.track_id), (0, 1, tracks[0]));
+        assert_eq!(cache.clear_unpinned().unwrap(), 96_044); // only unrelated cached track
+        let repeated = backend
+            .edit_queue(
+                session_id,
+                queue.queue_id,
+                queue.revision,
+                QueueAction::Repeat {
+                    mode: RepeatMode::Track,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        let (repeat_fence, repeat_cancel) = {
+            let guard = backend.session.lock().await;
+            let session = guard.as_ref().unwrap();
+            assert!(!fence.matches(session));
+            let slot = session.staged_successor.as_ref().unwrap();
+            (slot.fence.clone(), slot.cancel.clone())
+        };
+        assert_eq!((repeat_fence.from, repeat_fence.to), (0, 0));
+        backend
+            .edit_queue(
+                session_id,
+                repeated.queue_id,
+                repeated.revision,
+                QueueAction::Shuffle { enabled: true },
+            )
+            .await
+            .unwrap();
+        assert!(repeat_cancel.is_cancelled());
+        let page = backend.playback_queue(session_id, 0, 10).await.unwrap();
+        assert_eq!(page.info.position, Some(0));
+        assert_eq!(page.info.total, 3);
+        assert_eq!(
+            page.track_ids.iter().filter(|&&id| id == tracks[0]).count(),
+            2
+        );
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prestage_fast_next_previous_never_adopts_old_occurrence() {
+        let (temp, backend, session_id, track) = playback_fixture().await;
+        cache_successor_tone(&backend, temp.path(), track).await;
+        backend
+            .set_queue(session_id, vec![track; 4], 0, false)
+            .await
+            .unwrap();
+        let (fence, cancel) = stage_for_test(&backend).await;
+        wait_staged(&backend, &fence).await;
+        let first = backend
+            .reserve_navigation(session_id, PlaybackAction::Next, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancel.is_cancelled());
+        let second = backend
+            .reserve_navigation(session_id, PlaybackAction::Next, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let third = backend
+            .reserve_navigation(session_id, PlaybackAction::Previous, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.cancel.is_cancelled());
+        assert!(second.cancel.is_cancelled());
+        assert!(!third.cancel.is_cancelled());
+        let guard = backend.session.lock().await;
+        let session = guard.as_ref().unwrap();
+        assert!(!fence.matches(session));
+        assert!(session.staged_successor.is_none());
+        assert_eq!(session.queue.position, Some(1));
+        drop(guard);
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prestage_switch_and_close_cancel_and_drain_worker() {
+        let (temp, backend, session_id, track) = playback_fixture().await;
+        let (cache, _) = cache_successor_tone(&backend, temp.path(), track).await;
+        backend
+            .set_queue(session_id, vec![track; 2], 0, false)
+            .await
+            .unwrap();
+        let (fence, cancel) = stage_for_test(&backend).await;
+        wait_staged(&backend, &fence).await;
+        let worker = backend
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .successor_worker
+            .clone();
+        let permit = worker.clone().acquire_owned().await.unwrap();
+        // Emulate an in-flight cache verification; switching must cancel the slot
+        // and wait for the worker before releasing the old profile lock.
+        let next = backend.create_profile("Other profile".into()).unwrap();
+        let switching = tokio::spawn({
+            let backend = backend.clone();
+            async move { backend.switch_profile(next.profile_id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), cancel.cancelled())
+            .await
+            .unwrap();
+        assert!(!switching.is_finished());
+        drop(permit);
+        let switched = tokio::time::timeout(std::time::Duration::from_secs(5), switching)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_ne!(switched.context.session_id, session_id);
+        assert!(
+            backend
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .staged_successor
+                .is_none()
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.clear_unpinned().unwrap() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prestage_close_while_worker_waits_for_session_lock() {
+        let (temp, backend, session_id, track) = playback_fixture().await;
+        cache_successor_tone(&backend, temp.path(), track).await;
+        backend
+            .set_queue(session_id, vec![track; 2], 0, false)
+            .await
+            .unwrap();
+        let mut guard = backend.session.lock().await;
+        let session = guard.as_mut().unwrap();
+        session.reserve_queue_item().unwrap();
+        session.playback_id = Some(Uuid::new_v4());
+        backend.stage_successor(session);
+        let cancel = session.staged_successor.as_ref().unwrap().cancel.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while session.successor_worker.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), session.close_playback())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(cancel.is_cancelled());
+
+        assert!(session.staged_successor.is_none());
+        drop(guard);
+        backend.shutdown().await.unwrap();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    #[ignore = "requires explicitly configured audio output; run with isolated ALSA null device"]
+    async fn prestage_real_engine_adopts_ready_duplicate_on_natural_end() {
+        let (temp, backend, session_id, track) = playback_fixture().await;
+        let (cache, key) = cache_successor_tone(&backend, temp.path(), track).await;
+        backend
+            .set_queue(session_id, vec![track; 2], 0, false)
+            .await
+            .unwrap();
+        let engine = vault_media::PlaybackEngine::open().unwrap();
+        let (fence, mut states) = {
+            let mut guard = backend.session.lock().await;
+            let session = guard.as_mut().unwrap();
+            session.reserve_queue_item().unwrap();
+            let lease = cache.acquire_for_playback(&key).unwrap().unwrap();
+            let states = engine.state_changes();
+            let playback_id = engine
+                .play_input_identified(
+                    vault_media::PlaybackMetadata {
+                        track_id: track,
+                        title: "Tone".into(),
+                        performer: String::new(),
+                        duration_ms: 1000,
+                    },
+                    vault_media::PlaybackInput::Cached(lease),
+                )
+                .unwrap();
+            session.playback = Some(engine);
+            session.playback_id = Some(playback_id);
+            backend.stage_successor(session);
+            (
+                session.staged_successor.as_ref().unwrap().fence.clone(),
+                states,
+            )
+        };
+        wait_staged(&backend, &fence).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(*states.borrow_and_update(), vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == fence.playback_id) { break; }
+                states.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        let (info, pending) = backend
+            .reserve_advance_queue(session_id, true, Some(fence.playback_id), None)
+            .await
+            .unwrap();
+        assert_eq!(info.position, Some(1));
+        assert!(
+            pending.is_none(),
+            "ready successor must be adopted by the existing engine"
+        );
+        let new_playback_id = backend
+            .session
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .playback_id
+            .unwrap();
+        assert_ne!(new_playback_id, fence.playback_id);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if matches!(*states.borrow_and_update(), vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == new_playback_id) { break; }
+                states.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(
+            backend
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .unwrap()
+                .staged_successor
+                .is_none()
+        );
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacement_rejects_queue_edit_during_context_lookup() {
+        let (_temp, backend, session_id, track) = playback_fixture().await;
+        let queue = backend
+            .set_queue(session_id, vec![track], 0, false)
+            .await
+            .unwrap();
+        let fence = backend.queue_replacement_fence(session_id).await.unwrap();
+        let edited = backend
+            .edit_queue(
+                session_id,
+                queue.queue_id,
+                queue.revision,
+                QueueAction::Append {
+                    track_ids: vec![track],
+                    next: false,
+                },
+            )
+            .await
+            .unwrap();
+        let error = backend
+            .set_queue_fenced(session_id, vec![track], 0, false, fence)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        let page = backend.playback_queue(session_id, 0, 10).await.unwrap();
+        assert_eq!(page.info.revision, edited.revision);
+        assert_eq!(page.track_ids, vec![track, track]);
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_shuffled_queue_keeps_all_occurrences_after_selected() {
+        let (_temp, backend, session_id, tracks) = playback_fixture_with_count(3).await;
+        let initial = backend
+            .set_queue(session_id, tracks.clone(), 0, false)
+            .await
+            .unwrap();
+        let shuffled = backend
+            .edit_queue(
+                session_id,
+                initial.queue_id,
+                initial.revision,
+                QueueAction::Shuffle { enabled: true },
+            )
+            .await
+            .unwrap();
+        backend
+            .edit_queue(
+                session_id,
+                shuffled.queue_id,
+                shuffled.revision,
+                QueueAction::Repeat {
+                    mode: RepeatMode::Queue,
+                },
+            )
+            .await
+            .unwrap();
+        for count in [100, 10_000, 100_000] {
+            let ids: Vec<_> = (0..count).map(|i| tracks[i % tracks.len()]).collect();
+            let selected = count - 1;
+            let queue = backend
+                .set_queue(session_id, ids.clone(), selected as u32, false)
+                .await
+                .unwrap();
+            assert_eq!(queue.total, count);
+            assert_eq!(queue.position, Some(0));
+            assert_eq!(queue.current_track_id, Some(ids[selected]));
+            assert_eq!(queue.repeat, RepeatMode::Queue);
+            let guard = backend.session.lock().await;
+            let q = &guard.as_ref().unwrap().queue;
+            assert_eq!(q.order[0], selected);
+            let mut ranks = q.order.as_ref().clone();
+            ranks.sort_unstable();
+            assert!(ranks.into_iter().eq(0..count));
+            assert!(
+                q.tracks
+                    .iter()
+                    .zip(q.order.iter())
+                    .all(|(id, rank)| *id == ids[*rank])
+            );
+        }
+        backend.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn stop_before_decoder_creation_cancels_reserved_and_delayed_playback() {
         let (_temp, backend, session_id, track) = playback_fixture().await;
-        let generation = backend.playback_generation(session_id).await.unwrap();
+        let generation = backend.queue_replacement_fence(session_id).await.unwrap();
         // Hold the continuation at the exact boundary between queue publication
         // and source resolution; no hardware or scheduling sleeps are needed.
         let (queue, pending) = backend
@@ -1713,7 +2387,7 @@ mod tests {
             .await
             .unwrap();
         let pending = pending.unwrap();
-        let delayed = pending.ticket;
+        let delayed = backend.queue_replacement_fence(session_id).await.unwrap();
         assert!(!pending.cancel.is_cancelled());
         assert!(matches!(
             backend
@@ -1745,7 +2419,7 @@ mod tests {
         assert_eq!(stopped.info.queue_id, queue.queue_id);
         assert_eq!(stopped.info.current_track_id, Some(track));
         // A new explicit request made after Stop can reserve the same track.
-        let generation = backend.playback_generation(session_id).await.unwrap();
+        let generation = backend.queue_replacement_fence(session_id).await.unwrap();
         let (_, fresh) = backend
             .replace_queue(session_id, vec![track], 0, true, generation)
             .await
@@ -1757,7 +2431,7 @@ mod tests {
     #[tokio::test]
     async fn disconnect_fences_pending_navigation_and_late_natural_end() {
         let (_temp, backend, session_id, track) = playback_fixture().await;
-        let generation = backend.playback_generation(session_id).await.unwrap();
+        let generation = backend.queue_replacement_fence(session_id).await.unwrap();
         let (_, pending) = backend
             .replace_queue(session_id, vec![track, track], 0, true, generation)
             .await

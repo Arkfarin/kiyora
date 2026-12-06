@@ -128,6 +128,8 @@ impl Drop for NativeSession {
 }
 struct Session {
     queue: queue::Queue,
+    staged_successor: Option<queue::StagedSuccessor>,
+    successor_worker: Arc<tokio::sync::Semaphore>,
     playback_id: Option<Uuid>,
     playback_ticket: Uuid,
     playback_cancel: CancellationToken,
@@ -152,6 +154,7 @@ struct PendingPlayback {
 }
 impl Session {
     async fn close_playback(&mut self) -> Result<(), ApiError> {
+        self.staged_successor = None;
         let playback_result = if let Some(playback) = self.playback.take() {
             tokio::task::spawn_blocking(move || drop(playback))
                 .await
@@ -170,6 +173,7 @@ impl Session {
     }
     fn invalidate_playback(&mut self) {
         self.playback_cancel.cancel();
+        self.staged_successor = None;
         self.playback_ticket = Uuid::new_v4();
         self.playback_id = None;
         self.restore_pending = false;
@@ -399,6 +403,8 @@ impl Backend {
         let restore_pending = queue.info().current_track_id.is_some();
         let session = Session {
             queue,
+            staged_successor: None,
+            successor_worker: Arc::new(tokio::sync::Semaphore::new(1)),
             playback_id: None,
             playback_ticket: Uuid::nil(),
             playback_cancel: CancellationToken::new(),
@@ -746,7 +752,7 @@ impl Backend {
         track_id: Uuid,
         source_id: Uuid,
     ) -> Result<(), ApiError> {
-        let expected = self.playback_generation(session_id).await?;
+        let expected = self.queue_replacement_fence(session_id).await?;
         let (_, pending) = self
             .replace_queue(session_id, vec![track_id], 0, true, expected)
             .await?;
@@ -1073,6 +1079,7 @@ impl Backend {
                 .play_input_identified_at(metadata, input, position_ms)
                 .map_err(ApiError::from)?,
         );
+        self.stage_successor(session);
         drop(guard);
         if let (Some(service), Some(mut changes)) = (service, cache_playback) {
             let playback_cancel = cancel.clone();
@@ -1127,7 +1134,25 @@ impl Backend {
                     .await;
             });
         }
-        if self.playback_platform.is_some() && track.metadata.artwork.is_some() {
+        self.publish_playback_artwork(
+            session_id,
+            track_id,
+            ticket,
+            cancel,
+            track.metadata.artwork.is_some(),
+        );
+        Ok(())
+    }
+
+    fn publish_playback_artwork(
+        &self,
+        session_id: Uuid,
+        track_id: Uuid,
+        ticket: Uuid,
+        cancel: &CancellationToken,
+        has_artwork: bool,
+    ) {
+        if self.playback_platform.is_some() && has_artwork {
             let backend = self.clone();
             let cancel = cancel.clone();
             tokio::spawn(async move {
@@ -1155,7 +1180,6 @@ impl Backend {
                 }
             });
         }
-        Ok(())
     }
     pub async fn playback_state(
         &self,
@@ -2783,6 +2807,15 @@ fn start_session_service(s: &mut Session, mut context: Context, events: &EventBu
 async fn close_session(mut session: Session) -> Result<(), ApiError> {
     session.checkpoint_playback_progress();
     session.playback_cancel.cancel();
+    session.staged_successor = None;
+    // The session has already been detached from the global mutex. Wait for
+    // speculative cache IO before releasing the profile's process lock.
+    let _successor_idle = session
+        .successor_worker
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?;
     session.jobs.shutdown().await;
     session.close_playback().await?;
     if let Some(service) = session.service.take() {
