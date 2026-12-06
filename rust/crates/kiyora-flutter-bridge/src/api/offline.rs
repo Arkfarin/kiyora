@@ -454,7 +454,7 @@ async fn admit_batch(
                     Ok(source_id) => {
                         let download_id = bulk_download_id(batch_id, track_id);
                         match backend
-                            .service_request(
+                            .service_request_with_expected_context(
                                 session,
                                 VaultRequest::DownloadForOffline {
                                     download_id,
@@ -463,6 +463,7 @@ async fn admit_batch(
                                     pinned: true,
                                 },
                                 &operation.token,
+                                expected,
                             )
                             .await
                         {

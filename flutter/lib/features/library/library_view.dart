@@ -76,6 +76,7 @@ class _DownloadBatch {
   int accepted = 0;
   int rejected = 0;
   int terminal = 0;
+  bool unsafeToRetry = false;
   auth.Operation? operation;
 }
 
@@ -529,6 +530,15 @@ class _LibraryViewState extends State<LibraryView> {
               } else {
                 batch.accepted++;
               }
+            } else if (row.errorCode == 'ProfileChanged') {
+              // The backend cannot attribute a response to the original
+              // binding after a profile/vault transition. Its admission may
+              // already be durable, so retain the ambiguous row without
+              // allowing an accidental retry under a different binding.
+              batch.unsafeToRetry = true;
+              reason =
+                  'Профиль или хранилище изменились. '
+                  'Проверьте список Загрузки перед новой операцией.';
             } else if (!_retryableAdmission(row.errorCode)) {
               batch.remaining.remove(row.trackId);
               batch.rejected++;
@@ -548,6 +558,11 @@ class _LibraryViewState extends State<LibraryView> {
         await operation.cancel();
       }
     } catch (error) {
+      if (batch.collectionProfileId != null &&
+          error is api.BridgeError &&
+          const {'Conflict', 'NoProfile', 'NoVault'}.contains(error.code)) {
+        batch.unsafeToRetry = true;
+      }
       reason = 'Не удалось подтвердить загрузки: ${userErrorMessage(error)}.';
     } finally {
       if (mounted) {
@@ -583,12 +598,13 @@ class _LibraryViewState extends State<LibraryView> {
           if (batch != null && !_bulkBusy)
             Wrap(
               children: [
-                TextButton(
-                  onPressed: _batchCurrent(batch)
-                      ? () => _submitDownloadBatch(batch)
-                      : null,
-                  child: const Text('Повторить оставшиеся загрузки'),
-                ),
+                if (!batch.unsafeToRetry)
+                  TextButton(
+                    onPressed: _batchCurrent(batch)
+                        ? () => _submitDownloadBatch(batch)
+                        : null,
+                    child: const Text('Повторить оставшиеся загрузки'),
+                  ),
                 TextButton(
                   onPressed: () => setState(() {
                     _invalidateDownloadBatch();

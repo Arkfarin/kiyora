@@ -213,6 +213,53 @@ void main() {
     },
   );
 
+  testWidgets('ambiguous profile rebind cannot blindly retry collection', (
+    tester,
+  ) async {
+    final native = _Native();
+    native.select = () async => native.selection(count: 3);
+    native.admit = (ids) async => offline.BatchDownloadResult(
+      rows: [
+        _accepted(ids.first),
+        offline.BatchDownloadRow(trackId: ids[1], errorCode: 'ProfileChanged'),
+      ],
+      accepted: 1,
+    );
+    await _mount(tester, native);
+    await tester.tap(find.text('Скачать всю коллекцию'));
+    await tester.pumpAndSettle();
+    expect(native.batches, hasLength(1));
+    expect(find.textContaining('Ожидают подтверждения: 2'), findsOneWidget);
+    expect(
+      find.textContaining('Профиль или хранилище изменились'),
+      findsOneWidget,
+    );
+    expect(find.text('Повторить оставшиеся загрузки'), findsNothing);
+    expect(find.text('Не повторять'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'collection binding conflict disables repeat until reconciliation',
+    (tester) async {
+      final native = _Native();
+      native.select = () async => native.selection(count: 3);
+      native.admit = (_) async => throw const api.BridgeError(
+        code: 'Conflict',
+        message: 'Vault binding changed',
+        retryable: false,
+      );
+      await _mount(tester, native);
+      await tester.tap(find.text('Скачать всю коллекцию'));
+      await tester.pumpAndSettle();
+      expect(native.batches, hasLength(1));
+      expect(find.textContaining('Ожидают подтверждения: 3'), findsOneWidget);
+      expect(find.text('Повторить оставшиеся загрузки'), findsNothing);
+      expect(find.text('Не повторять'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('profile switch cancels pending whole-collection lookup', (
     tester,
   ) async {

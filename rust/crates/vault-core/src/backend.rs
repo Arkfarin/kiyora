@@ -2599,11 +2599,39 @@ impl Backend {
     pub async fn service_request(
         &self,
         session_id: Uuid,
+        request: VaultRequest,
+        cancel: &CancellationToken,
+    ) -> Result<VaultResponse, ApiError> {
+        self.service_request_with_expected_context(session_id, request, cancel, None)
+            .await
+    }
+
+    /// Optional collection admission fence. Only DownloadForOffline supports
+    /// this contract; other request paths have different ownership rules.
+    /// A captured service is immutable with respect to profile/vault identity.
+    pub async fn service_request_with_expected_context(
+        &self,
+        session_id: Uuid,
         mut request: VaultRequest,
         cancel: &CancellationToken,
+        expected: Option<(Uuid, Uuid)>,
     ) -> Result<VaultResponse, ApiError> {
         if cancel.is_cancelled() {
             return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        if let Some((profile, vault)) = expected {
+            if profile.is_nil()
+                || vault.is_nil()
+                || !matches!(&request, VaultRequest::DownloadForOffline { .. })
+            {
+                return Err(ApiError::new(ErrorCode::InvalidInput));
+            }
+            let guard = self.session.lock().await;
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            check_expected_download_context(s, profile, vault)?;
         }
         // Track mutations may change a cached successor without changing the
         // queue revision. Cancel before handing the request to the service.
@@ -2794,17 +2822,9 @@ impl Backend {
                 .await;
         }
         self.ensure_vault_service(session_id, cancel).await?;
-        let service = {
-            let g = self.session.lock().await;
-            let s = g
-                .as_ref()
-                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-            check_session(s, session_id)?;
-            s.service
-                .clone()
-                .ok_or_else(|| ApiError::diagnostic(ErrorCode::NoVault,
-                    "vault binding exists but its runtime could not be started; inspect authorization and database diagnostics"))?
-        };
+        let service = self
+            .capture_request_service(session_id, expected, cancel)
+            .await?;
         let mut document = None;
         if let VaultRequest::Import { path, op_id, .. }
         | VaultRequest::PreviewImport {
@@ -2845,6 +2865,44 @@ impl Backend {
         }
         result
     }
+    async fn capture_request_service(
+        &self,
+        session_id: Uuid,
+        expected: Option<(Uuid, Uuid)>,
+        cancel: &CancellationToken,
+    ) -> Result<VaultService, ApiError> {
+        let guard = self.session.lock().await;
+        if cancel.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        let s = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(s, session_id)?;
+        if let Some((profile, vault)) = expected {
+            check_expected_download_context(s, profile, vault)?;
+        }
+        let service = s.service.as_ref().ok_or_else(|| ApiError::diagnostic(
+            ErrorCode::NoVault,
+            "vault binding exists but its runtime could not be started; inspect authorization and database diagnostics",
+        ))?;
+        if let Some((profile, vault)) = expected {
+            let context = service.context();
+            if context.session_id != session_id
+                || context.profile_id != profile
+                || context.vault_id != Some(vault)
+                || service.reader().binding().vault_id != vault
+            {
+                return Err(ApiError::diagnostic(
+                    ErrorCode::Conflict,
+                    "collection service context changed",
+                ));
+            }
+        }
+        // Check and clone under the same mutex. No service I/O under this lock.
+        Ok(service.clone())
+    }
+
     pub async fn disconnect(&self, session_id: Uuid) -> Result<(), ApiError> {
         self.close_transport(session_id, false).await
     }
@@ -3175,6 +3233,170 @@ mod session_lock_tests {
     }
 
     #[tokio::test]
+    async fn collection_service_capture_rejects_same_session_rebind_and_profile_switch() {
+        let (_root, backend, initial, _) = fixture().await;
+        let token = CancellationToken::new();
+        let binding_a = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let binding_b = Binding {
+            vault_id: Uuid::new_v4(),
+            ..binding_a
+        };
+        let make_service = |binding: Binding, context: Context, cache| {
+            let server = vault_testkit::FakeServer::new(binding.chat_id, binding.owner_id);
+            VaultService::start_with_cache(
+                SyncEngine::new(
+                    server.client().unwrap(),
+                    Database::memory(binding).unwrap(),
+                    "fixture".into(),
+                ),
+                context,
+                EventBus::default(),
+                cache,
+            )
+        };
+        let old_service = {
+            let mut guard = backend.session.lock().await;
+            let session = guard.as_mut().unwrap();
+            session.context.vault_id = Some(binding_a.vault_id);
+            session.config.binding = Some(binding_a);
+            let service = make_service(binding_a, session.context.clone(), session.cache.clone());
+            session.service = Some(service.clone());
+            service
+        };
+        let preflight = backend
+            .session_info(initial.session_id)
+            .await
+            .unwrap()
+            .context;
+        let expected = Some((preflight.profile_id, binding_a.vault_id));
+        backend
+            .ensure_vault_service(initial.session_id, &token)
+            .await
+            .unwrap();
+        // Deterministically interpose the rebind between the successful
+        // preflight/ensure and the exact capture used by service_request.
+        let new_service = {
+            let mut guard = backend.session.lock().await;
+            let session = guard.as_mut().unwrap();
+            session.context.vault_id = Some(binding_b.vault_id);
+            session.config.binding = Some(binding_b);
+            let service = make_service(binding_b, session.context.clone(), session.cache.clone());
+            session.service = Some(service.clone());
+            service
+        };
+        assert!(
+            matches!(backend.capture_request_service(initial.session_id, expected, &token).await,
+            Err(e) if e.code == ErrorCode::Conflict)
+        );
+        let request = || VaultRequest::DownloadForOffline {
+            download_id: Uuid::new_v4(),
+            track_id: Uuid::new_v4(),
+            source_id: Uuid::new_v4(),
+            pinned: true,
+        };
+        assert!(
+            matches!(backend.service_request_with_expected_context(initial.session_id, request(), &token, expected).await,
+            Err(e) if e.code == ErrorCode::Conflict)
+        );
+        // Legacy clone still works, and the matching guarded clone uses the
+        // new immutable service identity. No wrong-context job was admitted.
+        let current = Some((initial.profile_id, binding_b.vault_id));
+        for fence in [None, current] {
+            let captured = backend
+                .capture_request_service(initial.session_id, fence, &token)
+                .await
+                .unwrap();
+            assert_eq!(captured.context().vault_id, Some(binding_b.vault_id));
+        }
+        assert!(new_service.downloads().unwrap().is_empty());
+        assert!(old_service.downloads().unwrap().is_empty());
+        // Even inconsistent session/service publication fails closed.
+        {
+            let mut guard = backend.session.lock().await;
+            guard.as_mut().unwrap().service = Some(old_service.clone());
+        }
+        assert!(
+            matches!(backend.capture_request_service(initial.session_id, current, &token).await,
+            Err(e) if e.code == ErrorCode::Conflict)
+        );
+        {
+            let mut guard = backend.session.lock().await;
+            guard.as_mut().unwrap().service = Some(new_service.clone());
+        }
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        for fence in [None, current] {
+            assert!(
+                matches!(backend.service_request_with_expected_context(initial.session_id, request(), &cancelled, fence).await,
+                Err(e) if e.code == ErrorCode::Cancelled)
+            );
+        }
+        assert!(
+            matches!(backend.service_request_with_expected_context(initial.session_id, VaultRequest::GetCacheStats, &token, current).await,
+            Err(e) if e.code == ErrorCode::InvalidInput)
+        );
+        assert!(matches!(
+            backend
+                .service_request(initial.session_id, VaultRequest::GetCacheStats, &token)
+                .await,
+            Ok(VaultResponse::CacheStats(_))
+        ));
+        old_service.shutdown().await.unwrap();
+        // A matching context and the legacy request both still admit durable
+        // jobs against the selected service. Cancel through the old API.
+        let mut admitted = Vec::new();
+        for fence in [current, None] {
+            let result = if fence.is_some() {
+                backend
+                    .service_request_with_expected_context(
+                        initial.session_id,
+                        request(),
+                        &token,
+                        fence,
+                    )
+                    .await
+            } else {
+                backend
+                    .service_request(initial.session_id, request(), &token)
+                    .await
+            }
+            .unwrap();
+            let VaultResponse::Download(info) = result else {
+                panic!("expected admission receipt")
+            };
+            assert_eq!(info.state, crate::DownloadState::Queued);
+            admitted.push(info.download_id);
+        }
+        assert_eq!(new_service.downloads().unwrap().len(), 2);
+        for &download_id in &admitted {
+            assert!(matches!(
+                backend.service_request(initial.session_id, VaultRequest::CancelDownload { download_id }, &token).await.unwrap(),
+                VaultResponse::Download(info) if info.download_id == download_id && info.state == crate::DownloadState::Cancelled
+            ));
+        }
+        assert!(old_service.downloads().unwrap().is_empty());
+        let other = backend.create_profile("Other".into()).unwrap();
+        backend.switch_profile(other.profile_id).await.unwrap();
+        assert!(
+            matches!(backend.capture_request_service(initial.session_id, current, &token).await,
+            Err(e) if e.code == ErrorCode::Conflict)
+        );
+        let retained = new_service.downloads().unwrap();
+        assert_eq!(retained.len(), 2);
+        assert!(
+            retained
+                .iter()
+                .all(|info| admitted.contains(&info.download_id)
+                    && info.state == crate::DownloadState::Cancelled)
+        );
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_worker_does_not_hold_session_lock_and_pins_profile_after_caller_drop() {
         let (_root, backend, context, tracks) = fixture().await;
         let (entered, started) = tokio::sync::oneshot::channel();
@@ -3372,6 +3594,24 @@ mod listening_writer_tests {
         assert_eq!(history[0].last_playback_id, second.playback_id);
     }
 }
+fn check_expected_download_context(
+    session: &Session,
+    profile: Uuid,
+    vault: Uuid,
+) -> Result<(), ApiError> {
+    if session.context.profile_id != profile
+        || session.context.vault_id != Some(vault)
+        || session.config.binding.map(|binding| binding.vault_id) != Some(vault)
+    {
+        Err(ApiError::diagnostic(
+            ErrorCode::Conflict,
+            "collection profile or vault changed",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn check_session(session: &Session, expected: Uuid) -> Result<(), ApiError> {
     if session.context.session_id != expected || session.transport_closing {
         Err(ApiError::new(ErrorCode::Conflict))
