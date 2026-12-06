@@ -1,4 +1,4 @@
-// Opt-in host-rendered visual QA, not an Android emulator/device test.
+// Opt-in host-rendered visual QA, not a device or native desktop screenshot.
 // From flutter/: KIYORA_VISUAL_QA=1 flutter test test/android_visual_qa_test.dart
 // Optional KIYORA_QA_FONT=/path/to/regular.ttf (Cyrillic-capable).
 import 'dart:io';
@@ -184,6 +184,16 @@ class _Fixture extends EmptyLibrary {
   );
 
   @override
+  Future<List<bool>> crateApiEditsFavoriteMembership({
+    required String sessionId,
+    required String setName,
+    required List<String> trackIds,
+  }) async {
+    final favorites = tracks.skip(2).take(3).map((track) => track.id).toSet();
+    return trackIds.map(favorites.contains).toList();
+  }
+
+  @override
   Future<content.Artwork?> crateApiContentArtwork({
     required String sessionId,
     required String trackId,
@@ -337,7 +347,11 @@ void main() {
         ),
       ),
     );
-    Future<void> capture(String name) async {
+    Future<void> capture(
+      String name, {
+      Directory? directory,
+      double pixelRatio = 2,
+    }) async {
       await tester.pumpAndSettle();
       // Real decoder work can outlive fake-async widget frames.
       await tester.runAsync(() async {
@@ -349,12 +363,30 @@ void main() {
         final render =
             boundary.currentContext!.findRenderObject()!
                 as RenderRepaintBoundary;
-        final image = await render.toImage(pixelRatio: 2);
+        final image = await render.toImage(pixelRatio: pixelRatio);
         final data = await image.toByteData(format: ui.ImageByteFormat.png);
-        File('${out.path}/$name.png')
+        File('${(directory ?? out).path}/$name.png')
             .writeAsBytesSync(data!.buffer.asUint8List());
         image.dispose();
       });
+    }
+
+    // Capture the same deterministic data at phone and tablet viewports.
+    // A local widget render has no system chrome and is labelled accordingly.
+    Future<void> captureMatrix(String name) async {
+      final original = tester.view.physicalSize;
+      const sizes = <(String, Size)>[
+        ('360x800', Size(360, 800)),
+        ('393x873', Size(393, 873)),
+        ('412x915', Size(412, 915)),
+        ('tablet-800x1280', Size(800, 1280)),
+      ];
+      for (final (label, viewport) in sizes) {
+        tester.view.physicalSize = viewport;
+        await capture('$name-$label');
+      }
+      tester.view.physicalSize = original;
+      await tester.pumpAndSettle();
     }
 
     Finder tab(String name) => find.descendant(
@@ -362,6 +394,7 @@ void main() {
       matching: find.text(name),
     );
     await capture('01-home');
+    await captureMatrix('01-home');
     expect(find.text('Ваши плейлисты'), findsOneWidget);
     await tester.tap(tab('Поиск'));
     await tester.pumpAndSettle();
@@ -372,16 +405,19 @@ void main() {
     expect(find.text('Neon Skyline'), findsOneWidget);
     expect(find.text('Тихие улицы'), findsNothing);
     await capture('02-search');
+    await captureMatrix('02-search');
     await tester.tap(tab('Медиатека'));
     await tester.pumpAndSettle();
     expect(find.text('Ночной город'), findsWidgets);
     await capture('03-library');
+    await captureMatrix('03-library');
     await tester.tap(find.byTooltip('Сменить профиль или выйти'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Настройки'));
     await tester.pumpAndSettle();
     expect(find.text('Основной'), findsOneWidget);
     await capture('04-settings');
+    await captureMatrix('04-settings');
     await tester.drag(find.byType(ListView).first, const Offset(0, -550));
     await tester.pumpAndSettle();
     expect(find.text('Хранилище и загрузки'), findsOneWidget);
@@ -395,9 +431,50 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(FullscreenPlayer), findsOneWidget);
     await capture('06-player');
+    await captureMatrix('06-player');
     await tester.pumpWidget(const SizedBox.shrink());
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    tester.view.padding = const FakeViewPadding();
+    tester.view.viewPadding = const FakeViewPadding();
+    final desktopOut = Directory('../qa-results/linux-ui')
+      ..createSync(recursive: true);
+    tester.view.physicalSize = const Size(1280, 720);
+    await tester.pumpWidget(
+      RepaintBoundary(
+        key: boundary,
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: theme,
+          home: MusicShell(
+            backend: backend,
+            themeMode: ThemeMode.dark,
+            onThemeChanged: (_) {},
+          ),
+        ),
+      ),
+    );
+    const desktopSizes = <(String, Size)>[
+      ('900x620', Size(900, 620)),
+      ('1280x720', Size(1280, 720)),
+      ('1440x900', Size(1440, 900)),
+      ('1920x1080', Size(1920, 1080)),
+    ];
+    for (final (name, viewport) in desktopSizes) {
+      tester.view.physicalSize = viewport;
+      await capture('01-home-$name', directory: desktopOut, pixelRatio: 1);
+    }
+    tester.view.physicalSize = const Size(1280, 720);
+    await tester.tap(find.byTooltip('Очередь'));
+    await capture('02-queue-1280x720', directory: desktopOut, pixelRatio: 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    File('${desktopOut.path}/render-info.txt').writeAsStringSync(
+      'Host widget render, Linux target override, mock Telegram media session. '
+      '1x PNG 900x620 / 1280x720 / 1440x900 / 1920x1080. '
+      'No real GTK window/compositor, Spotify binary, screen capture, or network.\n',
+    );
     File('${out.path}/render-info.txt').writeAsStringSync(
-      'Flutter host widget render; Android target override; 390x844 logical px, '
+      'Flutter host widget render; Android target override; 390x844 main viewport '
+      'plus 360x800, 393x873, 412x915 and 800x1280 matrix, '
       '2x PNG capture, 24px simulated top/bottom safe areas; dark theme.\n'
       'Explicit mock profile, library, playback and synthetic covers; no device, '
       'emulator, Telegram or actual audio. Font: ${fontAvailable ? font.path : "test default (font unavailable)"}.\n'
