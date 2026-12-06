@@ -55,8 +55,35 @@ struct Inner {
     root: PathBuf,
     quota: u64,
     index: Index,
+    quota_recovery_required: bool,
     leases: BTreeMap<Uuid, usize>,
     partial_leases: BTreeMap<String, u64>,
+}
+const QUOTA_JOURNAL: &str = "quota-undo.v1.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaUndo {
+    schema: u32,
+    old_config: Vec<u8>,
+    old_index: Index,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaStage {
+    JournalBeforeRename,
+    JournalAfterRename,
+    ConfigBeforeRename,
+    ConfigAfterRename,
+    IndexBeforeRename,
+    IndexAfterRename,
+    BeforeCommit,
+    AfterCommitUnlink,
+    AfterCommitSync,
+    RollbackConfigBeforeRename,
+    RollbackConfigAfterRename,
+    RollbackIndexBeforeRename,
+    RollbackIndexAfterRename,
 }
 type SharedRangeRegistry = Mutex<BTreeMap<(String, i32, i64), Weak<crate::stream::SharedRanges>>>;
 #[derive(Clone)]
@@ -81,6 +108,132 @@ impl CacheQuotaPlan<'_> {
     /// fails before rename, all victims remain indexed and on disk.
     pub fn commit(self) -> Result<(), MediaError> {
         self.commit_with(persist)
+    }
+
+    /// Atomically update the profile's quota and cache index using a durable
+    /// undo record. The caller holds the exclusive profile lease and the
+    /// configuration writer lock; this plan holds the cache mutation lock.
+    pub fn commit_profile(self, config_path: &Path, next_config: &[u8]) -> Result<(), MediaError> {
+        self.commit_profile_with(config_path, next_config, |_| Ok(()))
+    }
+
+    fn commit_profile_with(
+        mut self,
+        config_path: &Path,
+        next_config: &[u8],
+        mut hook: impl FnMut(QuotaStage) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        let root = self.state.root.clone();
+        let journal = root.join(QUOTA_JOURNAL);
+        ensure_no_quota_journal(&root)?;
+        // A newly created cache directory must itself survive a crash before
+        // it can host the durable undo record for the profile config.
+        sync_directory(root.parent().ok_or(MediaError::CacheIndex)?)?;
+        let old_config = read_regular(config_path, 16 * 1024)?;
+        if next_config.len() > 16 * 1024 {
+            return Err(MediaError::CacheIndex);
+        }
+        let undo = QuotaUndo {
+            schema: 1,
+            old_config,
+            old_index: self.state.index.clone(),
+        };
+        let undo_bytes = serde_json::to_vec(&undo).map_err(|_| MediaError::CacheIndex)?;
+        let next_index = serde_json::to_vec(&self.index).map_err(|_| MediaError::CacheIndex)?;
+        if undo_bytes.len() > 5 * 1024 * 1024 || next_index.len() > 4 * 1024 * 1024 {
+            return Err(MediaError::CacheIndex);
+        }
+        // The undo record, two publications and one rollback staging file
+        // may temporarily coexist. Require that budget before any rename;
+        // do not rely on evicting media to make room for the transaction.
+        // Filesystem free space remains inherently advisory under concurrent
+        // unrelated writers, so all later failures still follow undo recovery.
+        let old_index_bytes =
+            serde_json::to_vec(&undo.old_index).map_err(|_| MediaError::CacheIndex)?;
+        let transaction_space = (undo_bytes.len() as u64)
+            .checked_add(next_config.len() as u64)
+            .and_then(|sum| sum.checked_add(next_index.len() as u64))
+            .and_then(|sum| {
+                sum.checked_add((undo.old_config.len() as u64).max(old_index_bytes.len() as u64))
+            })
+            .and_then(|sum| sum.checked_add(64 * 1024))
+            .ok_or(MediaError::CacheIndex)?;
+        if fs2::available_space(&root)? < transaction_space {
+            return Err(MediaError::CacheFull);
+        }
+        // No write to either live file is allowed until the undo record is
+        // durable. A failed rollback must prevent later cache operations
+        // from invalidating the old index before startup can restore it.
+        let result = (|| {
+            write_quota_file(
+                &journal,
+                &undo_bytes,
+                QuotaStage::JournalBeforeRename,
+                QuotaStage::JournalAfterRename,
+                &mut hook,
+            )?;
+            write_quota_file(
+                config_path,
+                next_config,
+                QuotaStage::ConfigBeforeRename,
+                QuotaStage::ConfigAfterRename,
+                &mut hook,
+            )?;
+            write_quota_file(
+                &root.join("index.json"),
+                &next_index,
+                QuotaStage::IndexBeforeRename,
+                QuotaStage::IndexAfterRename,
+                &mut hook,
+            )?;
+            hook(QuotaStage::BeforeCommit)?;
+            fs::remove_file(&journal)?;
+            Ok::<_, MediaError>(())
+        })();
+        if let Err(error) = result {
+            // The journal might not exist if its initial rename failed. In
+            // that case neither live file was touched. Otherwise undo both
+            // writes before clearing the journal, even after a rename error.
+            let recovered = match fs::symlink_metadata(&journal) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => restore_quota(&root, config_path, &undo, &mut hook),
+                Err(e) => Err(e.into()),
+            };
+            if let Err(rollback) = recovered {
+                self.state.quota_recovery_required = true;
+                tracing::error!(
+                    ?rollback,
+                    "quota rollback incomplete; cache requires profile reopen"
+                );
+            }
+            return Err(error);
+        }
+        // Both new files are already durable. After unlink, an error syncing
+        // the journal directory is an ambiguous commit, NOT a failed quota
+        // change. Report success but retain every victim and freeze further
+        // cache operations until reopen resolves the durable journal state.
+        self.state.index = self.index;
+        self.state.quota = self.quota;
+        if let Err(error) = hook(QuotaStage::AfterCommitUnlink).and_then(|_| sync_directory(&root))
+        {
+            self.state.quota_recovery_required = true;
+            tracing::error!(
+                ?error,
+                "quota committed but journal unlink durability uncertain; cache requires profile reopen"
+            );
+            return Ok(());
+        }
+        if let Err(error) = hook(QuotaStage::AfterCommitSync) {
+            tracing::warn!(
+                ?error,
+                "quota committed; deferring victim cleanup until reopen"
+            );
+            return Ok(());
+        }
+        for id in &self.victims {
+            let _ = remove_if_regular_or_missing(&cache_path(&root, *id));
+        }
+        Ok(())
     }
 
     fn commit_with(
@@ -153,7 +306,7 @@ impl PartialDownloadLease {
             .insert_inner(self.key.clone(), &self.path, expected_sha256, pinned, true)
     }
     pub fn discard(self) -> Result<(), MediaError> {
-        let state = self.cache.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.cache.lock_ready()?;
         cleanup_partial_files(&state.root, &self.key)
     }
 }
@@ -179,6 +332,50 @@ impl Drop for CacheLease {
 }
 
 impl CacheManager {
+    fn lock_ready(&self) -> Result<MutexGuard<'_, Inner>, MediaError> {
+        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        if state.quota_recovery_required {
+            return Err(MediaError::CacheBusy);
+        }
+        Ok(state)
+    }
+
+    /// Refuse config writes while a quota undo record exists. Syncing the
+    /// cache directory also resolves a previous ambiguous journal unlink
+    /// before unrelated profile configuration is allowed to change.
+    pub fn ensure_profile_quota_clean(root: &Path) -> Result<(), MediaError> {
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err(MediaError::CacheIndex),
+            Err(e) => return Err(e.into()),
+        }
+        ensure_no_quota_journal(root)?;
+        sync_directory(root)
+    }
+
+    /// Run under the exclusive profile lease BEFORE loading configuration or
+    /// opening/reconciling the cache. A surviving undo record always wins.
+    pub fn recover_profile_quota(root: &Path, config_path: &Path) -> Result<(), MediaError> {
+        match fs::symlink_metadata(root) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Err(MediaError::CacheIndex),
+            Err(e) => return Err(e.into()),
+        }
+        let path = root.join(QUOTA_JOURNAL);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return sync_directory(root),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let undo: QuotaUndo = serde_json::from_slice(&read_regular(&path, 5 * 1024 * 1024)?)
+            .map_err(|_| MediaError::CacheIndex)?;
+        if undo.schema != 1 || undo.old_index.schema != 1 || undo.old_config.len() > 16 * 1024 {
+            return Err(MediaError::CacheIndex);
+        }
+        restore_quota(root, config_path, &undo, &mut |_| Ok(()))
+    }
     /// Open one manager per locked profile and share it through `Clone`.
     /// Reconciles local files left by an interrupted publication before use.
     pub fn open(root: impl AsRef<Path>, quota: u64) -> Result<Self, MediaError> {
@@ -198,6 +395,8 @@ impl CacheManager {
             return Err(MediaError::CacheIndex);
         }
         let root = root.as_ref().canonicalize()?;
+        ensure_no_quota_journal(&root)?;
+        sync_directory(&root)?;
         let index_path = root.join("index.json");
         let index = if index_path.exists() {
             if fs::symlink_metadata(&index_path)?.file_type().is_symlink()
@@ -222,6 +421,7 @@ impl CacheManager {
                 root,
                 quota,
                 index,
+                quota_recovery_required: false,
                 leases: BTreeMap::new(),
                 partial_leases: BTreeMap::new(),
             })),
@@ -246,14 +446,14 @@ impl CacheManager {
         Ok(ranges)
     }
     pub fn entries(&self) -> Result<Vec<CacheEntry>, MediaError> {
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         Ok(state.index.entries.values().cloned().collect())
     }
     /// Snapshot complete published files without acquiring playback leases or
     /// modifying LRU access timestamps. Integrity is checked on publication,
     /// reconciliation and playback; reject missing/truncated files here too.
     pub fn complete_keys(&self) -> Result<Vec<String>, MediaError> {
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         Ok(state
             .index
             .entries
@@ -275,7 +475,7 @@ impl CacheManager {
         if bytes == 0 {
             return Err(MediaError::CacheFull);
         }
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         let mut index = state.index.clone();
         let mut used =
             index
@@ -315,7 +515,7 @@ impl CacheManager {
         })
     }
     /// Shrinking evicts only unused, unpinned complete files. For profile
-    /// updates use prepare_quota(), save the profile, then commit the plan.
+    /// updates use prepare_quota() followed by commit_profile().
     pub fn set_quota(&self, bytes: u64) -> Result<CacheStats, MediaError> {
         let plan = self.prepare_quota(bytes)?;
         let stats = plan.stats()?;
@@ -323,7 +523,7 @@ impl CacheManager {
         Ok(stats)
     }
     pub fn stats(&self) -> Result<CacheStats, MediaError> {
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         stats_for(&state, &state.index, state.quota)
     }
 }
@@ -386,12 +586,12 @@ impl CacheManager {
         {
             return Err(MediaError::Range);
         }
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let name = hex::encode(Sha256::digest(key.as_bytes()));
         if state.partial_leases.contains_key(&name) {
             return Err(MediaError::CacheBusy);
         }
-        reserve_capacity(&mut state, size_bytes, &name)?;
+        reserve_capacity(&mut state, size_bytes, &name, key)?;
         let data_path = state.root.join(format!("partial-{name}.data"));
         let metadata_path = state.root.join(format!("partial-{name}.json"));
         let expected = PartialDownload {
@@ -459,7 +659,7 @@ impl CacheManager {
         if key.is_empty() || key.len() > 128 {
             return Err(MediaError::Range);
         }
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         let name = hex::encode(Sha256::digest(key.as_bytes()));
         let data_path = state.root.join(format!("partial-{name}.data"));
         let metadata_path = state.root.join(format!("partial-{name}.json"));
@@ -504,7 +704,7 @@ impl CacheManager {
         if key.is_empty() || key.len() > 128 {
             return Err(MediaError::Range);
         }
-        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let state = self.lock_ready()?;
         let name = hex::encode(Sha256::digest(key.as_bytes()));
         if state.partial_leases.contains_key(&name) {
             return Err(MediaError::CacheBusy);
@@ -544,7 +744,7 @@ impl CacheManager {
             return Err(MediaError::CacheIndex);
         }
         let size = source_meta.len();
-        let mut lock = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut lock = self.lock_ready()?;
         let partial_name = hex::encode(Sha256::digest(key.as_bytes()));
         if lock.partial_leases.contains_key(&partial_name) && !owns_partial {
             return Err(MediaError::CacheBusy);
@@ -706,7 +906,7 @@ impl CacheManager {
         // Reserve a reader lease before hashing, so a long integrity check
         // neither blocks the cache index nor races managed eviction.
         let mut lease = {
-            let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+            let mut state = self.lock_ready()?;
             let Some(entry) = state.index.entries.get(key).cloned() else {
                 return Ok(None);
             };
@@ -732,7 +932,7 @@ impl CacheManager {
             }
             Err(error) => return Err(error),
         }
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let partial_name = hex::encode(Sha256::digest(key.as_bytes()));
         if !state.partial_leases.contains_key(&partial_name) {
             cleanup_partial_files(&state.root, key)?;
@@ -748,7 +948,7 @@ impl CacheManager {
         Ok(Some(lease))
     }
     pub fn pin(&self, key: &str, pinned: bool) -> Result<(), MediaError> {
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let entry = state
             .index
             .entries
@@ -766,7 +966,7 @@ impl CacheManager {
     /// Explicitly remove one local copy, including a pinned one. A decoder or
     /// downloader lease always wins over the user's cleanup request.
     pub fn remove_local(&self, key: &str) -> Result<u64, MediaError> {
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let partial = hex::encode(Sha256::digest(key.as_bytes()));
         if state.partial_leases.contains_key(&partial) {
             return Err(MediaError::CacheBusy);
@@ -798,7 +998,7 @@ impl CacheManager {
         Ok(bytes)
     }
     pub fn clear_unpinned(&self) -> Result<u64, MediaError> {
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let ids = state
             .index
             .entries
@@ -833,24 +1033,50 @@ impl CacheManager {
         Ok(removed)
     }
     fn reconcile(&self) -> Result<(), MediaError> {
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut state = self.lock_ready()?;
         let entries = state.index.entries.values().cloned().collect::<Vec<_>>();
+        let mut invalid_unpinned = Vec::new();
         for entry in entries {
             if entry.key.is_empty() || entry.file_id.is_nil() || !valid_digest(&entry.sha256) {
                 return Err(MediaError::CacheIndex);
             }
             let path = cache_path(&state.root, entry.file_id);
-            if fs::symlink_metadata(&path).is_err() {
+            let invalid = match fs::symlink_metadata(&path) {
+                Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
+                    // A linked or non-regular cache object is a structural
+                    // error; never follow it or treat it as a repairable miss.
+                    return Err(MediaError::CacheIndex);
+                }
+                Ok(_) => match verify_file(&path, entry.size_bytes, &entry.sha256) {
+                    Ok(()) => false,
+                    Err(MediaError::CacheIndex) => true,
+                    Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        true
+                    }
+                    Err(error) => return Err(error),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error.into()),
+            };
+            if invalid && !entry.pinned {
+                // Unpinned corrupt/missing media is a cache miss. Publish its
+                // removal in the index before deleting a possibly corrupt
+                // regular file; a failed index write keeps the old bytes.
                 state.index.entries.remove(&entry.key);
-                continue;
+                invalid_unpinned.push(entry.file_id);
             }
-            verify_file(&path, entry.size_bytes, &entry.sha256)?;
+            // Preserve a pinned entry even when its bytes are gone or corrupt.
+            // acquire_for_playback() treats it as a miss, and a verified
+            // download can replace it while inheriting the user's pin.
         }
         let known: std::collections::BTreeSet<_> = state
             .index
             .entries
             .values()
             .map(|entry| entry.file_id)
+            // Corrupt unpinned files are removed only after their index
+            // deletion becomes durable. Keep them out of orphan cleanup.
+            .chain(invalid_unpinned.iter().copied())
             .collect();
         for entry in fs::read_dir(&state.root)? {
             let entry = entry?;
@@ -871,7 +1097,11 @@ impl CacheManager {
                 remove_if_regular_or_missing(&state.root.join(format!("partial-{name}.json")))?;
             }
         }
-        persist(&state)
+        persist(&state)?;
+        for id in invalid_unpinned {
+            remove_if_regular_or_missing(&cache_path(&state.root, id))?;
+        }
+        Ok(())
     }
 }
 /// Only filenames owned by the partial-download format participate. Unknown
@@ -916,7 +1146,12 @@ fn partial_charge(state: &Inner, excluding: Option<&str>) -> Result<u64, MediaEr
 }
 /// Reserve the full future download size. Only unpinned, unused complete files
 /// are LRU eviction candidates; paused partial downloads remain until cleared.
-fn reserve_capacity(state: &mut Inner, needed: u64, partial_name: &str) -> Result<(), MediaError> {
+fn reserve_capacity(
+    state: &mut Inner,
+    needed: u64,
+    partial_name: &str,
+    replacement_key: &str,
+) -> Result<(), MediaError> {
     let mut used = state.index.entries.values().try_fold(
         partial_charge(state, Some(partial_name))?,
         |sum, entry| {
@@ -924,6 +1159,35 @@ fn reserve_capacity(state: &mut Inner, needed: u64, partial_name: &str) -> Resul
                 .ok_or(MediaError::CacheIndex)
         },
     )?;
+    if let Some(old) = state.index.entries.get(replacement_key) {
+        let path = cache_path(&state.root, old.file_id);
+        let invalid = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+            Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                return Err(MediaError::CacheIndex);
+            }
+            Ok(_) => match verify_file(&path, old.size_bytes, &old.sha256) {
+                Ok(()) => false,
+                Err(MediaError::CacheIndex) => true,
+                Err(MediaError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error),
+            },
+        };
+        if invalid {
+            if state.leases.get(&old.file_id).copied().unwrap_or(0) > 0 {
+                // The active reader still owns this path. Refuse the repair
+                // before fetching network bytes that could never be published.
+                return Err(MediaError::CacheBusy);
+            }
+            // The broken copy has no usable bytes to reserve. Keep its
+            // persisted entry and pin intent until verified replacement, but
+            // charge only the replacement so a full pinned cache can repair.
+            used = used
+                .checked_sub(old.size_bytes)
+                .ok_or(MediaError::CacheIndex)?;
+        }
+    }
     let mut candidate = state.index.clone();
     let mut evictions = candidate
         .entries
@@ -1023,6 +1287,78 @@ fn persist(state: &Inner) -> Result<(), MediaError> {
     File::open(&state.root)?.sync_all()?;
     Ok(())
 }
+
+fn sync_directory(path: &Path) -> Result<(), MediaError> {
+    #[cfg(unix)]
+    File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn ensure_no_quota_journal(root: &Path) -> Result<(), MediaError> {
+    match fs::symlink_metadata(root.join(QUOTA_JOURNAL)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err(MediaError::CacheBusy),
+    }
+}
+
+fn read_regular(path: &Path, max: u64) -> Result<Vec<u8>, MediaError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > max {
+        return Err(MediaError::CacheIndex);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(MediaError::CacheIndex);
+    }
+    Ok(bytes)
+}
+
+fn write_quota_file(
+    path: &Path,
+    bytes: &[u8],
+    before: QuotaStage,
+    after: QuotaStage,
+    hook: &mut impl FnMut(QuotaStage) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let parent = path.parent().ok_or(MediaError::CacheIndex)?;
+    let mut temp = staging_file(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    hook(before)?;
+    temp.persist(path).map_err(|e| MediaError::Io(e.error))?;
+    hook(after)?;
+    sync_directory(parent)
+}
+
+fn restore_quota(
+    root: &Path,
+    config_path: &Path,
+    undo: &QuotaUndo,
+    hook: &mut impl FnMut(QuotaStage) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let old_index = serde_json::to_vec(&undo.old_index).map_err(|_| MediaError::CacheIndex)?;
+    write_quota_file(
+        config_path,
+        &undo.old_config,
+        QuotaStage::RollbackConfigBeforeRename,
+        QuotaStage::RollbackConfigAfterRename,
+        hook,
+    )?;
+    write_quota_file(
+        &root.join("index.json"),
+        &old_index,
+        QuotaStage::RollbackIndexBeforeRename,
+        QuotaStage::RollbackIndexAfterRename,
+        hook,
+    )?;
+    fs::remove_file(root.join(QUOTA_JOURNAL))?;
+    sync_directory(root)
+}
+
 fn staging_file(root: &Path) -> Result<tempfile::NamedTempFile, std::io::Error> {
     tempfile::Builder::new()
         .prefix(".kiyora-cache-")
@@ -1033,6 +1369,239 @@ fn staging_file(root: &Path) -> Result<tempfile::NamedTempFile, std::io::Error> 
 #[allow(clippy::unwrap_used)]
 mod quota_index_fault_tests {
     use super::*;
+
+    fn quota_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        CacheManager,
+        Vec<CacheEntry>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let config = dir.path().join("backend.json");
+        fs::write(&config, b"old-config").unwrap();
+        let cache = CacheManager::open(&root, 160).unwrap();
+        for (key, pinned) in [("pinned", true), ("leased", false), ("victim", false)] {
+            let source = dir.path().join(format!("{key}.source"));
+            let bytes = vec![key.as_bytes()[0]; 40];
+            fs::write(&source, &bytes).unwrap();
+            drop(
+                cache
+                    .insert(
+                        key.to_owned(),
+                        &source,
+                        &hex::encode(Sha256::digest(&bytes)),
+                        pinned,
+                    )
+                    .unwrap(),
+            );
+        }
+        let entries = cache.entries().unwrap();
+        (dir, root, config, cache, entries)
+    }
+
+    fn injected() -> MediaError {
+        MediaError::Io(std::io::Error::other("injected quota fault"))
+    }
+
+    #[test]
+    fn profile_quota_faults_roll_back_both_files_before_returning_error() {
+        for failure in [
+            QuotaStage::JournalBeforeRename,
+            QuotaStage::JournalAfterRename,
+            QuotaStage::ConfigBeforeRename,
+            QuotaStage::ConfigAfterRename,
+            QuotaStage::IndexBeforeRename,
+            QuotaStage::IndexAfterRename,
+            QuotaStage::BeforeCommit,
+        ] {
+            let (_dir, root, config, cache, entries) = quota_fixture();
+            let lease = cache.acquire("leased").unwrap().unwrap();
+            let before = cache.entries().unwrap();
+            assert!(matches!(
+                cache.prepare_quota(40),
+                Err(MediaError::CacheFull)
+            ));
+            let result = cache.prepare_quota(80).unwrap().commit_profile_with(
+                &config,
+                b"new-config",
+                |stage| {
+                    if stage == failure {
+                        Err(injected())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_err(), "{failure:?}");
+            assert_eq!(fs::read(&config).unwrap(), b"old-config");
+            assert_eq!(cache.entries().unwrap(), before);
+            assert_eq!(cache.stats().unwrap().quota_bytes, 160);
+            assert!(!root.join(QUOTA_JOURNAL).exists());
+            for entry in &entries {
+                assert!(cache_path(&root, entry.file_id).exists());
+            }
+            drop(lease);
+            drop(cache);
+            CacheManager::recover_profile_quota(&root, &config).unwrap();
+            assert_eq!(
+                CacheManager::open(&root, 160).unwrap().entries().unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn failed_rollback_freezes_live_cache_and_recovery_is_retryable() {
+        for failure in [
+            QuotaStage::RollbackConfigBeforeRename,
+            QuotaStage::RollbackConfigAfterRename,
+            QuotaStage::RollbackIndexBeforeRename,
+            QuotaStage::RollbackIndexAfterRename,
+        ] {
+            let (_dir, root, config, cache, entries) = quota_fixture();
+            let lease = cache.acquire("leased").unwrap().unwrap();
+            let before = cache.entries().unwrap();
+            let result = cache.prepare_quota(80).unwrap().commit_profile_with(
+                &config,
+                b"new-config",
+                |stage| {
+                    if stage == QuotaStage::IndexAfterRename || stage == failure {
+                        Err(injected())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_err());
+            assert!(root.join(QUOTA_JOURNAL).exists());
+            assert!(matches!(
+                cache.prepare_quota(40),
+                Err(MediaError::CacheBusy)
+            ));
+            assert!(matches!(cache.clear_unpinned(), Err(MediaError::CacheBusy)));
+            assert!(matches!(
+                cache.pin("victim", true),
+                Err(MediaError::CacheBusy)
+            ));
+            assert!(matches!(
+                CacheManager::ensure_profile_quota_clean(&root),
+                Err(MediaError::CacheBusy)
+            ));
+            assert!(matches!(
+                CacheManager::open(&root, 80),
+                Err(MediaError::CacheBusy)
+            ));
+            for entry in &entries {
+                assert!(cache_path(&root, entry.file_id).exists());
+            }
+            drop(lease);
+            drop(cache);
+            // Simulate a second failed recovery, then retry normally.
+            let undo: QuotaUndo =
+                serde_json::from_slice(&fs::read(root.join(QUOTA_JOURNAL)).unwrap()).unwrap();
+            assert!(
+                restore_quota(&root, &config, &undo, &mut |stage| if stage == failure {
+                    Err(injected())
+                } else {
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert!(root.join(QUOTA_JOURNAL).exists());
+            CacheManager::recover_profile_quota(&root, &config).unwrap();
+            assert_eq!(fs::read(&config).unwrap(), b"old-config");
+            assert_eq!(
+                CacheManager::open(&root, 160).unwrap().entries().unwrap(),
+                before
+            );
+        }
+    }
+
+    #[test]
+    fn profile_quota_interrupted_at_each_stage_recovers_before_reconcile() {
+        for interrupted in [
+            QuotaStage::JournalBeforeRename,
+            QuotaStage::JournalAfterRename,
+            QuotaStage::ConfigBeforeRename,
+            QuotaStage::ConfigAfterRename,
+            QuotaStage::IndexBeforeRename,
+            QuotaStage::IndexAfterRename,
+            QuotaStage::BeforeCommit,
+            QuotaStage::AfterCommitUnlink,
+        ] {
+            let (_dir, root, config, cache, entries) = quota_fixture();
+            let lease = cache.acquire("leased").unwrap().unwrap();
+            let before = cache.entries().unwrap();
+            let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                cache
+                    .prepare_quota(80)
+                    .unwrap()
+                    .commit_profile_with(&config, b"new-config", |stage| {
+                        assert_ne!(stage, interrupted, "simulated process interruption");
+                        Ok(())
+                    })
+                    .unwrap();
+            }));
+            assert!(stopped.is_err());
+            // A crash after journal unlink but before deletion leaves an
+            // orphan; a crash before unlink leaves the undo record instead.
+            for entry in &entries {
+                assert!(cache_path(&root, entry.file_id).exists());
+            }
+            drop(lease);
+            drop(cache);
+            CacheManager::recover_profile_quota(&root, &config).unwrap();
+            if interrupted == QuotaStage::AfterCommitUnlink {
+                assert_eq!(fs::read(&config).unwrap(), b"new-config");
+                let reopened = CacheManager::open(&root, 80).unwrap();
+                assert_eq!(reopened.stats().unwrap().used_bytes, 80);
+                assert!(reopened.acquire("pinned").unwrap().is_some());
+                assert!(reopened.acquire("leased").unwrap().is_some());
+                assert!(reopened.acquire("victim").unwrap().is_none());
+            } else {
+                assert_eq!(fs::read(&config).unwrap(), b"old-config");
+                assert_eq!(
+                    CacheManager::open(&root, 160).unwrap().entries().unwrap(),
+                    before
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_commit_unlink_preserves_media_and_is_not_reported_as_failure() {
+        let (_dir, root, config, cache, entries) = quota_fixture();
+        let lease = cache.acquire("leased").unwrap().unwrap();
+        cache
+            .prepare_quota(80)
+            .unwrap()
+            .commit_profile_with(&config, b"new-config", |stage| {
+                if stage == QuotaStage::AfterCommitUnlink {
+                    Err(injected())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"new-config");
+        assert!(matches!(cache.clear_unpinned(), Err(MediaError::CacheBusy)));
+        for entry in &entries {
+            assert!(cache_path(&root, entry.file_id).exists());
+        }
+        drop(lease);
+        drop(cache);
+        CacheManager::recover_profile_quota(&root, &config).unwrap();
+        assert_eq!(
+            CacheManager::open(&root, 80)
+                .unwrap()
+                .stats()
+                .unwrap()
+                .used_bytes,
+            80
+        );
+    }
 
     #[test]
     fn error_after_index_rename_is_recognized_as_committed() {

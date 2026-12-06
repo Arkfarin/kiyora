@@ -1669,6 +1669,7 @@
         "remote_only",
         "queued",
         "downloading",
+        "paused",
         "partially_cached",
         "fully_cached",
         "failed_retryable",

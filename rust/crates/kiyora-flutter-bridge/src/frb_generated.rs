@@ -30,7 +30,7 @@
 use crate::api::auth::*;
 use crate::api::*;
 use flutter_rust_bridge::for_generated::byteorder::{NativeEndian, ReadBytesExt, WriteBytesExt};
-use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
+use flutter_rust_bridge::for_generated::{Lifetimeable, Lockable, transform_result_dco};
 use flutter_rust_bridge::{Handler, IntoIntoDart};
 
 // Section: boilerplate
@@ -41,7 +41,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 327937768;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 909551264;
 
 // Section: executor
 
@@ -2406,6 +2406,70 @@ fn wire__crate__api__content__parse_lyrics_impl(
         },
     )
 }
+fn wire__crate__api__offline__pause_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pause",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_download_id = <String>::sse_decode(&mut deserializer);
+            let api_operation = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Operation>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::BridgeError>(
+                    (move || async move {
+                        let mut api_operation_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_operation,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_operation_guard =
+                                        Some(api_operation.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_operation_guard = api_operation_guard.unwrap();
+                        let output_ok = crate::api::offline::pause(
+                            api_session_id,
+                            api_download_id,
+                            &*api_operation_guard,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__offline__pin_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3488,6 +3552,70 @@ fn wire__crate__api__jobs__resume_impl(
         },
     )
 }
+fn wire__crate__api__offline__resume_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "resume",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_session_id = <String>::sse_decode(&mut deserializer);
+            let api_download_id = <String>::sse_decode(&mut deserializer);
+            let api_operation = <RustOpaqueMoi<
+                flutter_rust_bridge::for_generated::RustAutoOpaqueInner<Operation>,
+            >>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::BridgeError>(
+                    (move || async move {
+                        let mut api_operation_guard = None;
+                        let decode_indices_ =
+                            flutter_rust_bridge::for_generated::lockable_compute_decode_order(
+                                vec![flutter_rust_bridge::for_generated::LockableOrderInfo::new(
+                                    &api_operation,
+                                    0,
+                                    false,
+                                )],
+                            );
+                        for i in decode_indices_ {
+                            match i {
+                                0 => {
+                                    api_operation_guard =
+                                        Some(api_operation.lockable_decode_async_ref().await)
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
+                        let api_operation_guard = api_operation_guard.unwrap();
+                        let output_ok = crate::api::offline::resume(
+                            api_session_id,
+                            api_download_id,
+                            &*api_operation_guard,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__vault__resume_creation_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -4220,11 +4348,12 @@ impl SseDecode for crate::api::offline::Availability {
             1 => crate::api::offline::Availability::RemoteOnly,
             2 => crate::api::offline::Availability::Queued,
             3 => crate::api::offline::Availability::Downloading,
-            4 => crate::api::offline::Availability::PartiallyCached,
-            5 => crate::api::offline::Availability::FullyCached,
-            6 => crate::api::offline::Availability::FailedRetryable,
-            7 => crate::api::offline::Availability::FailedPermanent,
-            8 => crate::api::offline::Availability::Cancelled,
+            4 => crate::api::offline::Availability::Paused,
+            5 => crate::api::offline::Availability::PartiallyCached,
+            6 => crate::api::offline::Availability::FullyCached,
+            7 => crate::api::offline::Availability::FailedRetryable,
+            8 => crate::api::offline::Availability::FailedPermanent,
+            9 => crate::api::offline::Availability::Cancelled,
             _ => unreachable!("Invalid variant for Availability: {}", inner),
         };
     }
@@ -5755,56 +5884,58 @@ fn pde_ffi_dispatcher_primary_impl(
         45 => wire__crate__api__content__lyrics_impl(port, ptr, rust_vec_len, data_len),
         46 => wire__crate__api__new_operation_id_impl(port, ptr, rust_vec_len, data_len),
         47 => wire__crate__api__content__parse_lyrics_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__offline__pin_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__play_impl(port, ptr, rust_vec_len, data_len),
-        50 => {
+        48 => wire__crate__api__offline__pause_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__offline__pin_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__play_impl(port, ptr, rust_vec_len, data_len),
+        51 => {
             wire__crate__api__content__play_catalog_context_impl(port, ptr, rust_vec_len, data_len)
         }
-        51 => wire__crate__api__content__play_favorites_context_impl(
+        52 => wire__crate__api__content__play_favorites_context_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        52 => {
+        53 => {
             wire__crate__api__content__play_library_context_impl(port, ptr, rust_vec_len, data_len)
         }
-        53 => wire__crate__api__content__play_listening_history_context_impl(
+        54 => wire__crate__api__content__play_listening_history_context_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        54 => wire__crate__api__content__play_playlist_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__playback_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__edits__playlist_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__content__playlist_artwork_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__content__playlists_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__content__prepare_artwork_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__imports__preview_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__imports__previews_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__profiles_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__projection_marker_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__queue_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__content__recently_played_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__auth__reconnect_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__jobs__recover_database_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__rename_profile_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__jobs__repair_database_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__imports__resume_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__jobs__resume_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__vault__resume_creation_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__vault__session_details_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__shutdown_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__auth__status_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__jobs__status_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__offline__status_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__vault__status_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__subscribe_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__switch_profile_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__vault__synchronize_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__content__track_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__wait_window_raise_request_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__content__play_playlist_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__playback_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__edits__playlist_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__content__playlist_artwork_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__content__playlists_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__content__prepare_artwork_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__imports__preview_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__imports__previews_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__profiles_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__projection_marker_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__queue_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__content__recently_played_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__auth__reconnect_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__jobs__recover_database_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__rename_profile_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__jobs__repair_database_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__imports__resume_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__jobs__resume_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__offline__resume_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__vault__resume_creation_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__vault__session_details_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__shutdown_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__auth__status_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__jobs__status_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__offline__status_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__vault__status_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__subscribe_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__switch_profile_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__vault__synchronize_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__content__track_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__wait_window_raise_request_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5989,11 +6120,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::offline::Availability {
             Self::RemoteOnly => 1.into_dart(),
             Self::Queued => 2.into_dart(),
             Self::Downloading => 3.into_dart(),
-            Self::PartiallyCached => 4.into_dart(),
-            Self::FullyCached => 5.into_dart(),
-            Self::FailedRetryable => 6.into_dart(),
-            Self::FailedPermanent => 7.into_dart(),
-            Self::Cancelled => 8.into_dart(),
+            Self::Paused => 4.into_dart(),
+            Self::PartiallyCached => 5.into_dart(),
+            Self::FullyCached => 6.into_dart(),
+            Self::FailedRetryable => 7.into_dart(),
+            Self::FailedPermanent => 8.into_dart(),
+            Self::Cancelled => 9.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -7283,11 +7415,12 @@ impl SseEncode for crate::api::offline::Availability {
                 crate::api::offline::Availability::RemoteOnly => 1,
                 crate::api::offline::Availability::Queued => 2,
                 crate::api::offline::Availability::Downloading => 3,
-                crate::api::offline::Availability::PartiallyCached => 4,
-                crate::api::offline::Availability::FullyCached => 5,
-                crate::api::offline::Availability::FailedRetryable => 6,
-                crate::api::offline::Availability::FailedPermanent => 7,
-                crate::api::offline::Availability::Cancelled => 8,
+                crate::api::offline::Availability::Paused => 4,
+                crate::api::offline::Availability::PartiallyCached => 5,
+                crate::api::offline::Availability::FullyCached => 6,
+                crate::api::offline::Availability::FailedRetryable => 7,
+                crate::api::offline::Availability::FailedPermanent => 8,
+                crate::api::offline::Availability::Cancelled => 9,
                 _ => {
                     unimplemented!("");
                 }
@@ -8478,7 +8611,7 @@ mod io {
     use flutter_rust_bridge::for_generated::byteorder::{
         NativeEndian, ReadBytesExt, WriteBytesExt,
     };
-    use flutter_rust_bridge::for_generated::{transform_result_dco, Lifetimeable, Lockable};
+    use flutter_rust_bridge::for_generated::{Lifetimeable, Lockable, transform_result_dco};
     use flutter_rust_bridge::{Handler, IntoIntoDart};
 
     // Section: boilerplate

@@ -4373,6 +4373,64 @@
             "kind": {
               "type": "string",
               "enum": [
+                "pause_download"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "download_id"
+              ],
+              "properties": {
+                "download_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "resume_download"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "download_id"
+              ],
+              "properties": {
+                "download_id": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
                 "pin_cached_media"
               ]
             },

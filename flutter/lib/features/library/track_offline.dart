@@ -91,7 +91,8 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   bool get _cancelRequested => _displayedJob?.cancelRequested ?? false;
   static bool _isActive(offline.Availability? state) =>
       state == offline.Availability.queued ||
-      state == offline.Availability.downloading;
+      state == offline.Availability.downloading ||
+      state == offline.Availability.paused;
   bool get _active => _isActive(_status?.state);
 
   @override
@@ -340,6 +341,29 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     await _readStatus(version);
   });
 
+  Future<void> _resume() => _run((key, version) async {
+    if (!await _verifySource(key, version)) return;
+    await _readStatus(version);
+    if (!_valid ||
+        version != _version ||
+        _status?.state != offline.Availability.paused)
+      return;
+    final paused = _status!;
+    final resumed = await _operation(
+      (op) => offline.resume(
+        sessionId: key.$1.sessionId,
+        downloadId: paused.id,
+        operation: op,
+      ),
+      mutation: true,
+    );
+    if (_valid && version == _version) {
+      widget.jobs[key] = _Job(resumed.id);
+      setState(() => _status = resumed);
+      await _readStatus(version);
+    }
+  });
+
   Future<void> _pin(bool pinned) => _run((key, version) async {
     if (!await _verifySource(key, version)) return;
     await _setPin(key, version, pinned);
@@ -406,6 +430,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
       _cancelRequested ? 'Отмена загрузки…' : 'В очереди на загрузку',
     offline.Availability.downloading =>
       _cancelRequested ? 'Отмена загрузки…' : 'Загрузка…',
+    offline.Availability.paused => 'Загрузка приостановлена',
     offline.Availability.partiallyCached => 'Скачано частично',
     offline.Availability.fullyCached =>
       status.pinned
@@ -435,6 +460,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
         : null;
     final showTransfer =
         status?.state == offline.Availability.downloading ||
+        status?.state == offline.Availability.paused ||
         status?.state == offline.Availability.partiallyCached;
     final showTransferBar =
         status?.state == offline.Availability.downloading ||
@@ -470,6 +496,12 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
               ],
               const SizedBox(height: 16),
               if (_active) ...[
+                if (status.state == offline.Availability.paused)
+                  FilledButton.icon(
+                    onPressed: actionDisabled ? null : _resume,
+                    icon: const Icon(Icons.play_arrow),
+                    label: const Text('Продолжить загрузку'),
+                  ),
                 TextButton.icon(
                   onPressed:
                       actionDisabled ||
@@ -483,6 +515,8 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
                 Text(
                   _cancelRequested
                       ? 'Можно закрыть окно: отмена продолжится в фоне.'
+                      : status.state == offline.Availability.paused
+                      ? 'Загрузка останется приостановленной после закрытия окна и перезапуска.'
                       : 'Можно закрыть окно: загрузка продолжится в фоне.',
                 ),
                 if (!status.pinned && !_cancelRequested)

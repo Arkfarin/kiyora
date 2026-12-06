@@ -31,19 +31,273 @@ struct PlaybackJob {
 const MAX_ACTIVE_DOWNLOADS: usize = 3;
 const MAX_AUTOMATIC_DOWNLOADS: usize = 2;
 const MAX_QUEUED_DOWNLOADS: usize = 64;
+const MAX_DOWNLOAD_RECEIPTS: usize = 512;
+const DOWNLOAD_JOURNAL_PREFIX: &str = "offline-downloads.v1:";
+const MAX_DOWNLOAD_JOURNAL_BYTES: usize = 512 * 1024;
 
 fn active_download(state: &DownloadState) -> bool {
     matches!(state, DownloadState::Queued | DownloadState::Downloading)
+}
+
+/// Paused downloads occupy a durable source reservation, but consume neither
+/// a parallel transfer slot nor a runnable queue slot.
+fn resumable_download(state: &DownloadState) -> bool {
+    active_download(state) || *state == DownloadState::Paused
 }
 
 struct DownloadJob {
     cancel: CancellationToken,
     info: DownloadInfo,
     source_id: Uuid,
+    requested_pinned: bool,
+    cancel_requested: bool,
+    order: u64,
     updated: Instant,
     task: Option<tokio::task::JoinHandle<()>>,
     wake: Arc<tokio::sync::Notify>,
+    /// Serialize pause/resume for this specific occurrence without holding
+    /// the whole queue lock while waiting for an earlier transfer to drain.
+    control: Arc<tokio::sync::Mutex<()>>,
 }
+/// Only explicit offline downloads are durable. Playback read-ahead must not
+/// revive a previously listened-to track when a profile is opened again.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DownloadReceipt {
+    source_id: Uuid,
+    info: DownloadInfo,
+}
+
+struct DownloadJournal {
+    // A separate, short-lived SQLite writer operation avoids waiting behind
+    // the sync actor's network work. The profile lease already excludes other
+    // processes; Database::open uses WAL and synchronous=FULL.
+    database: Option<vault_db::Database>,
+    key: String,
+    receipts: Vec<DownloadReceipt>,
+}
+
+impl DownloadJournal {
+    fn open(
+        path: Option<std::path::PathBuf>,
+        binding: vault_db::Binding,
+        profile_id: Uuid,
+    ) -> Result<Self, ApiError> {
+        let key = format!("{DOWNLOAD_JOURNAL_PREFIX}{profile_id}");
+        let database = path
+            .map(|path| vault_db::Database::open(path, binding))
+            .transpose()?;
+        let raw = database
+            .as_ref()
+            .map(|db| db.local_setting(&key))
+            .transpose()?
+            .flatten();
+        let receipts: Vec<DownloadReceipt> = match raw {
+            Some(raw) if raw.len() <= MAX_DOWNLOAD_JOURNAL_BYTES => {
+                serde_json::from_str(&raw).map_err(|_| ApiError::new(ErrorCode::Integrity))?
+            }
+            Some(_) => return Err(ApiError::new(ErrorCode::Integrity)),
+            None => Vec::new(),
+        };
+        let mut ids = std::collections::HashSet::new();
+        let mut active_sources = std::collections::HashSet::new();
+        if receipts.len() > MAX_DOWNLOAD_RECEIPTS
+            || receipts.iter().any(|receipt| {
+                let info = &receipt.info;
+                info.download_id.is_nil()
+                    || info.track_id.is_nil()
+                    || receipt.source_id.is_nil()
+                    || !info.pinned
+                    || !ids.insert(info.download_id)
+                    || (resumable_download(&info.state)
+                        && !active_sources.insert((info.track_id, receipt.source_id)))
+                    || info
+                        .total_bytes
+                        .is_some_and(|total| info.bytes_downloaded > total)
+            })
+            || receipts
+                .iter()
+                .filter(|receipt| active_download(&receipt.info.state))
+                .count()
+                > MAX_ACTIVE_DOWNLOADS + MAX_QUEUED_DOWNLOADS
+        {
+            return Err(ApiError::new(ErrorCode::Integrity));
+        }
+        Ok(Self {
+            database,
+            key,
+            receipts,
+        })
+    }
+
+    fn get(&self, id: Uuid) -> Option<&DownloadReceipt> {
+        self.receipts
+            .iter()
+            .find(|receipt| receipt.info.download_id == id)
+    }
+
+    /// Publish a complete bounded snapshot atomically. Do not change the
+    /// in-memory receipt until SQLite commits the exact intent.
+    fn put(&mut self, receipt: DownloadReceipt) -> Result<(), ApiError> {
+        let mut next = self.receipts.clone();
+        if let Some(previous) = next
+            .iter_mut()
+            .find(|entry| entry.info.download_id == receipt.info.download_id)
+        {
+            *previous = receipt;
+        } else {
+            next.push(receipt);
+        }
+        while next.len() > MAX_DOWNLOAD_RECEIPTS {
+            let oldest = next
+                .iter()
+                .position(|entry| !resumable_download(&entry.info.state))
+                .ok_or_else(|| ApiError::new(ErrorCode::Backpressure))?;
+            next.remove(oldest);
+        }
+        if let Some(db) = &mut self.database {
+            let raw =
+                serde_json::to_string(&next).map_err(|_| ApiError::new(ErrorCode::Internal))?;
+            db.set_local_setting(&self.key, &raw)?;
+        }
+        self.receipts = next;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct DownloadQueue {
+    jobs: HashMap<Uuid, DownloadJob>,
+    journal: Option<Result<DownloadJournal, ApiError>>,
+    next_order: u64,
+}
+type Downloads = Arc<Mutex<DownloadQueue>>;
+
+impl DownloadQueue {
+    fn next_order(&mut self) -> u64 {
+        self.next_order = self.next_order.saturating_add(1);
+        self.next_order
+    }
+    fn journal_mut(&mut self) -> Result<&mut DownloadJournal, ApiError> {
+        self.journal
+            .as_mut()
+            .ok_or_else(|| ApiError::new(ErrorCode::Backpressure))?
+            .as_mut()
+            .map_err(|error| error.clone())
+    }
+    fn receipt(&self, id: Uuid) -> Option<&DownloadReceipt> {
+        self.journal.as_ref()?.as_ref().ok()?.get(id)
+    }
+}
+
+enum DownloadSubmission {
+    Immediate(DownloadInfo),
+    Pending(oneshot::Receiver<Result<VaultResponse, ApiError>>),
+}
+
+enum DownloadAdmission {
+    Existing(DownloadInfo),
+    New(DownloadInfo, CancellationToken),
+}
+
+fn admit_download(
+    queue: &mut DownloadQueue,
+    mut info: DownloadInfo,
+    source_id: Uuid,
+    online: bool,
+    lifetime: &CancellationToken,
+    caller: &CancellationToken,
+    wake: &Arc<tokio::sync::Notify>,
+) -> Result<DownloadAdmission, ApiError> {
+    if lifetime.is_cancelled() {
+        return Err(ApiError::new(ErrorCode::Closed));
+    }
+    if caller.is_cancelled() {
+        return Err(ApiError::new(ErrorCode::Cancelled));
+    }
+    let id = info.download_id;
+    if let Some(job) = queue.jobs.get(&id) {
+        return if job.info.track_id == info.track_id
+            && job.source_id == source_id
+            && job.requested_pinned == info.pinned
+        {
+            Ok(DownloadAdmission::Existing(job.info.clone()))
+        } else {
+            Err(ApiError::new(ErrorCode::Conflict))
+        };
+    }
+    if let Some(receipt) = queue.receipt(id) {
+        return if info.pinned
+            && receipt.info.track_id == info.track_id
+            && receipt.source_id == source_id
+        {
+            Ok(DownloadAdmission::Existing(receipt.info.clone()))
+        } else {
+            Err(ApiError::new(ErrorCode::Conflict))
+        };
+    }
+    if queue.jobs.values().any(|job| {
+        job.info.track_id == info.track_id
+            && job.source_id == source_id
+            && resumable_download(&job.info.state)
+    }) {
+        return Err(ApiError::new(ErrorCode::Conflict));
+    }
+    let queued = (info.pinned && !online)
+        || !download_slot_available(&queue.jobs, info.pinned)
+        || queue.jobs.values().any(|job| {
+            job.info.state == DownloadState::Queued && (job.requested_pinned || !info.pinned)
+        });
+    if queue
+        .jobs
+        .values()
+        .filter(|job| active_download(&job.info.state))
+        .count()
+        >= MAX_ACTIVE_DOWNLOADS + MAX_QUEUED_DOWNLOADS
+        || (queued
+            && queue
+                .jobs
+                .values()
+                .filter(|job| job.info.state == DownloadState::Queued)
+                .count()
+                >= MAX_QUEUED_DOWNLOADS)
+    {
+        return Err(ApiError::new(ErrorCode::Backpressure));
+    }
+    if queued {
+        info.state = DownloadState::Queued;
+    }
+    if info.pinned {
+        let mut durable = info.clone();
+        // Both an admitted running job and a waiting job must resume from the
+        // verified partial cache after a restart, never from an assumed offset.
+        durable.state = DownloadState::Queued;
+        queue.journal_mut()?.put(DownloadReceipt {
+            source_id,
+            info: durable,
+        })?;
+    }
+    prune_downloads(&mut queue.jobs);
+    let order = queue.next_order();
+    let cancel = lifetime.child_token();
+    queue.jobs.insert(
+        id,
+        DownloadJob {
+            cancel: cancel.clone(),
+            requested_pinned: info.pinned,
+            cancel_requested: false,
+            info: info.clone(),
+            source_id,
+            order,
+            updated: Instant::now(),
+            task: None,
+            wake: wake.clone(),
+            control: Arc::new(tokio::sync::Mutex::new(())),
+        },
+    );
+    Ok(DownloadAdmission::New(info, cancel))
+}
+
 struct Lifetime(CancellationToken);
 impl Drop for Lifetime {
     fn drop(&mut self) {
@@ -65,8 +319,9 @@ pub struct VaultService {
     closed: watch::Receiver<bool>,
     lifetime: Arc<Lifetime>,
     cache: Option<vault_media::CacheManager>,
-    downloads: Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
+    downloads: Downloads,
     download_wake: Arc<tokio::sync::Notify>,
+    download_ready: watch::Receiver<bool>,
 }
 impl VaultService {
     pub fn start<T: Telegram + Clone + 'static>(
@@ -121,7 +376,8 @@ impl VaultService {
                 }
             }
         });
-        let downloads = Arc::new(Mutex::new(HashMap::new()));
+        let downloads = Arc::new(Mutex::new(DownloadQueue::default()));
+        let (download_ready_tx, download_ready) = watch::channel(cache.is_none());
         let download_wake = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(run(
             engine,
@@ -137,6 +393,7 @@ impl VaultService {
             playback_jobs,
             favorite_wake.clone(),
             download_wake.clone(),
+            download_ready_tx,
         ));
         Self {
             context,
@@ -152,6 +409,7 @@ impl VaultService {
             cache,
             downloads,
             download_wake,
+            download_ready,
         }
     }
     pub fn context(&self) -> &Context {
@@ -270,129 +528,440 @@ impl VaultService {
                 )?));
             }
             VaultRequest::CancelDownload { download_id } => {
-                self.cancel_download(*download_id)?;
-                let jobs = self
+                let id = *download_id;
+                let known_automatic = self
+                    .downloads
+                    .lock()
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                    .jobs
+                    .get(&id)
+                    .is_some_and(|job| !job.requested_pinned);
+                if known_automatic {
+                    self.cancel_download(id)?;
+                } else {
+                    self.wait_download_ready(cancel).await?;
+                    let service = self.clone();
+                    tokio::task::spawn_blocking(move || service.cancel_download(id))
+                        .await
+                        .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+                }
+                let queue = self
                     .downloads
                     .lock()
                     .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-                let info = jobs
-                    .get(download_id)
-                    .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?
-                    .info
-                    .clone();
+                let info = queue
+                    .jobs
+                    .get(&id)
+                    .map(|job| job.info.clone())
+                    .or_else(|| queue.receipt(id).map(|receipt| receipt.info.clone()))
+                    .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
                 return Ok(VaultResponse::Download(info));
+            }
+            VaultRequest::PauseDownload { download_id } => {
+                return Ok(VaultResponse::Download(
+                    self.pause_download(*download_id, cancel).await?,
+                ));
+            }
+            VaultRequest::ResumeDownload { download_id } => {
+                return Ok(VaultResponse::Download(
+                    self.resume_download(*download_id, cancel).await?,
+                ));
             }
             _ => {}
         }
-        let token = self.lifetime.0.child_token();
-        let guard = token.clone().drop_guard();
-        let download = match &request {
-            VaultRequest::DownloadForOffline {
-                download_id,
-                track_id,
-                source_id,
-                pinned,
-            } => Some((
-                *download_id,
-                *track_id,
-                *source_id,
-                DownloadInfo {
-                    download_id: *download_id,
-                    track_id: *track_id,
-                    state: DownloadState::Downloading,
-                    bytes_downloaded: 0,
-                    total_bytes: None,
-                    pinned: *pinned,
-                },
-            )),
-            _ => None,
-        };
-        let download_cancel = download.as_ref().map(|_| self.lifetime.0.child_token());
-        if let Some((id, track_id, source_id, info)) = &download {
-            let mut jobs = self
-                .downloads
-                .lock()
-                .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-            if id.is_nil() || track_id.is_nil() || source_id.is_nil() {
+        if let VaultRequest::DownloadForOffline {
+            download_id,
+            track_id,
+            source_id,
+            pinned,
+        } = request
+        {
+            if download_id.is_nil() || track_id.is_nil() || source_id.is_nil() {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
             if self.cache.is_none() {
                 return Err(ApiError::new(ErrorCode::Storage));
             }
-            if jobs.contains_key(id)
-                || jobs.values().any(|job| {
-                    job.info.track_id == *track_id
-                        && job.source_id == *source_id
-                        && active_download(&job.info.state)
+            let info = DownloadInfo {
+                download_id,
+                track_id,
+                state: DownloadState::Downloading,
+                bytes_downloaded: 0,
+                total_bytes: None,
+                pinned,
+            };
+            let submission = if pinned {
+                self.wait_download_ready(cancel).await?;
+                let service = self.clone();
+                let caller = cancel.clone();
+                // Commit AND dispatch in one blocking operation. Dropping the
+                // caller after commit cannot strand a reserved running slot.
+                tokio::task::spawn_blocking(move || {
+                    service.submit_download(info, source_id, &caller)
                 })
-            {
-                return Err(ApiError::new(ErrorCode::Conflict));
-            }
-            let queued = !download_slot_available(&jobs, info.pinned)
-                || jobs.values().any(|job| {
-                    job.info.state == DownloadState::Queued && (job.info.pinned || !info.pinned)
-                });
-            if queued
-                && jobs
-                    .values()
-                    .filter(|job| job.info.state == DownloadState::Queued)
-                    .count()
-                    >= MAX_QUEUED_DOWNLOADS
-            {
-                return Err(ApiError::new(ErrorCode::Backpressure));
-            }
-            let mut info = info.clone();
-            if queued {
-                info.state = DownloadState::Queued;
-            }
-            prune_downloads(&mut jobs);
-            jobs.insert(
-                *id,
-                DownloadJob {
-                    cancel: download_cancel
-                        .as_ref()
-                        .cloned()
-                        .ok_or_else(|| ApiError::new(ErrorCode::Internal))?,
-                    info: info.clone(),
-                    source_id: *source_id,
-                    updated: Instant::now(),
-                    task: None,
-                    wake: self.download_wake.clone(),
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))??
+            } else {
+                self.submit_download(info, source_id, cancel)?
+            };
+            return match submission {
+                DownloadSubmission::Immediate(info) => Ok(VaultResponse::Download(info)),
+                DownloadSubmission::Pending(result) => tokio::select! {
+                    _ = cancel.cancelled() => Err(ApiError::new(ErrorCode::Cancelled)),
+                    result = result => result.map_err(|_| ApiError::new(ErrorCode::Closed))?,
                 },
-            );
-            if queued {
-                self.events
-                    .emit(&self.context, EventData::Download(info.clone()));
-                self.download_wake.notify_one();
-                return Ok(VaultResponse::Download(info));
-            }
+            };
         }
+        let token = self.lifetime.0.child_token();
+        let guard = token.clone().drop_guard();
         let (reply, result) = oneshot::channel();
-        if let Err(error) = self.requests.try_send(Job {
-            request,
-            cancel: token,
-            reply,
-        }) {
-            if let Some(download_cancel) = &download_cancel {
-                download_cancel.cancel();
-            }
-            if let Some((id, _, _, _)) = &download
-                && let Ok(mut jobs) = self.downloads.lock()
-            {
-                jobs.remove(id);
-                self.download_wake.notify_one();
-            }
-            return Err(ApiError::new(match error {
-                mpsc::error::TrySendError::Full(_) => ErrorCode::Backpressure,
-                mpsc::error::TrySendError::Closed(_) => ErrorCode::Closed,
-            }));
-        }
+        self.requests
+            .try_send(Job {
+                request,
+                cancel: token,
+                reply,
+            })
+            .map_err(|error| {
+                ApiError::new(match error {
+                    mpsc::error::TrySendError::Full(_) => ErrorCode::Backpressure,
+                    mpsc::error::TrySendError::Closed(_) => ErrorCode::Closed,
+                })
+            })?;
         let value = tokio::select! {
             _=cancel.cancelled()=>Err(ApiError::new(ErrorCode::Cancelled)),
             result=result=>result.map_err(|_|ApiError::new(ErrorCode::Closed))?
         };
         drop(guard);
         value
+    }
+
+    fn submit_download(
+        &self,
+        info: DownloadInfo,
+        source_id: Uuid,
+        caller: &CancellationToken,
+    ) -> Result<DownloadSubmission, ApiError> {
+        let mut queue = self
+            .downloads
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        let online = self.status.borrow().mode == RuntimeMode::OnlineReady;
+        let (info, job_token) = match admit_download(
+            &mut queue,
+            info,
+            source_id,
+            online,
+            &self.lifetime.0,
+            caller,
+            &self.download_wake,
+        )? {
+            DownloadAdmission::Existing(info) => return Ok(DownloadSubmission::Immediate(info)),
+            DownloadAdmission::New(info, token) => (info, token),
+        };
+        if info.state == DownloadState::Queued {
+            self.events
+                .emit(&self.context, EventData::Download(info.clone()));
+            self.download_wake.notify_one();
+            return Ok(DownloadSubmission::Immediate(info));
+        }
+        let (reply, result) = oneshot::channel();
+        let request = VaultRequest::DownloadForOffline {
+            download_id: info.download_id,
+            track_id: info.track_id,
+            source_id,
+            pinned: info.pinned,
+        };
+        match self.requests.try_send(Job {
+            request,
+            cancel: job_token.clone(),
+            reply,
+        }) {
+            Ok(()) => Ok(DownloadSubmission::Pending(result)),
+            Err(error) => {
+                if info.pinned {
+                    let job = queue
+                        .jobs
+                        .get_mut(&info.download_id)
+                        .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+                    // The accepted intent is durable even if the ordinary
+                    // request lane fills; retry through the download scheduler.
+                    job.info.state = DownloadState::Queued;
+                    let queued = job.info.clone();
+                    self.events
+                        .emit(&self.context, EventData::Download(queued.clone()));
+                    self.download_wake.notify_one();
+                    if !self.lifetime.0.is_cancelled()
+                        && !matches!(error, mpsc::error::TrySendError::Closed(_))
+                    {
+                        return Ok(DownloadSubmission::Immediate(queued));
+                    }
+                } else {
+                    job_token.cancel();
+                    queue.jobs.remove(&info.download_id);
+                    self.download_wake.notify_one();
+                }
+                Err(ApiError::new(match error {
+                    mpsc::error::TrySendError::Full(_) => ErrorCode::Backpressure,
+                    mpsc::error::TrySendError::Closed(_) => ErrorCode::Closed,
+                }))
+            }
+        }
+    }
+    async fn wait_download_ready(&self, caller: &CancellationToken) -> Result<(), ApiError> {
+        let mut ready = self.download_ready.clone();
+        while !*ready.borrow_and_update() {
+            tokio::select! {
+                biased;
+                _ = caller.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+                _ = self.lifetime.0.cancelled() => return Err(ApiError::new(ErrorCode::Closed)),
+                result = ready.changed() => result.map_err(|_| ApiError::new(ErrorCode::Closed))?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn download_control(
+        &self,
+        id: Uuid,
+        caller: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ApiError> {
+        let control = self
+            .downloads
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+            .jobs
+            .get(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?
+            .control
+            .clone();
+        tokio::select! {
+            biased;
+            _ = caller.cancelled() => Err(ApiError::new(ErrorCode::Cancelled)),
+            _ = self.lifetime.0.cancelled() => Err(ApiError::new(ErrorCode::Closed)),
+            guard = control.lock_owned() => Ok(guard),
+        }
+    }
+
+    async fn pause_download(
+        &self,
+        id: Uuid,
+        caller: &CancellationToken,
+    ) -> Result<DownloadInfo, ApiError> {
+        self.wait_download_ready(caller).await?;
+        let _control = self.download_control(id, caller).await?;
+        let service = self.clone();
+        // A durable pause is committed before cancelling the network token.
+        // This means restarting after a crash cannot unexpectedly resume it.
+        tokio::task::spawn_blocking(move || service.pause_download_locked(id))
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
+
+    fn pause_download_locked(&self, id: Uuid) -> Result<DownloadInfo, ApiError> {
+        let mut queue = self
+            .downloads
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        if self.lifetime.0.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Closed));
+        }
+        let job = queue
+            .jobs
+            .get(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
+        if !job.requested_pinned {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        if job.info.state == DownloadState::Paused {
+            return Ok(job.info.clone());
+        }
+        if !active_download(&job.info.state) {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        let mut info = job.info.clone();
+        info.state = DownloadState::Paused;
+        let source_id = job.source_id;
+        queue.journal_mut()?.put(DownloadReceipt {
+            source_id,
+            info: info.clone(),
+        })?;
+        let job = queue
+            .jobs
+            .get_mut(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        job.info = info.clone();
+        job.updated = Instant::now();
+        job.cancel.cancel();
+        // Progress callbacks, completion, pause and cancellation all publish
+        // under the same queue mutex; no Downloading event can follow Paused.
+        self.events
+            .emit(&self.context, EventData::Download(info.clone()));
+        self.download_wake.notify_one();
+        Ok(info)
+    }
+
+    async fn resume_download(
+        &self,
+        id: Uuid,
+        caller: &CancellationToken,
+    ) -> Result<DownloadInfo, ApiError> {
+        self.wait_download_ready(caller).await?;
+        let _control = self.download_control(id, caller).await?;
+        {
+            let queue = self
+                .downloads
+                .lock()
+                .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+            let job = queue
+                .jobs
+                .get(&id)
+                .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
+            if !job.requested_pinned {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
+            if active_download(&job.info.state) {
+                return Ok(job.info.clone());
+            }
+            if !matches!(
+                job.info.state,
+                DownloadState::Paused | DownloadState::FailedRetryable
+            ) {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
+        }
+
+        // A pause can arrive while the sync actor is still resolving the
+        // source, before it has stored a transfer JoinHandle. This FIFO read
+        // is a barrier through the actor; after it, any earlier dispatch has
+        // either failed or registered its task. No overlapping writer starts.
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .try_send(Job {
+                request: VaultRequest::GetCacheStats,
+                cancel: self.lifetime.0.child_token(),
+                reply,
+            })
+            .map_err(|error| {
+                ApiError::new(match error {
+                    mpsc::error::TrySendError::Full(_) => ErrorCode::Backpressure,
+                    mpsc::error::TrySendError::Closed(_) => ErrorCode::Closed,
+                })
+            })?;
+        tokio::select! {
+            biased;
+            _ = caller.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+            _ = self.lifetime.0.cancelled() => return Err(ApiError::new(ErrorCode::Closed)),
+            result = result => result.map_err(|_| ApiError::new(ErrorCode::Closed))??,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+        loop {
+            let drained = self
+                .downloads
+                .lock()
+                .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                .jobs
+                .get(&id)
+                .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?
+                .task
+                .as_ref()
+                .is_none_or(tokio::task::JoinHandle::is_finished);
+            if drained {
+                break;
+            }
+            // Keep the JoinHandle in the queue while waiting: if a caller
+            // abandons this future, another resume must still see the old
+            // writer and cannot start a second one over the same partial.
+            tokio::select! {
+                biased;
+                _ = caller.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+                _ = self.lifetime.0.cancelled() => return Err(ApiError::new(ErrorCode::Closed)),
+                _ = tokio::time::sleep_until(deadline) => return Err(ApiError::new(ErrorCode::Timeout)),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {},
+            }
+        }
+        // The old task is already finished, so taking/awaiting it cannot
+        // detach a still-running writer on future cancellation.
+        let old_task = {
+            let mut queue = self
+                .downloads
+                .lock()
+                .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+            queue.jobs.get_mut(&id).and_then(|job| job.task.take())
+        };
+        if let Some(task) = old_task {
+            task.await.map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        }
+        if caller.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || service.resume_download_locked(id))
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
+
+    fn resume_download_locked(&self, id: Uuid) -> Result<DownloadInfo, ApiError> {
+        let mut queue = self
+            .downloads
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        if self.lifetime.0.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Closed));
+        }
+        let job = queue
+            .jobs
+            .get(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
+        if !job.requested_pinned {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        if active_download(&job.info.state) {
+            return Ok(job.info.clone());
+        }
+        if !matches!(
+            job.info.state,
+            DownloadState::Paused | DownloadState::FailedRetryable
+        ) {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        if queue.jobs.iter().any(|(other_id, other)| {
+            *other_id != id
+                && other.info.track_id == job.info.track_id
+                && other.source_id == job.source_id
+                && resumable_download(&other.info.state)
+        }) {
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        if queue
+            .jobs
+            .values()
+            .filter(|job| job.info.state == DownloadState::Queued)
+            .count()
+            >= MAX_QUEUED_DOWNLOADS
+        {
+            return Err(ApiError::new(ErrorCode::Backpressure));
+        }
+        let mut info = job.info.clone();
+        info.state = DownloadState::Queued;
+        let source_id = job.source_id;
+        queue.journal_mut()?.put(DownloadReceipt {
+            source_id,
+            info: info.clone(),
+        })?;
+        let order = queue.next_order();
+        let job = queue
+            .jobs
+            .get_mut(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        job.cancel = self.lifetime.0.child_token();
+        job.cancel_requested = false;
+        job.info = info.clone();
+        job.updated = Instant::now();
+        job.order = order;
+        self.events
+            .emit(&self.context, EventData::Download(info.clone()));
+        self.download_wake.notify_one();
+        Ok(info)
     }
     pub async fn shutdown(&self) -> Result<(), ApiError> {
         self.lifetime.0.cancel();
@@ -412,6 +981,7 @@ impl VaultService {
                 .lock()
                 .map_err(|_| ApiError::new(ErrorCode::Internal))?;
             downloads
+                .jobs
                 .values_mut()
                 .filter_map(|job| job.task.take())
                 .collect::<Vec<_>>()
@@ -423,21 +993,57 @@ impl VaultService {
         })
         .await
         .map_err(|_| ApiError::new(ErrorCode::Timeout))?;
+        if let Ok(mut queue) = self.downloads.lock()
+            && let Some(Ok(journal)) = &mut queue.journal
+        {
+            journal.database.take();
+        }
         Ok(())
     }
     pub fn cancel_download(&self, id: Uuid) -> Result<(), ApiError> {
-        let mut jobs = self
+        let mut queue = self
             .downloads
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        let job = jobs
-            .get_mut(&id)
-            .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
-        if !active_download(&job.info.state) {
+        if self.lifetime.0.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Closed));
+        }
+        let Some(job) = queue.jobs.get(&id) else {
+            return if queue
+                .receipt(id)
+                .is_some_and(|receipt| receipt.info.state == DownloadState::Cancelled)
+            {
+                Ok(())
+            } else {
+                Err(ApiError::new(ErrorCode::InvalidInput))
+            };
+        };
+        if job.cancel_requested || job.info.state == DownloadState::Cancelled {
+            return Ok(());
+        }
+        if !resumable_download(&job.info.state) {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
+        if job.requested_pinned {
+            let mut info = job.info.clone();
+            info.state = DownloadState::Cancelled;
+            let source_id = job.source_id;
+            // Acknowledging cancellation before this commit would resurrect
+            // the cancelled job after a crash or a profile switch.
+            queue
+                .journal_mut()?
+                .put(DownloadReceipt { source_id, info })?;
+        }
+        let job = queue
+            .jobs
+            .get_mut(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        job.cancel_requested = true;
         job.cancel.cancel();
-        if job.info.state == DownloadState::Queued {
+        if matches!(
+            job.info.state,
+            DownloadState::Queued | DownloadState::Paused
+        ) {
             job.info.state = DownloadState::Cancelled;
             job.updated = Instant::now();
             self.events
@@ -452,34 +1058,67 @@ impl VaultService {
         track_id: Uuid,
         source_id: Uuid,
     ) -> Result<DownloadInfo, ApiError> {
-        if let Ok(jobs) = self.downloads.lock() {
-            if let Some(job) = jobs
+        let known = if let Ok(queue) = self.downloads.lock() {
+            if let Some(job) = queue
+                .jobs
                 .get(&id)
                 .filter(|job| job.info.track_id == track_id && job.source_id == source_id)
             {
-                return Ok(job.info.clone());
-            }
-            // The offline panel can attach to an automatically started
-            // download even when it does not yet know the job UUID.
-            if let Some(job) = jobs.values().find(|job| {
-                job.info.track_id == track_id
-                    && job.source_id == source_id
-                    && active_download(&job.info.state)
+                Some(job.info.clone())
+            } else if let Some(receipt) = queue.receipt(id).filter(|receipt| {
+                receipt.info.track_id == track_id && receipt.source_id == source_id
             }) {
-                return Ok(job.info.clone());
+                Some(receipt.info.clone())
+            } else {
+                // The offline panel can attach to a download or persisted
+                // pause after a process restart, even if it never knew the
+                // job UUID. Retain source exclusivity and present Resume
+                // against the original durable operation, not a fresh ID.
+                queue
+                    .jobs
+                    .values()
+                    .find(|job| {
+                        job.info.track_id == track_id
+                            && job.source_id == source_id
+                            && resumable_download(&job.info.state)
+                    })
+                    .map(|job| job.info.clone())
             }
+        } else {
+            None
+        };
+        if let Some(info) = known {
+            if info.state != DownloadState::FullyCached {
+                return Ok(info);
+            }
+            // A terminal journal receipt is a durable operation result, not
+            // proof that its media still exists. An unpin, cache eviction, or
+            // externally corrupted file can invalidate it after restart.
+            // Re-check outside the queue lock so it cannot block progress.
+            return cached_download_status(self.cache.as_ref(), id, track_id, source_id);
         }
         cached_download_status(self.cache.as_ref(), id, track_id, source_id)
     }
 
     pub fn downloads(&self) -> Result<Vec<DownloadInfo>, ApiError> {
-        let jobs = self
+        let queue = self
             .downloads
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::Internal))?;
-        let mut entries: Vec<_> = jobs.values().collect();
-        entries.sort_by_key(|job| job.updated);
-        Ok(entries.into_iter().map(|job| job.info.clone()).collect())
+        let mut entries: Vec<_> = queue.jobs.values().collect();
+        entries.sort_by_key(|job| (job.updated, job.order));
+        let mut result = Vec::new();
+        if let Some(Ok(journal)) = &queue.journal {
+            result.extend(
+                journal
+                    .receipts
+                    .iter()
+                    .filter(|receipt| !queue.jobs.contains_key(&receipt.info.download_id))
+                    .map(|receipt| receipt.info.clone()),
+            );
+        }
+        result.extend(entries.into_iter().map(|job| job.info.clone()));
+        Ok(result)
     }
 }
 
@@ -532,7 +1171,7 @@ fn prune_downloads(jobs: &mut HashMap<Uuid, DownloadJob>) {
     }
     let mut terminal = jobs
         .iter()
-        .filter(|(_, job)| !active_download(&job.info.state))
+        .filter(|(_, job)| !resumable_download(&job.info.state))
         .map(|(id, job)| (*id, job.updated))
         .collect::<Vec<_>>();
     terminal.sort_by_key(|(_, updated)| *updated);
@@ -546,22 +1185,23 @@ fn download_slot_available(jobs: &HashMap<Uuid, DownloadJob>, pinned: bool) -> b
         .values()
         .filter(|job| job.info.state == DownloadState::Downloading);
     running.clone().count() < MAX_ACTIVE_DOWNLOADS
-        && (pinned || running.filter(|job| !job.info.pinned).count() < MAX_AUTOMATIC_DOWNLOADS)
+        && (pinned || running.filter(|job| !job.requested_pinned).count() < MAX_AUTOMATIC_DOWNLOADS)
 }
 
 fn take_queued_download(
-    downloads: &Mutex<HashMap<Uuid, DownloadJob>>,
+    downloads: &Mutex<DownloadQueue>,
     context: &Context,
     events: &EventBus,
 ) -> Option<(VaultRequest, CancellationToken)> {
-    let mut jobs = downloads.lock().ok()?;
+    let mut queue = downloads.lock().ok()?;
+    let jobs = &mut queue.jobs;
     let id = jobs
         .iter()
         .filter(|(_, job)| {
             job.info.state == DownloadState::Queued
                 && download_slot_available(&jobs, job.info.pinned)
         })
-        .min_by_key(|(_, job)| (!job.info.pinned, job.updated))
+        .min_by_key(|(_, job)| (!job.requested_pinned, job.order))
         .map(|(id, _)| *id)?;
     let job = jobs.get_mut(&id)?;
     job.info.state = DownloadState::Downloading;
@@ -578,6 +1218,123 @@ fn take_queued_download(
     ))
 }
 
+/// Restore only this profile's explicit intents, before any network job can
+/// execute. Early automatic prefetch reservations are best-effort and yield to
+/// restored manual jobs (including a collision with an old id/source).
+async fn recover_downloads<T: Telegram>(
+    engine: &SyncEngine<T>,
+    downloads: &Downloads,
+    context: &Context,
+    events: &EventBus,
+    cancel: &CancellationToken,
+    wake: &Arc<tokio::sync::Notify>,
+) {
+    let binding = engine.binding();
+    let profile = context.profile_id;
+    let journal = match engine.database_path().await {
+        Ok(path) => {
+            tokio::task::spawn_blocking(move || DownloadJournal::open(path, binding, profile))
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))
+                .and_then(|result| result)
+        }
+        Err(error) => Err(error.into()),
+    };
+    let Ok(mut queue) = downloads.lock() else {
+        return;
+    };
+    if let Ok(journal) = &journal {
+        for receipt in &journal.receipts {
+            let mut info = receipt.info.clone();
+            if active_download(&info.state) {
+                info.state = DownloadState::Queued;
+                info.bytes_downloaded = 0;
+                info.total_bytes = None;
+            }
+            for job in queue.jobs.values_mut().filter(|job| {
+                !job.requested_pinned
+                    && active_download(&job.info.state)
+                    && (job.info.download_id == info.download_id
+                        || (active_download(&info.state)
+                            && job.info.track_id == info.track_id
+                            && job.source_id == receipt.source_id))
+            }) {
+                job.cancel.cancel();
+                job.info.state = DownloadState::Cancelled;
+                events.emit(context, EventData::Download(job.info.clone()));
+            }
+            let order = queue.next_order();
+            queue.jobs.insert(
+                info.download_id,
+                DownloadJob {
+                    cancel: cancel.child_token(),
+                    requested_pinned: true,
+                    cancel_requested: info.state == DownloadState::Cancelled,
+                    order,
+                    info: info.clone(),
+                    source_id: receipt.source_id,
+                    updated: Instant::now(),
+                    task: None,
+                    wake: wake.clone(),
+                    control: Arc::new(tokio::sync::Mutex::new(())),
+                },
+            );
+            events.emit(context, EventData::Download(info));
+        }
+        // A crash can leave 64 waiting + 3 active manual jobs. Keep the
+        // accepted manual intents; discard only excess ephemeral reservations.
+        let excess = queue
+            .jobs
+            .values()
+            .filter(|job| active_download(&job.info.state))
+            .count()
+            .saturating_sub(MAX_ACTIVE_DOWNLOADS + MAX_QUEUED_DOWNLOADS);
+        let mut automatic = queue
+            .jobs
+            .values_mut()
+            .filter(|job| !job.requested_pinned && active_download(&job.info.state))
+            .collect::<Vec<_>>();
+        automatic.sort_by_key(|job| {
+            (
+                job.info.state != DownloadState::Queued,
+                std::cmp::Reverse(job.order),
+            )
+        });
+        for job in automatic.into_iter().take(excess) {
+            job.cancel.cancel();
+            job.info.state = DownloadState::Cancelled;
+            events.emit(context, EventData::Download(job.info.clone()));
+        }
+        prune_downloads(&mut queue.jobs);
+        wake.notify_one();
+    } else if let Err(error) = &journal {
+        // Do not overwrite malformed or unreadable persisted intents with an
+        // empty queue. Automatic playback caching remains available.
+        events.emit(context, EventData::Warning(error.clone()));
+    }
+    queue.journal = Some(journal);
+}
+
+fn valid_download_dispatch(downloads: &Downloads, request: &VaultRequest) -> bool {
+    let VaultRequest::DownloadForOffline {
+        download_id,
+        track_id,
+        source_id,
+        pinned,
+    } = request
+    else {
+        return true;
+    };
+    downloads.lock().is_ok_and(|queue| {
+        queue.jobs.get(download_id).is_some_and(|job| {
+            job.info.state == DownloadState::Downloading
+                && job.info.track_id == *track_id
+                && job.source_id == *source_id
+                && job.requested_pinned == *pinned
+        })
+    })
+}
+
 // The actor owns all mutable sync state and exclusively performs remote writes.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Telegram + Clone + 'static>(
@@ -590,11 +1347,24 @@ async fn run<T: Telegram + Clone + 'static>(
     closed: watch::Sender<bool>,
     cancel: CancellationToken,
     cache: Option<vault_media::CacheManager>,
-    downloads: Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
+    downloads: Downloads,
     mut playback_jobs: mpsc::Receiver<PlaybackJob>,
     favorite_wake: Arc<tokio::sync::Notify>,
     download_wake: Arc<tokio::sync::Notify>,
+    download_ready: watch::Sender<bool>,
 ) {
+    if cache.is_some() {
+        recover_downloads(
+            &engine,
+            &downloads,
+            &context,
+            &events,
+            &cancel,
+            &download_wake,
+        )
+        .await;
+    }
+    download_ready.send_replace(true);
     let mut last_cursor = ProjectionObservation::default();
     let mut retry: Option<tokio::time::Instant> = None;
     let mut backoff = Duration::from_secs(2);
@@ -683,10 +1453,12 @@ async fn run<T: Telegram + Clone + 'static>(
                     VaultRequest::DownloadForOffline { download_id, .. } => Some(*download_id),
                     _ => None,
                 };
-                let result=if job.cancel.is_cancelled(){Err(ApiError::new(ErrorCode::Cancelled))}
+                let valid = valid_download_dispatch(&downloads, &job.request);
+                let result=if !valid {Err(ApiError::new(ErrorCode::Conflict))}
+                    else if job.cancel.is_cancelled(){Err(ApiError::new(ErrorCode::Cancelled))}
                     else {handle(&mut engine,job.request,&job.cancel,&context,&events,cache.as_ref(),&downloads,&import_storage).await};
-                if let (Some(id), Err(error)) = (download_id, &result) {
-                    finish_download_error(id, error, &downloads, &context, &events);
+                if valid && let (Some(id), Err(error)) = (download_id, &result) {
+                    finish_download_error(id, error, &downloads, &context, &events).await;
                 }
                 if !background_download && let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
                 if result.is_ok() && let Some(config) = new_maintenance {
@@ -697,18 +1469,20 @@ async fn run<T: Telegram + Clone + 'static>(
                 schedule_retry(&engine,&mut retry,&mut backoff);
                 let _=job.reply.send(result);
             },
-            _=download_wake.notified()=> {
+            _=download_wake.notified(),if engine.mode() == RuntimeMode::OnlineReady => {
                 if let Some((request, token)) = take_queued_download(&downloads, &context, &events) {
                     let VaultRequest::DownloadForOffline { download_id, pinned, .. } = &request else { unreachable!() };
                     let (id, pinned) = (*download_id, *pinned);
                     let result = if token.is_cancelled() { Err(ApiError::new(ErrorCode::Cancelled)) }
                         else { handle(&mut engine, request, &token, &context, &events, cache.as_ref(), &downloads, &import_storage).await };
                     if let Err(error) = result {
-                        finish_download_error(id, &error, &downloads, &context, &events);
+                        finish_download_error(id, &error, &downloads, &context, &events).await;
                         if pinned { events.emit(&context, EventData::Warning(error)); }
                     }
                     // A second eligible job may fit; yield to playback on the next select.
                     download_wake.notify_one();
+                    refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
+                    schedule_retry(&engine,&mut retry,&mut backoff);
                 }
             },
             update=updates.recv(),if listening=> {
@@ -757,8 +1531,9 @@ async fn run<T: Telegram + Clone + 'static>(
     }
     if let Ok(mut downloads) = downloads.lock() {
         for job in downloads
+            .jobs
             .values_mut()
-            .filter(|job| job.info.state == DownloadState::Queued)
+            .filter(|job| !job.requested_pinned && job.info.state == DownloadState::Queued)
         {
             job.info.state = DownloadState::Cancelled;
             job.updated = Instant::now();
@@ -858,45 +1633,120 @@ async fn collect_restore_media<T: Telegram>(
     }
     Err(ApiError::new(ErrorCode::Integrity))
 }
-fn update_download(downloads: &Arc<Mutex<HashMap<Uuid, DownloadJob>>>, info: DownloadInfo) {
-    if let Ok(mut jobs) = downloads.lock()
-        && let Some(job) = jobs.get_mut(&info.download_id)
-    {
-        job.info = info;
-        job.updated = Instant::now();
-        if !active_download(&job.info.state) {
-            job.wake.notify_one();
-        }
-    }
-}
-fn finish_download_error(
-    id: Uuid,
-    error: &ApiError,
-    downloads: &Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
+fn update_download(
+    downloads: &Downloads,
+    info: DownloadInfo,
     context: &Context,
     events: &EventBus,
 ) {
-    let info = {
-        let Ok(mut jobs) = downloads.lock() else {
-            return;
+    if let Ok(mut queue) = downloads.lock()
+        && let Some(job) = queue.jobs.get_mut(&info.download_id)
+        && job.info.state == DownloadState::Downloading
+        && !job.cancel_requested
+    {
+        job.info = info.clone();
+        job.updated = Instant::now();
+        // Serialize progress publication with cancel_download's state
+        // transition. A late range callback cannot put Downloading after an
+        // acknowledged cancellation in the event stream.
+        events.emit(context, EventData::Download(info));
+    }
+}
+
+async fn complete_download(
+    downloads: &Downloads,
+    id: Uuid,
+    outcome: Result<DownloadInfo, ApiError>,
+    context: &Context,
+    events: &EventBus,
+) {
+    let downloads = downloads.clone();
+    let completed = tokio::task::spawn_blocking(move || {
+        let mut queue = downloads
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        let Some(job) = queue.jobs.get(&id) else {
+            return Ok(None);
         };
-        let Some(job) = jobs.get_mut(&id) else { return };
         if job.info.state != DownloadState::Downloading {
-            return;
+            return Ok(None);
         }
-        job.info.state = match error.code {
-            ErrorCode::MediaSourceMissing => DownloadState::Unavailable,
-            ErrorCode::Cancelled => DownloadState::Cancelled,
-            ErrorCode::Network | ErrorCode::Timeout | ErrorCode::RateLimited => {
-                DownloadState::FailedRetryable
+        let mut info = job.info.clone();
+        let interrupted = outcome.is_err()
+            && job.requested_pinned
+            && job.cancel.is_cancelled()
+            && !job.cancel_requested;
+        match outcome {
+            Ok(completed) => info = completed,
+            Err(error) => {
+                info.state = if interrupted {
+                    DownloadState::Queued
+                } else if job.cancel_requested {
+                    DownloadState::Cancelled
+                } else {
+                    match error.code {
+                        ErrorCode::MediaSourceMissing => DownloadState::Unavailable,
+                        ErrorCode::Cancelled => DownloadState::Cancelled,
+                        ErrorCode::Network | ErrorCode::Timeout | ErrorCode::RateLimited => {
+                            DownloadState::FailedRetryable
+                        }
+                        _ => DownloadState::FailedPermanent,
+                    }
+                };
             }
-            _ => DownloadState::FailedPermanent,
+        }
+        let persistence_error = if job.requested_pinned && !interrupted {
+            let source_id = job.source_id;
+            queue
+                .journal_mut()
+                .and_then(|journal| {
+                    journal.put(DownloadReceipt {
+                        source_id,
+                        info: info.clone(),
+                    })
+                })
+                .err()
+        } else {
+            None
         };
+        let job = queue
+            .jobs
+            .get_mut(&id)
+            .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        job.info = info.clone();
         job.updated = Instant::now();
         job.wake.notify_one();
-        job.info.clone()
-    };
-    events.emit(context, EventData::Download(info));
+        Ok::<_, ApiError>(Some((info, persistence_error)))
+    })
+    .await;
+    match completed {
+        Ok(Ok(Some((info, persistence_error)))) => {
+            events.emit(context, EventData::Download(info));
+            if let Some(error) = persistence_error {
+                events.emit(context, EventData::Warning(error));
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => {
+            events.emit(context, EventData::Warning(error));
+        }
+        Err(_) => {
+            events.emit(
+                context,
+                EventData::Warning(ApiError::new(ErrorCode::Internal)),
+            );
+        }
+    }
+}
+
+async fn finish_download_error(
+    id: Uuid,
+    error: &ApiError,
+    downloads: &Downloads,
+    context: &Context,
+    events: &EventBus,
+) {
+    complete_download(downloads, id, Err(error.clone()), context, events).await;
 }
 fn report_error(result: &Result<(), SyncError>, context: &Context, events: &EventBus) {
     // Error conversion takes ownership; use only a safe category for background errors.
@@ -997,7 +1847,7 @@ async fn handle<T: Telegram + Clone + 'static>(
     context: &Context,
     events: &EventBus,
     cache: Option<&vault_media::CacheManager>,
-    downloads: &Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
+    downloads: &Downloads,
     import_storage: &Result<crate::imports::Storage, ApiError>,
 ) -> Result<VaultResponse, ApiError> {
     Ok(match request {
@@ -1408,6 +2258,9 @@ async fn handle<T: Telegram + Clone + 'static>(
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
             let cache = cache.ok_or_else(|| ApiError::new(ErrorCode::Storage))?;
+            if cancel.is_cancelled() {
+                return Err(ApiError::new(ErrorCode::Cancelled));
+            }
             let key = media_cache_key(track_id, source_id);
             // Invalid cached media is a miss, not a fatal download error.
             // Keep the old index entry until verified publication: the cache
@@ -1421,11 +2274,13 @@ async fn handle<T: Telegram + Clone + 'static>(
                     total_bytes: Some(lease.entry.size_bytes),
                     pinned: lease.entry.pinned || pinned,
                 };
+                if cancel.is_cancelled() {
+                    return Err(ApiError::new(ErrorCode::Cancelled));
+                }
                 if pinned && !lease.entry.pinned {
                     cache.pin(&key, true).map_err(ApiError::from)?;
                 }
-                update_download(downloads, info.clone());
-                events.emit(context, EventData::Download(info.clone()));
+                complete_download(downloads, download_id, Ok(info.clone()), context, events).await;
                 VaultResponse::Download(info)
             } else {
                 let (file, expected_sha, total) =
@@ -1443,8 +2298,8 @@ async fn handle<T: Telegram + Clone + 'static>(
                         .find(|entry| entry.key == key)
                         .map(|entry| entry.sha256),
                 };
-                if let Ok(mut jobs) = downloads.lock()
-                    && let Some(job) = jobs.get_mut(&download_id)
+                if let Ok(mut queue) = downloads.lock()
+                    && let Some(job) = queue.jobs.get_mut(&download_id)
                 {
                     job.info.total_bytes = Some(total);
                     job.updated = Instant::now();
@@ -1461,6 +2316,7 @@ async fn handle<T: Telegram + Clone + 'static>(
                 let download_cancel = downloads
                     .lock()
                     .map_err(|_| ApiError::new(ErrorCode::Internal))?
+                    .jobs
                     .get(&download_id)
                     .map(|job| job.cancel.clone())
                     .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -1493,8 +2349,12 @@ async fn handle<T: Telegram + Clone + 'static>(
                                 total_bytes: Some(total),
                                 pinned,
                             };
-                            update_download(&progress_downloads, info.clone());
-                            progress_events.emit(&progress_context, EventData::Download(info));
+                            update_download(
+                                &progress_downloads,
+                                info,
+                                &progress_context,
+                                &progress_events,
+                            );
                         },
                     )
                     .await;
@@ -1508,8 +2368,14 @@ async fn handle<T: Telegram + Clone + 'static>(
                                 total_bytes: Some(lease.entry.size_bytes),
                                 pinned: lease.entry.pinned,
                             };
-                            update_download(&task_downloads, info.clone());
-                            task_events.emit(&task_context, EventData::Download(info));
+                            complete_download(
+                                &task_downloads,
+                                download_id,
+                                Ok(info),
+                                &task_context,
+                                &task_events,
+                            )
+                            .await;
                             // Refresh the downloaded library filter once, after
                             // verification, rather than on every range update.
                             if let Ok(cursor) = reader.cursor().await {
@@ -1529,15 +2395,16 @@ async fn handle<T: Telegram + Clone + 'static>(
                                 &task_downloads,
                                 &task_context,
                                 &task_events,
-                            );
+                            )
+                            .await;
                             if pinned {
                                 task_events.emit(&task_context, EventData::Warning(error));
                             }
                         }
                     }
                 });
-                if let Ok(mut jobs) = downloads.lock()
-                    && let Some(job) = jobs.get_mut(&download_id)
+                if let Ok(mut queue) = downloads.lock()
+                    && let Some(job) = queue.jobs.get_mut(&download_id)
                 {
                     job.task = Some(task);
                 }
@@ -1559,17 +2426,17 @@ async fn handle<T: Telegram + Clone + 'static>(
             let cache = cache.ok_or_else(|| ApiError::new(ErrorCode::Storage))?;
             VaultResponse::CacheStats(cache.stats().map_err(ApiError::from)?)
         }
-        VaultRequest::SetCacheQuota { bytes } => {
-            if bytes == 0 {
-                return Err(ApiError::new(ErrorCode::InvalidInput));
-            }
-            let cache = cache
-                .ok_or_else(|| ApiError::new(ErrorCode::Storage))?
-                .clone();
-            let stats = tokio::task::spawn_blocking(move || cache.set_quota(bytes))
-                .await
-                .map_err(|_| ApiError::new(ErrorCode::Internal))??;
-            VaultResponse::CacheStats(stats)
+        VaultRequest::PauseDownload { .. } | VaultRequest::ResumeDownload { .. } => {
+            // These operate on the durable queue with its own transaction
+            // fence, ahead of the network actor's ordinary request lane.
+            return Err(ApiError::new(ErrorCode::Conflict));
+        }
+        VaultRequest::SetCacheQuota { .. } => {
+            // Profile quota changes must atomically publish backend.json and
+            // index.json through Backend::service_request's undo journal.
+            // A standalone service has no exclusive ProfileLease/config path;
+            // silently updating only its cache index would break recovery.
+            return Err(ApiError::new(ErrorCode::Conflict));
         }
         VaultRequest::ClearLocalCache => {
             let cache = cache

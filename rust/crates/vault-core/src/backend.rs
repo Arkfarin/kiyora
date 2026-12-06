@@ -177,7 +177,7 @@ impl ClosingPlayback {
 }
 impl Session {
     fn take_playback(&mut self) -> ClosingPlayback {
-        self.staged_successor = None;
+        self.settle_staged_successor(true);
         ClosingPlayback {
             engine: self.playback.take(),
             writer: self.listening_writer.take(),
@@ -187,6 +187,7 @@ impl Session {
         self.take_playback().close().await
     }
     fn invalidate_playback(&mut self) {
+        self.settle_staged_successor(true);
         self.playback_cancel.cancel();
         self.staged_successor = None;
         self.playback_ticket = Uuid::new_v4();
@@ -365,6 +366,10 @@ impl Backend {
         let (lease, config, reader, cache, repair_required, jobs) =
             tokio::task::spawn_blocking(move || {
                 let lease = store.acquire(id)?;
+                vault_media::CacheManager::recover_profile_quota(
+                    &lease.cache_path(),
+                    &lease.directory().join("backend.json"),
+                )?;
                 let config = load_config(&lease)?;
                 save_config(&lease, &config)?;
                 crate::recovery::resume_install(&lease.database_path())?;
@@ -393,7 +398,13 @@ impl Backend {
             })
             .await
             .map_err(|_| ApiError::new(ErrorCode::Internal))??;
-        let old = self.session.lock().await.take();
+        let old = {
+            let mut guard = self.session.lock().await;
+            if let Some(session) = guard.as_mut() {
+                session.settle_staged_successor(true);
+            }
+            guard.take()
+        };
         *self
             .job_access
             .lock()
@@ -778,11 +789,12 @@ impl Backend {
             .await
     }
     async fn playback_generation(&self, session_id: Uuid) -> Result<Uuid, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let session = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
+        self.reconcile_staged_successor(session, false);
         Ok(session.playback_ticket)
     }
     async fn play_track_inner(
@@ -900,6 +912,7 @@ impl Backend {
                 listening,
             ));
             let events = self.events.clone();
+            let mut library_events = events.subscribe();
             let context = session.context.clone();
             let weak_session = Arc::downgrade(&self.session);
             let session_transition = self.session_transition.clone();
@@ -922,6 +935,7 @@ impl Backend {
                     std::time::Instant,
                 )> = None;
                 loop {
+                    let mut projection_change = None;
                     let action = tokio::select! {
                         biased;
                         direction = navigation.recv(), if navigation_open => {
@@ -935,6 +949,19 @@ impl Backend {
                         _ = async { if let Some(job) = &mut pending { job.await } }, if pending.is_some() => {
                             pending = deferred_end.take();
                             continue;
+                        },
+                        event = library_events.recv() => {
+                            match event {
+                                Ok(event) if event.context.session_id == context.session_id => {
+                                    if let EventData::Library { cursor } = event.data {
+                                        projection_change = Some(Some(cursor));
+                                    } else { continue; }
+                                }
+                                Ok(_) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => projection_change = Some(None),
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                            None
                         },
                     };
                     let Some(session) = weak_session.upgrade() else {
@@ -951,6 +978,19 @@ impl Backend {
                         job_access: job_access.clone(),
                         import_resolver: import_resolver.clone(),
                     };
+                    if let Some(cursor) = projection_change {
+                        let mut guard = backend.session.lock().await;
+                        if let Some(s) = guard.as_mut().filter(|s| {
+                            s.context.session_id == context.session_id
+                                && s.playback.as_ref().is_some_and(|engine| {
+                                    engine.state_changes().same_channel(&changes)
+                                })
+                        }) && s.staged_projection_changed(cursor.as_deref())
+                        {
+                            backend.reconcile_staged_successor(s, true);
+                        }
+                        continue;
+                    }
                     if let Some(action) = action {
                         use vault_media::PlaybackNavigation;
                         let action = match action {
@@ -1021,7 +1061,27 @@ impl Backend {
                         continue;
                     }
                     let value = changes.borrow_and_update().clone();
-                    events.emit(&context, EventData::Playback(value.clone()));
+                    // Reconcile the mixer CAS before publishing state or
+                    // interpreting Ended. The queue position and playback ID
+                    // must follow an adopted duplicate occurrence as well.
+                    let event_context = {
+                        let mut guard = backend.session.lock().await;
+                        let Some(s) = guard.as_mut().filter(|s| {
+                            s.context.session_id == context.session_id
+                                && s.playback.as_ref().is_some_and(|engine| {
+                                    engine.state_changes().same_channel(&changes)
+                                })
+                        }) else {
+                            break;
+                        };
+                        backend.reconcile_staged_successor(s, false);
+                        if matches!(&value, vault_media::PlaybackState::Ended { playback_id, .. } if s.playback_id != Some(*playback_id))
+                        {
+                            continue;
+                        }
+                        s.context.clone()
+                    };
+                    events.emit(&event_context, EventData::Playback(value.clone()));
                     // Sample progress outside the callback. A short lock is
                     // taken only for periodic checkpoints or pause/seek changes.
                     let sample = *progress_changes.borrow();
@@ -1037,7 +1097,7 @@ impl Backend {
                         if should_save {
                             let mut guard = backend.session.lock().await;
                             if let Some(s) = guard.as_mut().filter(|s| {
-                                s.context == context
+                                s.context.session_id == context.session_id
                                     && s.playback.as_ref().is_some_and(|engine| {
                                         engine.state_changes().same_channel(&changes)
                                     })
@@ -1190,7 +1250,8 @@ impl Backend {
                                 && !cancel.is_cancelled()
                         }) && let Some(engine) = &s.playback
                         {
-                            let _ = engine.set_artwork(track_id, bytes);
+                            let _ =
+                                engine.set_artwork_for_occurrence(track_id, s.playback_id, bytes);
                         }
                     }
                 }
@@ -1201,11 +1262,12 @@ impl Backend {
         &self,
         session_id: Uuid,
     ) -> Result<vault_media::PlaybackState, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let session = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
+        self.reconcile_staged_successor(session, false);
         if let Some(engine) = &session.playback {
             return Ok(engine.state());
         }
@@ -1265,9 +1327,9 @@ impl Backend {
         action: PlaybackAction,
         expected_engine: Option<&tokio::sync::watch::Receiver<vault_media::PlaybackState>>,
     ) -> Result<Option<PendingPlayback>, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let session = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
         if let Some(expected) = expected_engine
@@ -1278,17 +1340,23 @@ impl Backend {
         {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
+        self.reconcile_staged_successor(session, true);
         if action == PlaybackAction::Previous
             && session.playback_id.is_some()
             && let Some(engine) = &session.playback
         {
-            let state = engine.state();
-            if let vault_media::PlaybackState::Playing { position_ms, .. }
-            | vault_media::PlaybackState::Paused { position_ms, .. }
-            | vault_media::PlaybackState::Buffering { position_ms, .. } = state
-                && (position_ms > 3000
-                    || (session.queue.info().position == Some(0)
-                        && session.queue.info().repeat != RepeatMode::Queue))
+            let position_ms = engine
+                .progress()
+                .filter(|sample| Some(sample.playback_id) == session.playback_id)
+                .map_or(0, |sample| sample.position_ms);
+            if matches!(
+                engine.state(),
+                vault_media::PlaybackState::Playing { .. }
+                    | vault_media::PlaybackState::Paused { .. }
+                    | vault_media::PlaybackState::Buffering { .. }
+            ) && (position_ms > 3000
+                || (session.queue.info().position == Some(0)
+                    && session.queue.info().repeat != RepeatMode::Queue))
             {
                 engine.seek(0)?;
                 return Ok(None);
@@ -1334,6 +1402,10 @@ impl Backend {
         {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
+        self.reconcile_staged_successor(
+            session,
+            matches!(action, PlaybackAction::Stop | PlaybackAction::Seek(_)),
+        );
         if action == PlaybackAction::Stop {
             session.invalidate_playback();
             session.queue.reset_progress();
@@ -2485,6 +2557,24 @@ impl Backend {
         if cancel.is_cancelled() {
             return Err(ApiError::new(ErrorCode::Cancelled));
         }
+        // Track mutations may change a cached successor without changing the
+        // queue revision. Cancel before handing the request to the service.
+        if matches!(
+            &request,
+            VaultRequest::RewriteTrack { .. }
+                | VaultRequest::EditMetadata { .. }
+                | VaultRequest::RelinkSource { .. }
+                | VaultRequest::Sync
+                | VaultRequest::ImportBackup { .. }
+        ) || matches!(&request, VaultRequest::Mutate(mutation) if matches!(mutation.action, vault_domain::Action::TrackRegister { .. } | vault_domain::Action::TrackMetadataUpdate { .. } | vault_domain::Action::TrackMediaReplace { .. } | vault_domain::Action::TrackDelete {} | vault_domain::Action::SourceRelink { .. }))
+        {
+            let mut guard = self.session.lock().await;
+            let s = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            self.reconcile_staged_successor(s, true);
+        }
         if let VaultRequest::Mutate(mutation) = &request
             && matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
         {
@@ -2581,26 +2671,10 @@ impl Backend {
                 let plan = s.cache.prepare_quota(bytes)?;
                 let mut next_config = s.config.clone();
                 next_config.cache_quota_bytes = bytes;
-                if let Err(error) = save_config(&s.lease, &next_config) {
-                    // A directory fsync can fail after atomic rename already
-                    // published the new config. Best-effort restore the old
-                    // config; no eviction has happened in either case.
-                    let _ = save_config(&s.lease, &s.config);
-                    return Err(error);
-                }
-                let stats = match plan.stats() {
-                    Ok(stats) => stats,
-                    Err(error) => {
-                        let _ = save_config(&s.lease, &s.config);
-                        return Err(error.into());
-                    }
-                };
-                if let Err(error) = plan.commit() {
-                    // An index publication failure before rename is harmless
-                    // to the media files. Try to roll back the profile config.
-                    let _ = save_config(&s.lease, &s.config);
-                    return Err(error.into());
-                }
+                let stats = plan.stats()?;
+                let encoded = serde_json::to_vec(&next_config)
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+                plan.commit_profile(&s.lease.directory().join("backend.json"), &encoded)?;
                 s.config = next_config;
                 Ok(VaultResponse::CacheStats(stats))
             })
@@ -2807,7 +2881,13 @@ impl Backend {
         {
             jobs.cancel_all();
         }
-        let session = self.session.lock().await.take();
+        let session = {
+            let mut guard = self.session.lock().await;
+            if let Some(session) = guard.as_mut() {
+                session.settle_staged_successor(true);
+            }
+            guard.take()
+        };
         if let Some(session) = session {
             close_session(session).await?;
         }
@@ -2897,12 +2977,16 @@ fn start_session_service(s: &mut Session, mut context: Context, events: &EventBu
             vault: None,
         },
     };
+    if s.context != context {
+        s.settle_staged_successor(true);
+    }
     s.context = context;
     events.emit(&s.context, EventData::Runtime(status.clone()));
     status
 }
 
 async fn close_session(mut session: Session) -> Result<(), ApiError> {
+    session.settle_staged_successor(true);
     session.checkpoint_playback_progress();
     session.playback_cancel.cancel();
     session.staged_successor = None;
@@ -3249,6 +3333,7 @@ fn load_config(lease: &ProfileLease) -> Result<ProfileConfig, ApiError> {
     Ok(config)
 }
 fn save_config(lease: &ProfileLease, config: &ProfileConfig) -> Result<(), ApiError> {
+    vault_media::CacheManager::ensure_profile_quota_clean(&lease.cache_path())?;
     save_config_with_hook(lease.directory(), config, |_| Ok(()))
 }
 
@@ -3410,7 +3495,8 @@ mod quota_config_transaction_tests {
                 }
             });
             assert!(result.is_err());
-            // This is the same rollback attempted by SetCacheQuota on error.
+            // Exercise the independent config writer; SetCacheQuota now uses
+            // the cache's durable undo journal instead of this manual rollback.
             save_config_with_hook(dir.path(), &old, |_| Ok(())).unwrap();
             drop(planned);
 
@@ -3431,5 +3517,97 @@ mod quota_config_transaction_tests {
             let reopened = vault_media::CacheManager::open(&root, 120).unwrap();
             assert_eq!(reopened.entries().unwrap(), entries);
         }
+    }
+
+    #[tokio::test]
+    async fn profile_switch_recovers_pending_quota_before_cache_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ProfileStore::at(dir.path()).unwrap();
+        let backend = Backend::new(ProfileStore::at(dir.path()).unwrap(), "missing-tdjson.so");
+        let profile = backend.create_profile("Quota recovery".into()).unwrap();
+        let session_id = backend
+            .switch_profile(profile.profile_id)
+            .await
+            .unwrap()
+            .context
+            .session_id;
+        let cancel = CancellationToken::new();
+        backend
+            .service_request(
+                session_id,
+                VaultRequest::SetCacheQuota { bytes: 160 },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let (root, config_path, entries) = {
+            let guard = backend.session.lock().await;
+            let session = guard.as_ref().unwrap();
+            for (key, pinned) in [("pinned", true), ("victim", false)] {
+                let source = dir.path().join(format!("{key}.source"));
+                let bytes = vec![key.as_bytes()[0]; 40];
+                std::fs::write(&source, &bytes).unwrap();
+                let digest = hex::encode(Sha256::digest(&bytes));
+                drop(
+                    session
+                        .cache
+                        .insert(key.into(), &source, &digest, pinned)
+                        .unwrap(),
+                );
+            }
+            (
+                session.lease.cache_path(),
+                session.lease.directory().join("backend.json"),
+                session.cache.entries().unwrap(),
+            )
+        };
+        backend.shutdown().await.unwrap();
+
+        // Emulate interruption after both new files were published, but before
+        // the undo journal was removed. Reconcile would otherwise delete the
+        // now-unindexed victim before the failed shrink can be rolled back.
+        let old_config = std::fs::read(&config_path).unwrap();
+        let index_path = root.join("index.json");
+        let old_index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&index_path).unwrap()).unwrap();
+        let journal = root.join("quota-undo.v1.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(
+                &serde_json::json!({"schema": 1, "old_config": old_config, "old_index": old_index}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut new_index = old_index.clone();
+        new_index["entries"]
+            .as_object_mut()
+            .unwrap()
+            .remove("victim");
+        std::fs::write(&index_path, serde_json::to_vec(&new_index).unwrap()).unwrap();
+        let mut new_config: ProfileConfig = serde_json::from_slice(&old_config).unwrap();
+        new_config.cache_quota_bytes = 40;
+        std::fs::write(&config_path, serde_json::to_vec(&new_config).unwrap()).unwrap();
+        {
+            let lease = store.acquire(profile.profile_id).unwrap();
+            assert_eq!(
+                save_config(&lease, &new_config).unwrap_err().code,
+                ErrorCode::Conflict
+            );
+        }
+        let reopened = backend.switch_profile(profile.profile_id).await.unwrap();
+        assert_ne!(reopened.context.session_id, session_id);
+        {
+            let guard = backend.session.lock().await;
+            let session = guard.as_ref().unwrap();
+            assert_eq!(session.config.cache_quota_bytes, 160);
+            assert_eq!(session.cache.stats().unwrap().quota_bytes, 160);
+            assert_eq!(session.cache.entries().unwrap(), entries);
+            assert!(!journal.exists());
+            for entry in &entries {
+                assert!(root.join(format!("{}.media", entry.file_id)).exists());
+            }
+        }
+        backend.shutdown().await.unwrap();
     }
 }

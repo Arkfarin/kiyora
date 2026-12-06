@@ -92,6 +92,7 @@ object FlutterNativeBridge {
                 done(true)
             }
             "prepare" -> NativePlayback.prepare(owner, JSONObject(payload), done)
+            "handoff" -> done(NativePlayback.handoff(owner, JSONObject(payload)))
             "resume" -> NativePlayback.resume(owner, done)
             "pause" -> { NativePlayback.pause(owner); done(true) }
             "update" -> { NativePlayback.update(owner, JSONObject(payload)); done(true) }

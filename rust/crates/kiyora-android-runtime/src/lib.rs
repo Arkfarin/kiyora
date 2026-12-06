@@ -245,6 +245,18 @@ impl PlatformPlaybackSession for MediaSession {
             serde_json::to_string(metadata).map_err(|_| PlaybackError::DeviceUnavailable)?,
         )
     }
+    fn supports_gapless_handoff(&self) -> bool {
+        true
+    }
+    fn handoff_metadata(&mut self, metadata: &PlaybackMetadata) -> Result<(), PlaybackError> {
+        self.send(
+            "handoff",
+            serde_json::to_string(metadata).map_err(|_| PlaybackError::DeviceUnavailable)?,
+        )?;
+        self.finishing_track = false;
+        self.last_update = None;
+        Ok(())
+    }
     fn pause(&mut self) -> Result<(), PlaybackError> {
         self.last_update = None;
         self.send("pause", String::new())

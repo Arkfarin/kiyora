@@ -520,6 +520,12 @@ pub enum VaultRequest {
     CancelDownload {
         download_id: Uuid,
     },
+    PauseDownload {
+        download_id: Uuid,
+    },
+    ResumeDownload {
+        download_id: Uuid,
+    },
     PinCachedMedia {
         track_id: Uuid,
         source_id: Uuid,
@@ -574,6 +580,7 @@ pub enum DownloadState {
     RemoteOnly,
     Queued,
     Downloading,
+    Paused,
     PartiallyCached,
     FullyCached,
     FailedRetryable,

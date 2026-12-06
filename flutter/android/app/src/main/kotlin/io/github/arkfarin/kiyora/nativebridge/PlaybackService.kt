@@ -116,6 +116,12 @@ internal class PlaybackFocusState {
     fun publishedKind(kind: String): String =
         if (!allowed && (kind == "playing" || kind == "buffering")) "paused" else kind
 
+    // A PCM boundary can keep the same device and foreground service only
+    // while the OS still authorizes audio. Metadata-only advancement must
+    // never request focus or turn a paused session back into playback.
+    fun permitsMetadataHandoff(foreground: Boolean, registrationCurrent: Boolean, sessionActive: Boolean): Boolean =
+        granted && allowed && foreground && registrationCurrent && sessionActive
+
     fun preservePausedRegistration(foreground: Boolean, beginPending: Boolean, lastPublished: String?): Boolean =
         !foreground && !allowed && !beginPending && lastPublished == "paused"
 
@@ -295,6 +301,46 @@ class PlaybackService : Service() {
             .putLong(MediaMetadata.METADATA_KEY_DURATION, metadata.optLong("duration_ms", 0))
         artwork?.let { builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
         session?.setMetadata(builder.build())
+    }
+
+    /** Change the title/artwork of a continuous PCM boundary in place.
+     * This is only called on main after a fenced Rust transition. It does not
+     * promote a detached service, request audio focus, or reattach the player.
+     */
+    internal fun handoffMetadata(registration: NativePlayback.Registration, metadata: org.json.JSONObject): Boolean {
+        if (!focus.permitsMetadataHandoff(
+                foreground = foreground,
+                registrationCurrent = active === registration && NativePlayback.owns(registration, this),
+                sessionActive = session?.isActive == true,
+            ) || registration.state.optString("state") != "playing") return false
+
+        val previousMetadata = registration.metadata
+        val previousState = registration.state
+        val previousArtwork = artwork
+        val previousArtworkTrack = artworkTrack
+        registration.metadata = metadata
+        registration.state = org.json.JSONObject()
+            .put("state", "playing")
+            .put("position_ms", 0L)
+        registration.lastUpdateMs = SystemClock.elapsedRealtime()
+        artwork = null
+        artworkTrack = metadata.optString("track_id")
+        return try {
+            publishMetadata()
+            updatePlayback(publishNotification = false)
+            // Already foreground and focus-authorized. Update only the
+            // visible title and controls on the current notification.
+            notifications.notify(NOTIFICATION, notification())
+            true
+        } catch (error: Exception) {
+            registration.metadata = previousMetadata
+            registration.state = previousState
+            artwork = previousArtwork
+            artworkTrack = previousArtworkTrack
+            try { publishMetadata() } catch (_: Exception) {}
+            android.util.Log.w("KiyoraPlayback", "Seamless metadata update rejected", error)
+            false
+        }
     }
 
     internal fun setArtwork(trackId: String, bytes: ByteArray) {

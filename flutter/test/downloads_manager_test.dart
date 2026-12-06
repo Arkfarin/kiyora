@@ -35,10 +35,61 @@ class _DownloadsApi extends TestApi {
   int reads = 0;
   bool failRead = false;
   bool failCancel = false;
+  bool failChange = false;
   Completer<offline.DownloadList>? readGate;
   Completer<void>? cancelGate;
+  Completer<void>? changeGate;
   Completer<auth.Operation>? operationGate;
   final cancels = <(String, String)>[];
+  final pauses = <(String, String)>[];
+  final resumes = <(String, String)>[];
+
+  offline.Download _changeRow(String id, offline.Availability state) {
+    if (failChange) throw StateError('change failed');
+    final previous = rows.firstWhere((row) => row.download.id == id);
+    final changed = offline.Download(
+      id: previous.download.id,
+      trackId: previous.download.trackId,
+      state: state,
+      bytesDownloaded: previous.download.bytesDownloaded,
+      totalBytes: previous.download.totalBytes,
+      pinned: previous.download.pinned,
+    );
+    rows = [
+      for (final row in rows)
+        if (row.download.id == id)
+          offline.DownloadRow(
+            download: changed,
+            title: row.title,
+            artist: row.artist,
+          )
+        else
+          row,
+    ];
+    return changed;
+  }
+
+  @override
+  Future<offline.Download> crateApiOfflinePause({
+    required String sessionId,
+    required String downloadId,
+    required auth.Operation operation,
+  }) async {
+    pauses.add((sessionId, downloadId));
+    await changeGate?.future;
+    return _changeRow(downloadId, offline.Availability.paused);
+  }
+
+  @override
+  Future<offline.Download> crateApiOfflineResume({
+    required String sessionId,
+    required String downloadId,
+    required auth.Operation operation,
+  }) async {
+    resumes.add((sessionId, downloadId));
+    await changeGate?.future;
+    return _changeRow(downloadId, offline.Availability.queued);
+  }
 
   @override
   Future<offline.DownloadList> crateApiOfflineDownloads({
@@ -299,6 +350,96 @@ void main() {
       await tester.pump();
       expect(native.cancels.length, 2);
       expect(find.textContaining('Отмена загрузки…'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'pause survives list refresh and resumes without creating a new job',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [
+          row(
+            'manual',
+            offline.Availability.downloading,
+            title: 'Manual',
+            bytes: 512,
+          ),
+        ];
+      final backend = await mount(tester, native);
+      expect(find.byTooltip('Приостановить загрузку'), findsOneWidget);
+      expect(find.byTooltip('Отменить загрузку'), findsOneWidget);
+      await tester.tap(find.byTooltip('Приостановить загрузку'));
+      await tester.pump();
+      expect(native.pauses, [('session', 'manual')]);
+      expect(find.textContaining('Загрузка приостановлена'), findsOneWidget);
+      expect(find.byTooltip('Продолжить загрузку'), findsOneWidget);
+      expect(backend.busy, isFalse);
+      await tester.tap(find.byTooltip('Продолжить загрузку'));
+      await tester.pump();
+      expect(native.resumes, [('session', 'manual')]);
+      expect(find.textContaining('В очереди на загрузку'), findsOneWidget);
+      expect(find.byTooltip('Приостановить загрузку'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'retry action uses existing id and a failed request can be retried',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [
+          row('retry-id', offline.Availability.failedRetryable, title: 'Retry'),
+        ]
+        ..failChange = true;
+      await mount(tester, native);
+      expect(find.byTooltip('Повторить загрузку'), findsOneWidget);
+      await tester.tap(find.byTooltip('Повторить загрузку'));
+      await tester.pump();
+      expect(native.resumes, [('session', 'retry-id')]);
+      expect(find.text('Не удалось выполнить действие'), findsOneWidget);
+      native.failChange = false;
+      await tester.tap(find.byTooltip('Повторить загрузку'));
+      await tester.pump();
+      expect(native.resumes, [
+        ('session', 'retry-id'),
+        ('session', 'retry-id'),
+      ]);
+      expect(find.textContaining('В очереди на загрузку'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'pausing is single-flight and profile switch fences a late response',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [row('stale', offline.Availability.queued, title: 'Stale')]
+        ..changeGate = Completer<void>();
+      final backend = await mount(tester, native);
+      await tester.tap(find.byTooltip('Приостановить загрузку'));
+      await tester.pump();
+      expect(native.pauses, [('session', 'stale')]);
+      expect(
+        tester
+            .widget<IconButton>(
+              find.byWidgetPredicate(
+                (w) => w is IconButton && w.tooltip == 'Приостановить загрузку',
+              ),
+            )
+            .onPressed,
+        isNull,
+      );
+      backend.session = const api.Session(
+        profileId: 'different',
+        sessionId: 'other-session',
+      );
+      backend.notifyListeners();
+      native.changeGate!.complete();
+      await tester.pump();
+      expect(find.text('Stale'), findsNothing);
+      expect(find.textContaining('Активный профиль изменился'), findsOneWidget);
+      expect(native.pauses.length, 1);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

@@ -3,11 +3,27 @@ use super::*;
 /// Deduplicate only the membership request, never the occurrence list.
 fn unique_track_ids(tracks: &[Uuid]) -> Vec<Uuid> {
     let mut seen = std::collections::HashSet::new();
-    tracks
-        .iter()
-        .copied()
-        .filter(|id| seen.insert(*id))
-        .collect()
+    let mut unique = Vec::new();
+    let mut previous = None;
+    for &id in tracks {
+        // Repeated occurrences often come in runs (including Repeat-like
+        // playlists). Avoid hashing the same ID for each adjacent occurrence.
+        if previous != Some(id) && seen.insert(id) {
+            unique.push(id);
+        }
+        previous = Some(id);
+    }
+    unique
+}
+
+/// Validate the persisted occurrence permutation in linear time without
+/// cloning and sorting the entire rank array.
+fn valid_occurrence_ranks(ranks: &[usize]) -> bool {
+    let mut seen = vec![false; ranks.len()];
+    ranks.iter().all(|&rank| {
+        seen.get_mut(rank)
+            .is_some_and(|entry| !std::mem::replace(entry, true))
+    })
 }
 
 /// Seeded Fisher–Yates over paired occurrence ranks and IDs. One random
@@ -106,11 +122,83 @@ pub(super) struct StagedSuccessor {
     fence: SuccessorFence,
     cancel: CancellationToken,
     prepared: Option<PreparedSuccessor>,
+    armed: Option<ArmedSuccessor>,
+    projection_cursor: Option<String>,
+}
+
+struct ArmedSuccessor {
+    track: vault_domain::Track,
+    transition: vault_media::GaplessTransition,
+}
+
+pub(super) struct AdoptedSuccessor {
+    track: vault_domain::Track,
 }
 
 impl Drop for StagedSuccessor {
     fn drop(&mut self) {
+        if let Some(armed) = &self.armed {
+            armed.transition.cancel();
+        }
         self.cancel.cancel();
+    }
+}
+
+impl Session {
+    pub(super) fn staged_projection_changed(&self, cursor: Option<&str>) -> bool {
+        self.staged_successor
+            .as_ref()
+            .is_some_and(|slot| cursor.is_none() || slot.projection_cursor.as_deref() != cursor)
+    }
+
+    /// The session lock serializes all queue mutations with this decision.
+    /// Cancellation and the audio boundary compete for the same CAS: when
+    /// the mixer wins, the new occurrence becomes authoritative first.
+    pub(super) fn settle_staged_successor(
+        &mut self,
+        cancel_pending: bool,
+    ) -> Option<AdoptedSuccessor> {
+        let slot = self.staged_successor.as_ref()?;
+        if cancel_pending && let Some(armed) = &slot.armed {
+            armed.transition.cancel();
+        }
+        if !slot
+            .armed
+            .as_ref()
+            .is_some_and(|armed| armed.transition.is_adopted())
+        {
+            if cancel_pending
+                || slot
+                    .armed
+                    .as_ref()
+                    .is_some_and(|armed| armed.transition.is_cancelled())
+            {
+                self.staged_successor = None;
+            }
+            return None;
+        }
+        let mut slot = self.staged_successor.take()?;
+        let armed = slot.armed.take()?;
+        if !slot.fence.matches(self) {
+            // Defensive fail-closed: a missed mutation hook must never
+            // publish or continue playing a stale queue occurrence.
+            if let Some(engine) = &self.playback {
+                let _ = engine.stop();
+            }
+            self.invalidate_playback();
+            return None;
+        }
+        self.queue.position = Some(slot.fence.to);
+        self.queue.reset_progress();
+        self.queue.revision = self.queue.revision.wrapping_add(1);
+        self.queue.checkpoint(&self.lease);
+        self.playback_cancel.cancel();
+        self.playback_cancel = CancellationToken::new();
+        self.playback_ticket = Uuid::new_v4();
+        self.playback_id = Some(armed.transition.playback_id());
+        self.restore_pending = false;
+        self.checkpoint_playback_progress();
+        Some(AdoptedSuccessor { track: armed.track })
     }
 }
 
@@ -276,13 +364,25 @@ impl QueuePersistence {
                 let mut last_error = None;
                 while receiver.recv().is_ok() {
                     // Merge a rapid burst of Next/Previous or queue edits.
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    while receiver.try_recv().is_ok() {}
+                    // A closing profile needs its final snapshot immediately,
+                    // so interrupt the debounce when its sender disconnects.
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(120);
+                    loop {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() || receiver.recv_timeout(remaining).is_err() {
+                            break;
+                        }
+                    }
                     let save = std::mem::take(
                         &mut *shared
                             .lock()
                             .map_err(|_| ApiError::new(ErrorCode::Internal))?,
                     );
+                    if save.queue.is_none() && save.progress.is_none() {
+                        continue;
+                    }
                     if let Err(error) = persist_pending(&directory, save) {
                         last_error = Some(error);
                         tracing::warn!("could not checkpoint playback state");
@@ -518,9 +618,7 @@ impl Queue {
             let count = saved.tracks.len();
             let valid_position = saved.position.is_none_or(|p| p < count);
             if count <= 100_000 && valid_position && saved.order.len() == count {
-                let mut ranks = saved.order.clone();
-                ranks.sort_unstable();
-                if ranks.iter().copied().eq(0..count) {
+                if valid_occurrence_ranks(&saved.order) {
                     if let Some(preferences) = saved.preferences {
                         queue.repeat = preferences.repeat;
                         queue.shuffle = preferences.shuffle;
@@ -567,11 +665,28 @@ impl Queue {
     }
 }
 impl Backend {
+    pub(super) fn reconcile_staged_successor(&self, session: &mut Session, cancel_pending: bool) {
+        if let Some(adopted) = session.settle_staged_successor(cancel_pending) {
+            self.events
+                .emit(&session.context, EventData::Queue(session.queue.info()));
+            self.publish_playback_artwork(
+                session.context.session_id,
+                adopted.track.track_id,
+                session.playback_ticket,
+                &session.playback_cancel,
+                adopted.track.metadata.artwork.is_some(),
+            );
+            if !cancel_pending {
+                self.stage_successor(session);
+            }
+        }
+    }
+
     /// Called with the session lock held, but only snapshots and schedules work.
     /// Cache verification and decoder startup run outside the lock. Replacing
     /// the slot cancels old speculative work without delaying transport calls.
     pub(super) fn stage_successor(&self, session: &mut Session) {
-        session.staged_successor = None;
+        self.reconcile_staged_successor(session, true);
         let Some(fence) = SuccessorFence::for_session(session) else {
             return;
         };
@@ -581,11 +696,19 @@ impl Backend {
         let cancel = session.playback_cancel.child_token();
         let cache = session.cache.clone();
         let worker = session.successor_worker.clone();
+        let seek_revision = session
+            .playback
+            .as_ref()
+            .and_then(|engine| engine.progress())
+            .filter(|sample| sample.playback_id == fence.playback_id)
+            .map_or(0, |sample| sample.seek_revision);
         let weak_session = Arc::downgrade(&self.session);
         session.staged_successor = Some(StagedSuccessor {
             fence: fence.clone(),
             cancel: cancel.clone(),
             prepared: None,
+            armed: None,
+            projection_cursor: None,
         });
         tokio::spawn(async move {
             let _permit = tokio::select! {
@@ -593,7 +716,7 @@ impl Backend {
                 _ = cancel.cancelled() => return,
                 permit = worker.acquire_owned() => match permit { Ok(permit) => permit, Err(_) => return },
             };
-            let prepared = if let Ok(Some(track)) = reader.track(fence.track_id).await
+            let mut prepared = if let Ok(Some(track)) = reader.track(fence.track_id).await
                 && !cancel.is_cancelled()
             {
                 let token = cancel.clone();
@@ -604,6 +727,32 @@ impl Backend {
             } else {
                 None
             };
+            let mut projection_cursor = None;
+            if let Some(candidate) = &prepared {
+                // A ready decoder is required at arming time. Never wait
+                // under the session lock or compete with current network IO.
+                let ready = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    ready = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                        loop {
+                            if candidate.decoder.is_ready() { break true; }
+                            if candidate.decoder.failure().is_some() { break false; }
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                    }) => ready.unwrap_or(false),
+                };
+                if ready {
+                    let before = reader.cursor().await.ok();
+                    let current = reader.track(fence.track_id).await.ok().flatten();
+                    let after = reader.cursor().await.ok();
+                    if current.as_ref() != Some(&candidate.track) {
+                        prepared = None;
+                    } else if before.is_some() && before == after {
+                        projection_cursor = after.map(|cursor| cursor.to_string());
+                    }
+                }
+            }
             if cancel.is_cancelled() {
                 return;
             }
@@ -621,7 +770,22 @@ impl Backend {
             if let Some(slot) = session.staged_successor.as_mut().filter(|slot| {
                 slot.fence == fence && !slot.cancel.is_cancelled() && !cancel.is_cancelled()
             }) {
-                slot.prepared = prepared;
+                slot.projection_cursor = projection_cursor;
+                match (prepared, session.playback.as_ref()) {
+                    (Some(PreparedSuccessor { track, decoder }), Some(engine))
+                        if slot.projection_cursor.is_some() =>
+                    {
+                        match engine.arm_successor(fence.playback_id, seek_revision, decoder) {
+                            Ok(transition) => {
+                                slot.armed = Some(ArmedSuccessor { track, transition })
+                            }
+                            Err(decoder) => {
+                                slot.prepared = Some(PreparedSuccessor { track, decoder })
+                            }
+                        }
+                    }
+                    (prepared, _) => slot.prepared = prepared,
+                }
             }
         });
     }
@@ -630,11 +794,12 @@ impl Backend {
         &self,
         session_id: Uuid,
     ) -> Result<QueueReplacementFence, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let session = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
+        self.reconcile_staged_successor(session, false);
         Ok(QueueReplacementFence {
             ticket: session.playback_ticket,
             queue_id: session.queue.id,
@@ -750,8 +915,17 @@ impl Backend {
                 .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?,
             None => 0,
         };
-        self.set_queue_fenced(session_id, tracks, position as u32, autoplay, expected)
-            .await
+        // All callers of this private path obtain IDs from a live-track SQL
+        // snapshot (history explicitly intersects it with current membership).
+        // A second full membership query adds no durable guarantee: deletion
+        // can race either read, and navigation already skips deleted tracks.
+        let (info, pending) = self
+            .install_queue_snapshot(session_id, tracks, position as u32, autoplay, expected)
+            .await?;
+        if let Some(pending) = pending {
+            self.play_queue_item(session_id, pending).await?;
+        }
+        Ok(info)
     }
 
     /// Capture an immutable order. Remote playlist edits do not reorder this
@@ -809,12 +983,33 @@ impl Backend {
         if existing.len() != unique_count {
             return Err(ApiError::new(ErrorCode::InvalidInput));
         }
+        self.install_queue_snapshot(session_id, tracks, position, autoplay, expected)
+            .await
+    }
+
+    /// Install a validated immutable snapshot, still fenced against any
+    /// intervening playback command, queue edit, or profile change.
+    async fn install_queue_snapshot(
+        &self,
+        session_id: Uuid,
+        tracks: Vec<Uuid>,
+        position: u32,
+        autoplay: bool,
+        expected: QueueReplacementFence,
+    ) -> Result<(QueueInfo, Option<PendingPlayback>), ApiError> {
+        debug_assert!(tracks.len() <= 100_000);
+        debug_assert!(if tracks.is_empty() {
+            position == 0
+        } else {
+            (position as usize) < tracks.len()
+        });
         let (info, context, pending) = {
             let mut guard = self.session.lock().await;
             let s = guard
                 .as_mut()
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
+            self.reconcile_staged_successor(s, true);
             s.check_playback_generation(expected.ticket)?;
             if s.queue.id != expected.queue_id || s.queue.revision != expected.revision {
                 return Err(ApiError::new(ErrorCode::Conflict));
@@ -843,10 +1038,10 @@ impl Backend {
                 // A newly selected occurrence has no playback history yet.
                 // Move it to the front before shuffling all other occurrences.
                 let selected = position as usize;
-                let track = Arc::make_mut(&mut s.queue.tracks).remove(selected);
-                Arc::make_mut(&mut s.queue.tracks).insert(0, track);
-                let rank = Arc::make_mut(&mut s.queue.order).remove(selected);
-                Arc::make_mut(&mut s.queue.order).insert(0, rank);
+                // Everything after the selected occurrence will be shuffled,
+                // so swapping it into place avoids shifting the whole prefix.
+                Arc::make_mut(&mut s.queue.tracks).swap(0, selected);
+                Arc::make_mut(&mut s.queue.order).swap(0, selected);
                 s.queue.position = Some(0);
             }
             if shuffle {
@@ -887,11 +1082,12 @@ impl Backend {
         offset: u32,
         limit: u32,
     ) -> Result<QueuePage, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let s = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(s, session_id)?;
+        self.reconcile_staged_successor(s, false);
         Ok(QueuePage {
             info: s.queue.info(),
             offset,
@@ -1079,11 +1275,12 @@ impl Backend {
             None => self.playback_generation(session_id).await?,
         };
         let (reader, queued_tracks, position, repeat, queue_id, queue_revision, staged) = {
-            let guard = self.session.lock().await;
+            let mut guard = self.session.lock().await;
             let s = guard
-                .as_ref()
+                .as_mut()
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
+            self.reconcile_staged_successor(s, ended.is_none());
             (
                 s.reader
                     .clone()
@@ -1153,6 +1350,7 @@ impl Backend {
                 .as_mut()
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
+            self.reconcile_staged_successor(s, ended.is_none());
             s.check_playback_generation(expected)?;
             // Queue edits can happen while the indexed lookup is running.
             // Never use membership from an older queue revision.
@@ -1456,6 +1654,7 @@ impl Backend {
                 .as_mut()
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
+            self.reconcile_staged_successor(s, true);
             if s.queue.id != queue_id || s.queue.revision != revision {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
@@ -1763,6 +1962,61 @@ mod tests {
         let start = std::time::Instant::now();
         backend.shutdown().await.unwrap();
         eprintln!("100k queue shutdown: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn membership_dedup_preserves_first_seen_order_across_runs() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let c = Uuid::from_u128(3);
+        assert!(unique_track_ids(&[]).is_empty());
+        assert_eq!(unique_track_ids(&[a, a, b, a, c, c, b]), vec![a, b, c]);
+        assert_eq!(unique_track_ids(&vec![a; 100_000]), vec![a]);
+    }
+
+    #[tokio::test]
+    #[ignore = "manual distinct-track snapshot performance benchmark"]
+    async fn benchmark_distinct_library_queue_snapshot() {
+        let (_temp, backend, session_id, tracks) = playback_fixture_with_count(10_000).await;
+        let reader = backend.local_reader(session_id).await.unwrap();
+        let ids = reader
+            .filtered_library_ids(None, None, vault_db::TrackSort::Title)
+            .await
+            .unwrap();
+        assert_eq!(ids, tracks);
+        for _ in 0..3 {
+            let fence = backend.queue_replacement_fence(session_id).await.unwrap();
+            let start = std::time::Instant::now();
+            backend
+                .set_queue_fenced(session_id, ids.clone(), 9999, false, fence)
+                .await
+                .unwrap();
+            let revalidate = start.elapsed();
+            let fence = backend.queue_replacement_fence(session_id).await.unwrap();
+            let start = std::time::Instant::now();
+            let info = backend
+                .queue_context_ids(session_id, ids.clone(), Some(ids[9999]), false, fence)
+                .await
+                .unwrap();
+            assert_eq!(info.position, Some(9999));
+            eprintln!(
+                "10k distinct snapshot: revalidation {revalidate:?}; validated snapshot {:?}",
+                start.elapsed()
+            );
+        }
+        backend.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn persisted_ranks_reject_duplicates_and_out_of_range_values() {
+        assert!(valid_occurrence_ranks(&[]));
+        assert!(valid_occurrence_ranks(&[2, 0, 1]));
+        assert!(!valid_occurrence_ranks(&[2, 0, 2]));
+        assert!(!valid_occurrence_ranks(&[0, 1, usize::MAX]));
+        let mut ranks: Vec<_> = (0..100_000).rev().collect();
+        assert!(valid_occurrence_ranks(&ranks));
+        ranks[99_999] = ranks[0];
+        assert!(!valid_occurrence_ranks(&ranks));
     }
 
     #[test]
@@ -2194,6 +2448,10 @@ mod tests {
                     let guard = backend.session.lock().await;
                     let slot = guard.as_ref().unwrap().staged_successor.as_ref().unwrap();
                     assert!(slot.fence == *fence);
+                    if let Some(armed) = &slot.armed {
+                        assert!(!armed.transition.is_cancelled());
+                        break;
+                    }
                     if let Some(prepared) = &slot.prepared {
                         assert_eq!(prepared.decoder.failure(), None);
                         if prepared.decoder.is_ready() {
@@ -2391,7 +2649,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[tokio::test]
     #[ignore = "requires explicitly configured audio output; run with isolated ALSA null device"]
-    async fn prestage_real_engine_adopts_ready_duplicate_on_natural_end() {
+    async fn prestage_real_engine_adopts_ready_duplicate_without_predecessor_end() {
         let (temp, backend, session_id, track) = playback_fixture().await;
         let (cache, key) = cache_successor_tone(&backend, temp.path(), track).await;
         backend
@@ -2425,36 +2683,37 @@ mod tests {
             )
         };
         wait_staged(&backend, &fence).await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if matches!(*states.borrow_and_update(), vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == fence.playback_id) { break; }
-                states.changed().await.unwrap();
-            }
-        }).await.unwrap();
-        let (info, pending) = backend
-            .reserve_advance_queue(session_id, true, Some(fence.playback_id), None)
-            .await
-            .unwrap();
-        assert_eq!(info.position, Some(1));
-        assert!(
-            pending.is_none(),
-            "ready successor must be adopted by the existing engine"
-        );
-        let new_playback_id = backend
+        let transition = backend
             .session
             .lock()
             .await
             .as_ref()
             .unwrap()
-            .playback_id
-            .unwrap();
+            .staged_successor
+            .as_ref()
+            .unwrap()
+            .armed
+            .as_ref()
+            .unwrap()
+            .transition
+            .clone();
+        let new_playback_id = transition.playback_id();
         assert_ne!(new_playback_id, fence.playback_id);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                if matches!(*states.borrow_and_update(), vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == new_playback_id) { break; }
+                let state = states.borrow_and_update().clone();
+                assert!(!matches!(state, vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == fence.playback_id));
+                assert!(!transition.is_cancelled());
+                if transition.is_adopted() {
+                    let page = backend.playback_queue(session_id, 0, 10).await.unwrap();
+                    assert_eq!(page.info.position, Some(1));
+                    assert_eq!(backend.session.lock().await.as_ref().unwrap().playback_id, Some(new_playback_id));
+                }
+                if matches!(state, vault_media::PlaybackState::Ended { playback_id, .. } if playback_id == new_playback_id) { break; }
                 states.changed().await.unwrap();
             }
         }).await.unwrap();
+        assert!(transition.is_adopted());
         assert!(
             backend
                 .session
@@ -2490,6 +2749,11 @@ mod tests {
             .unwrap();
         let error = backend
             .set_queue_fenced(session_id, vec![track], 0, false, fence)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        let error = backend
+            .queue_context_ids(session_id, vec![track], Some(track), false, fence)
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);

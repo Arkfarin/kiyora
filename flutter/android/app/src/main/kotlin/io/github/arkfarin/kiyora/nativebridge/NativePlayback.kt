@@ -69,6 +69,20 @@ internal object NativePlayback {
         begin(active, ready)
     }
 
+    /** Metadata for a successor whose PCM has already been adopted by Rust.
+     * Keep the current foreground registration, audio focus and decoder.
+     * Missing focus, stopped playback, or a stale owner rejects the handoff.
+     */
+    fun handoff(owner: String, metadata: JSONObject): Boolean {
+        val active = requireOwner(owner)
+        require(metadata.getString("title").length <= 1024)
+        require(metadata.getString("performer").length <= 1024)
+        require(metadata.getLong("duration_ms") >= 0)
+        require(UUID.fromString(metadata.getString("track_id")).toString() == metadata.getString("track_id"))
+        val service = active.service ?: return false
+        return service.handoffMetadata(active, metadata)
+    }
+
     fun resume(owner: String, ready: (Boolean) -> Unit) {
         val active = requireOwner(owner)
         check(active.metadata.has("track_id"))

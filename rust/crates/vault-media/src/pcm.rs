@@ -159,6 +159,7 @@ struct Shared {
     stopped: AtomicBool,
     epoch: AtomicU64,
     terminal_epoch: AtomicU64,
+    terminal_sequence: AtomicUsize,
     clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
@@ -184,6 +185,7 @@ pub(crate) struct PcmSource {
     silence_remaining: usize,
     refill_blocks: usize,
     initial_blocks: usize,
+    stop_on_drop: bool,
 }
 impl Shared {
     fn position_samples(&self) -> u64 {
@@ -239,6 +241,7 @@ impl PcmController {
             stopped: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             terminal_epoch: AtomicU64::new(u64::MAX),
+            terminal_sequence: AtomicUsize::new(0),
             clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
@@ -253,17 +256,7 @@ impl PcmController {
             .name("kiyora-decoder".into())
             .spawn(move || produce(input, state))
             .map_err(|_| PlaybackError::Closed)?;
-        let source = PcmSource {
-            shared: shared.clone(),
-            current: None,
-            epoch: 0,
-            consumed: 0,
-            listened: 0,
-            phase: 0,
-            silence_remaining: 0,
-            refill_blocks: initial_blocks,
-            initial_blocks,
-        };
+        let source = PcmSource::new(shared.clone(), initial_blocks);
         Ok((
             Self {
                 shared,
@@ -429,6 +422,7 @@ impl Iterator for PcmSource {
                 let sequence = self.shared.ring.read.load(Ordering::Acquire);
                 if sequence == self.shared.ring.write.load(Ordering::Acquire) {
                     if self.shared.terminal_epoch.load(Ordering::Acquire) == epoch
+                        && self.shared.terminal_sequence.load(Ordering::Acquire) == sequence
                         && self.shared.ring.len() == 0
                         && self.shared.epoch.load(Ordering::Acquire) == epoch
                     {
@@ -492,6 +486,21 @@ impl Iterator for PcmSource {
     }
 }
 impl PcmSource {
+    fn new(shared: Arc<Shared>, initial_blocks: usize) -> Self {
+        Self {
+            shared,
+            current: None,
+            epoch: 0,
+            consumed: 0,
+            listened: 0,
+            phase: 0,
+            silence_remaining: 0,
+            refill_blocks: initial_blocks,
+            initial_blocks,
+            stop_on_drop: true,
+        }
+    }
+
     fn valid(&self, sequence: usize) -> bool {
         self.shared.ring.read.load(Ordering::Acquire) == sequence
             && self.shared.epoch.load(Ordering::Acquire) == self.epoch
@@ -527,7 +536,9 @@ impl Drop for PcmSource {
     fn drop(&mut self) {
         // Rodio may destroy a source on the mixer. Cancellation/waking and
         // joining belong to the controller, not this realtime thread.
-        self.shared.stopped.store(true, Ordering::Release);
+        if self.stop_on_drop {
+            self.shared.stopped.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -542,31 +553,120 @@ pub(crate) const BOUNDARY_CANCELLED: u8 = 2;
 /// destroys a decoder while switching between their identical PCM formats.
 /// The owner must retain both controllers and reconcile the adoption before
 /// allowing navigation or publishing progress for the successor.
-pub(crate) struct PcmSequence {
-    first: PcmSource,
-    next: Option<(PcmSource, Arc<AtomicU8>)>,
-    adopted: bool,
-    first_epoch: u64,
+#[derive(Clone)]
+pub(crate) struct BoundaryToken {
+    pub state: Arc<AtomicU8>,
+    pub switched: Arc<AtomicBool>,
 }
 
-impl PcmSequence {
-    pub(crate) fn new(first: PcmSource, next: Option<(PcmSource, Arc<AtomicU8>)>) -> Self {
-        let first_epoch = first.shared.epoch.load(Ordering::Acquire);
+impl BoundaryToken {
+    pub(crate) fn new() -> Self {
         Self {
-            first,
-            next,
-            adopted: false,
-            first_epoch,
+            state: Arc::new(AtomicU8::new(BOUNDARY_PENDING)),
+            switched: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    fn cancel(fence: &AtomicU8) {
-        let _ = fence.compare_exchange(
-            BOUNDARY_PENDING,
-            BOUNDARY_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+    /// False means the mixer already won; the owner must reconcile it.
+    pub(crate) fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                BOUNDARY_PENDING,
+                BOUNDARY_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            || self.state.load(Ordering::Acquire) == BOUNDARY_CANCELLED
+    }
+}
+
+struct StagedPcm {
+    shared: Arc<Shared>,
+    initial_blocks: usize,
+    predecessor_epoch: u64,
+    token: BoundaryToken,
+    next_slot: Arc<BoundarySlot>,
+}
+
+/// A single assignment per occurrence. Publication happens on the control
+/// worker; the mixer only reads an initialized OnceLock and atomics. A new
+/// slot belongs to each adopted successor, so there is no growing chain.
+#[derive(Default)]
+pub(crate) struct BoundarySlot {
+    successor: OnceLock<StagedPcm>,
+    closed: AtomicBool,
+}
+
+impl BoundarySlot {
+    pub(crate) fn attach(
+        &self,
+        mut source: PcmSource,
+        predecessor_epoch: u64,
+        token: BoundaryToken,
+        next_slot: Arc<Self>,
+    ) -> bool {
+        if self.closed.load(Ordering::Acquire)
+            || token.state.load(Ordering::Acquire) != BOUNDARY_PENDING
+        {
+            token.cancel();
+            return false;
+        }
+        let staged = StagedPcm {
+            shared: source.shared.clone(),
+            initial_blocks: source.initial_blocks,
+            predecessor_epoch,
+            token: token.clone(),
+            next_slot,
+        };
+        if self.successor.set(staged).is_err() {
+            token.cancel();
+            return false;
+        }
+        // The pristine source has never consumed PCM. Transfer its stop
+        // responsibility to the mixer source constructed at adoption.
+        source.stop_on_drop = false;
+        if self.closed.load(Ordering::Acquire) && token.cancel() {
+            return false;
+        }
+        true
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(staged) = self.successor.get() {
+            staged.token.cancel();
+        }
+    }
+}
+
+pub(crate) struct PcmSequence {
+    current: PcmSource,
+    slot: Arc<BoundarySlot>,
+    ended: bool,
+}
+
+impl PcmSequence {
+    pub(crate) fn dynamic(current: PcmSource, slot: Arc<BoundarySlot>) -> Self {
+        Self {
+            current,
+            slot,
+            ended: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(first: PcmSource, next: Option<(PcmSource, Arc<AtomicU8>)>) -> Self {
+        let slot = Arc::new(BoundarySlot::default());
+        if let Some((source, state)) = next {
+            let token = BoundaryToken {
+                state,
+                switched: Arc::new(AtomicBool::new(false)),
+            };
+            let epoch = first.shared.epoch.load(Ordering::Acquire);
+            slot.attach(source, epoch, token, Arc::new(BoundarySlot::default()));
+        }
+        Self::dynamic(first, slot)
     }
 }
 
@@ -574,33 +674,37 @@ impl Iterator for PcmSequence {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        if self.adopted {
-            return self.next.as_mut()?.0.next();
+        if self.ended {
+            return None;
         }
-        if let Some(sample) = self.first.next() {
+        if let Some(sample) = self.current.next() {
             return Some(sample);
         }
-        let (next, fence) = self.next.as_mut()?;
-        let shared = &self.first.shared;
+        self.ended = true;
+        self.slot.closed.store(true, Ordering::Release);
+        let next = self.slot.successor.get()?;
+        let shared = &self.current.shared;
         let next_available = next.shared.ring.len();
         let next_terminal = next.shared.terminal_epoch.load(Ordering::Acquire) == 0;
         let next_clean = next.shared.clean_end_epoch.load(Ordering::Acquire) == 0;
         // Failure, cancellation, seek and partial frames cannot authorize a
         // handoff. No queue mutex or native media API belongs in this path.
         if shared.stopped.load(Ordering::Acquire)
-            || shared.epoch.load(Ordering::Acquire) != self.first_epoch
-            || shared.clean_end_epoch.load(Ordering::Acquire) != self.first_epoch
-            || self.first.phase != 0
+            || shared.epoch.load(Ordering::Acquire) != next.predecessor_epoch
+            || shared.clean_end_epoch.load(Ordering::Acquire) != next.predecessor_epoch
+            || self.current.phase != 0
             || next.shared.stopped.load(Ordering::Acquire)
             || next.shared.epoch.load(Ordering::Acquire) != 0
             || (next_terminal && !next_clean)
             || next_available == 0
             || (next_available < 2 && !next_terminal)
         {
-            Self::cancel(fence);
+            next.token.cancel();
             return None;
         }
-        if fence
+        if next
+            .token
+            .state
             .compare_exchange(
                 BOUNDARY_PENDING,
                 BOUNDARY_ADOPTED,
@@ -611,16 +715,22 @@ impl Iterator for PcmSequence {
         {
             return None;
         }
-        self.adopted = true;
-        next.next()
+        let token = next.token.clone();
+        let source = PcmSource::new(next.shared.clone(), next.initial_blocks);
+        let slot = next.next_slot.clone();
+        self.current = source;
+        self.slot = slot;
+        self.ended = false;
+        // The owner retains the old controller and slot until this store,
+        // so replacing these references cannot free their PCM on the mixer.
+        token.switched.store(true, Ordering::Release);
+        self.current.next()
     }
 }
 
 impl Drop for PcmSequence {
     fn drop(&mut self) {
-        if let Some((_, fence)) = &self.next {
-            Self::cancel(fence);
-        }
+        self.slot.close();
     }
 }
 
@@ -635,17 +745,14 @@ impl Source for PcmSequence {
         RATE
     }
     fn total_duration(&self) -> Option<Duration> {
-        if self.next.is_some() {
-            None
-        } else {
-            self.first.total_duration()
-        }
+        None
     }
 }
 
 fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let failed = Arc::new(AtomicBool::new(false));
     let mut decoder = None;
+    let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
     loop {
         let (seek, cancel, epoch) = {
@@ -679,10 +786,11 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
         let result = (|| {
             if let Some(position_ms) = seek {
                 failed.store(false, Ordering::Release);
+                lookahead = None;
                 if position_ms != 0 && position_ms == shared.duration_ms {
                     decoder = None;
                     block.clear();
-                    return Ok(());
+                    return Ok(true);
                 }
                 let (reader, size): (Box<dyn InputRead>, u64) = match &input {
                     PlaybackInput::Cached(lease) => (
@@ -726,7 +834,10 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             }
             let decoder = decoder.as_mut().ok_or("DECODER_ERROR")?;
             block.clear();
-            for _ in 0..BLOCK_SAMPLES {
+            if let Some(sample) = lookahead.take() {
+                block.push(sample);
+            }
+            while block.len() < BLOCK_SAMPLES {
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -735,10 +846,15 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                     None => break,
                 }
             }
+            // Detect even a block-aligned EOF before publishing its last
+            // samples. Retain the peeked sample for the following block.
+            if block.len() == BLOCK_SAMPLES && !cancel.is_cancelled() {
+                lookahead = decoder.next();
+            }
             if failed.load(Ordering::Acquire) {
                 return Err("STREAM_READ_ERROR");
             }
-            Ok(())
+            Ok(lookahead.is_none())
         })();
         let Ok(mut queue) = shared.queue.lock() else {
             return;
@@ -747,12 +863,24 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             continue;
         }
         match result {
-            Ok(()) if block.is_empty() => {
+            Ok(true) => {
                 queue.eof = true;
+                // Publish the terminal cursor before the final block. The
+                // consumer cannot report EOF until that cursor is reached,
+                // and never needs a second producer wake after draining it.
+                let end = shared
+                    .ring
+                    .write
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(usize::from(!block.is_empty()));
+                shared.terminal_sequence.store(end, Ordering::Relaxed);
                 shared.clean_end_epoch.store(epoch, Ordering::Release);
                 shared.terminal_epoch.store(epoch, Ordering::Release);
+                if !block.is_empty() {
+                    shared.ring.push(epoch, &block);
+                }
             }
-            Ok(()) => shared.ring.push(epoch, &block),
+            Ok(false) => shared.ring.push(epoch, &block),
             Err(error) => {
                 queue.failure = Some(if failed.load(Ordering::Acquire) {
                     "STREAM_READ_ERROR"
@@ -760,6 +888,9 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                     error
                 });
                 shared.ring.discard();
+                shared
+                    .terminal_sequence
+                    .store(shared.ring.write.load(Ordering::Relaxed), Ordering::Relaxed);
                 shared.terminal_epoch.store(epoch, Ordering::Release);
             }
         }
@@ -835,6 +966,89 @@ mod tests {
             .unwrap();
         assert!(!timeout.timed_out());
         assert!(queue.failure.is_none(), "{:?}", queue.failure);
+    }
+    #[test]
+    fn exact_pcm_boundary_is_published_with_final_block_even_when_ring_is_full() {
+        for (frames, stereo) in [
+            (1, false),
+            (1, true),
+            (BLOCK_SAMPLES / 2, false),
+            (BLOCK_SAMPLES / 2, true),
+            (BLOCK_SAMPLES / 2 + 1, true),
+            (BLOCKS * BLOCK_SAMPLES / 2, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+            let prepare = |name: &str, frames: usize, sign: i16, stereo: bool| {
+                let mut bytes = wav(frames * if stereo { 2 } else { 1 });
+                if stereo {
+                    bytes[22..24].copy_from_slice(&2u16.to_le_bytes());
+                    bytes[28..32].copy_from_slice(&192_000u32.to_le_bytes());
+                    bytes[32..34].copy_from_slice(&4u16.to_le_bytes());
+                }
+                // Use distinct nonzero consecutive frames to expose a lost
+                // or duplicated sample, including a stereo channel shift.
+                let expected: Vec<_> = bytes[44..]
+                    .chunks_exact_mut(2)
+                    .enumerate()
+                    .flat_map(|(i, sample)| {
+                        let value = sign * (1 + (i % 8191) as i16);
+                        sample.copy_from_slice(&value.to_le_bytes());
+                        std::iter::repeat_n(f32::from(value) / 32768.0, if stereo { 1 } else { 2 })
+                    })
+                    .collect();
+                let path = dir.path().join(name);
+                std::fs::write(&path, &bytes).unwrap();
+                let lease = cache
+                    .insert(
+                        name.into(),
+                        &path,
+                        &hex::encode(Sha256::digest(&bytes)),
+                        false,
+                    )
+                    .unwrap();
+                let (controller, source) =
+                    PcmController::start(PlaybackInput::Cached(lease), 0).unwrap();
+                (controller, source, expected)
+            };
+            let (first, source, mut expected) = prepare("first.wav", frames, 1, stereo);
+            let (second, next, tail) = prepare("next.wav", 13, -1, !stereo);
+            expected.extend(tail);
+            // Hold both producer locks throughout consumption. Even an EOF
+            // exactly at capacity must be known without another decoder turn.
+            let wait_eof = |controller: &PcmController| {
+                let queue = controller.shared.queue.lock().unwrap();
+                let (queue, timeout) = controller
+                    .shared
+                    .wake
+                    .wait_timeout_while(queue, Duration::from_secs(3), |q| {
+                        !q.eof && q.failure.is_none()
+                    })
+                    .unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "EOF not published for {frames} frames"
+                );
+                assert!(queue.eof && queue.failure.is_none());
+            };
+            wait_eof(&first);
+            wait_eof(&second);
+            let _first_queue = first.shared.queue.lock().unwrap();
+            let _second_queue = second.shared.queue.lock().unwrap();
+            let fence = Arc::new(AtomicU8::new(BOUNDARY_PENDING));
+            let actual: Vec<_> = PcmSequence::new(source, Some((next, fence.clone())))
+                .take(expected.len() + 1)
+                .collect();
+            assert_eq!(actual, expected, "PCM differs at {frames} frames");
+            assert_eq!(fence.load(Ordering::Acquire), BOUNDARY_ADOPTED);
+            assert_eq!(first.underruns(), 0);
+            assert_eq!(second.underruns(), 0);
+            assert_eq!(
+                first.shared.listened_samples.load(Ordering::Relaxed),
+                (frames * 2) as u64
+            );
+            assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 26);
+        }
     }
     fn next_audio(controller: &PcmController, source: &mut PcmSource) -> f32 {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -974,6 +1188,10 @@ mod tests {
         assert_eq!(source.next(), Some(0.0));
         assert_eq!(controller.underruns(), 2);
         ring.push(0, &[0.125, 0.25]);
+        controller
+            .shared
+            .terminal_sequence
+            .store(ring.write.load(Ordering::Relaxed), Ordering::Relaxed);
         controller.shared.terminal_epoch.store(0, Ordering::Release);
         assert_eq!(source.next(), Some(0.125));
         assert_eq!(source.next(), Some(0.25));

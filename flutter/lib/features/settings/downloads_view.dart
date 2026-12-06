@@ -26,6 +26,8 @@ class _DownloadsViewState extends State<DownloadsView>
   final _cancelErrors = <String, Object>{};
   final _cancelling = <String>{};
   final _cancelInFlight = <String>{};
+  final _changing = <String>{};
+  final _changeErrors = <String, Object>{};
   bool _loading = false;
   bool _invalid = false;
   bool _foreground = true;
@@ -41,7 +43,18 @@ class _DownloadsViewState extends State<DownloadsView>
 
   static bool _active(offline.Download d) =>
       d.state == offline.Availability.queued ||
-      d.state == offline.Availability.downloading;
+      d.state == offline.Availability.downloading ||
+      d.state == offline.Availability.paused;
+
+  static bool _canPause(offline.Download d) =>
+      d.pinned &&
+      (d.state == offline.Availability.queued ||
+          d.state == offline.Availability.downloading);
+
+  static bool _canResume(offline.Download d) =>
+      d.pinned &&
+      (d.state == offline.Availability.paused ||
+          d.state == offline.Availability.failedRetryable);
 
   @override
   void initState() {
@@ -66,6 +79,8 @@ class _DownloadsViewState extends State<DownloadsView>
       _cancelErrors.clear();
       _cancelling.clear();
       _cancelInFlight.clear();
+      _changing.clear();
+      _changeErrors.clear();
     });
   }
 
@@ -142,7 +157,8 @@ class _DownloadsViewState extends State<DownloadsView>
     if (!_valid ||
         widget.backend.switchingProfile ||
         !_active(download) ||
-        _cancelling.contains(id))
+        _cancelling.contains(id) ||
+        _changing.contains(id))
       return;
     setState(() {
       _cancelling.add(id);
@@ -180,9 +196,72 @@ class _DownloadsViewState extends State<DownloadsView>
     }
   }
 
+  Future<void> _change(offline.Download download, {required bool pause}) async {
+    final id = download.id;
+    if (!_valid ||
+        widget.backend.switchingProfile ||
+        _cancelling.contains(id) ||
+        _changing.contains(id) ||
+        (pause ? !_canPause(download) : !_canResume(download))) {
+      return;
+    }
+    setState(() {
+      _changing.add(id);
+      _changeErrors.remove(id);
+    });
+    try {
+      final operation = await auth.Operation.newInstance();
+      try {
+        if (!_valid || widget.backend.switchingProfile) return;
+        final updated = pause
+            ? await offline.pause(
+                sessionId: _session!.sessionId,
+                downloadId: id,
+                operation: operation,
+              )
+            : await offline.resume(
+                sessionId: _session!.sessionId,
+                downloadId: id,
+                operation: operation,
+              );
+        if (_valid && _snapshot != null) {
+          final previous = _snapshot!;
+          // The backend commits this transition before returning. Show the
+          // confirmed state immediately; a later poll may advance Queued to
+          // Downloading without changing the user's command result.
+          setState(
+            () => _snapshot = offline.DownloadList(
+              rows: [
+                for (final row in previous.rows)
+                  row.download.id == id
+                      ? offline.DownloadRow(
+                          download: updated,
+                          title: row.title,
+                          artist: row.artist,
+                        )
+                      : row,
+              ],
+              omittedHistory: previous.omittedHistory,
+            ),
+          );
+        }
+      } finally {
+        await operation.cancel();
+      }
+    } catch (error) {
+      if (_valid) setState(() => _changeErrors[id] = error);
+    } finally {
+      if (_valid) {
+        setState(() => _changing.remove(id));
+        await _refresh();
+      }
+    }
+  }
+
   String _description(offline.Download d) => switch (d.state) {
     offline.Availability.queued => 'В очереди на загрузку',
     offline.Availability.downloading => 'Загрузка…',
+    offline.Availability.paused => 'Загрузка приостановлена',
     offline.Availability.fullyCached => 'Загрузка завершена',
     offline.Availability.cancelled => 'Загрузка отменена',
     offline.Availability.failedRetryable => 'Не удалось скачать',
@@ -202,6 +281,9 @@ class _DownloadsViewState extends State<DownloadsView>
     final d = row.download;
     final active = _active(d);
     final cancelling = _cancelling.contains(d.id);
+    final changing = _changing.contains(d.id);
+    final canPause = _canPause(d);
+    final canResume = _canResume(d);
     final total = d.totalBytes;
     final progress = total != null && total > BigInt.zero
         ? (d.bytesDownloaded.toDouble() / total.toDouble()).clamp(0.0, 1.0)
@@ -224,22 +306,51 @@ class _DownloadsViewState extends State<DownloadsView>
             subtitle: Text(
               [
                 if (row.artist?.isNotEmpty == true) row.artist!,
-                cancelling && active ? 'Отмена загрузки…' : _description(d),
+                cancelling && active
+                    ? 'Отмена загрузки…'
+                    : changing
+                    ? 'Изменение загрузки…'
+                    : _description(d),
                 if (active)
                   d.pinned ? 'Для офлайн-доступа' : 'Автоматический кэш',
               ].join(' · '),
             ),
-            trailing: active
-                ? IconButton(
-                    tooltip: 'Отменить загрузку',
-                    onPressed: cancelling || widget.backend.switchingProfile
-                        ? null
-                        : () => _cancel(d),
-                    icon: const Icon(Icons.close),
+            trailing: active || canResume
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (canPause || canResume)
+                        IconButton(
+                          tooltip: canPause
+                              ? 'Приостановить загрузку'
+                              : d.state == offline.Availability.failedRetryable
+                              ? 'Повторить загрузку'
+                              : 'Продолжить загрузку',
+                          onPressed:
+                              cancelling ||
+                                  changing ||
+                                  widget.backend.switchingProfile
+                              ? null
+                              : () => _change(d, pause: canPause),
+                          icon: Icon(canPause ? Icons.pause : Icons.play_arrow),
+                        ),
+                      if (active)
+                        IconButton(
+                          tooltip: 'Отменить загрузку',
+                          onPressed:
+                              cancelling ||
+                                  changing ||
+                                  widget.backend.switchingProfile
+                              ? null
+                              : () => _cancel(d),
+                          icon: const Icon(Icons.close),
+                        ),
+                    ],
                   )
                 : null,
           ),
-          if (d.state == offline.Availability.downloading) ...[
+          if (d.state == offline.Availability.downloading ||
+              d.state == offline.Availability.paused) ...[
             LinearProgressIndicator(value: progress),
             const SizedBox(height: 4),
             Text(
@@ -247,6 +358,8 @@ class _DownloadsViewState extends State<DownloadsView>
             ),
           ],
           if (_cancelErrors[d.id] case final Object error)
+            Text(userErrorMessage(error)),
+          if (_changeErrors[d.id] case final Object error)
             Text(userErrorMessage(error)),
         ],
       ),

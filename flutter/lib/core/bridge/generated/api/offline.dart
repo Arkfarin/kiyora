@@ -57,6 +57,30 @@ Future<Download> cancel({
   operation: operation,
 );
 
+/// Persist a manual offline transfer as Paused before cancelling its active
+/// source token. Automatic playback cache warming is intentionally not paused.
+Future<Download> pause({
+  required String sessionId,
+  required String downloadId,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiOfflinePause(
+  sessionId: sessionId,
+  downloadId: downloadId,
+  operation: operation,
+);
+
+/// Resume a paused manual transfer or retry a transient network failure.
+/// The core drains the previous network task before admitting the next one.
+Future<Download> resume({
+  required String sessionId,
+  required String downloadId,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiOfflineResume(
+  sessionId: sessionId,
+  downloadId: downloadId,
+  operation: operation,
+);
+
 Future<void> pin({
   required String sessionId,
   required String trackId,
@@ -96,6 +120,7 @@ enum Availability {
   remoteOnly,
   queued,
   downloading,
+  paused,
   partiallyCached,
   fullyCached,
   failedRetryable,

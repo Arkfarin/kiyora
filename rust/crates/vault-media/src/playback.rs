@@ -1,6 +1,9 @@
 use crate::{
     CacheLease, MediaError, PlaybackInput,
-    pcm::{PcmController, PcmSequence, PcmSource},
+    pcm::{
+        BOUNDARY_ADOPTED, BOUNDARY_CANCELLED, BoundarySlot, BoundaryToken, PcmController,
+        PcmSequence, PcmSource,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -103,6 +106,50 @@ impl PreparedPlayback {
     }
     pub fn track_id(&self) -> Uuid {
         self.metadata.track_id
+    }
+}
+
+/// One occurrence-to-occurrence authorization. The queue owner must cancel
+/// before changing its navigation fence; a failed cancellation means that
+/// the successor has already been adopted and must first be reconciled.
+#[derive(Clone)]
+pub struct GaplessTransition {
+    playback_id: Uuid,
+    token: BoundaryToken,
+}
+
+impl GaplessTransition {
+    pub fn playback_id(&self) -> Uuid {
+        self.playback_id
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.token.cancel()
+    }
+
+    pub fn is_adopted(&self) -> bool {
+        self.token.state.load(Ordering::Acquire) == BOUNDARY_ADOPTED
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.state.load(Ordering::Acquire) == BOUNDARY_CANCELLED
+    }
+}
+
+struct ArmRequest {
+    predecessor: Uuid,
+    seek_revision: u64,
+    transition: GaplessTransition,
+    prepared: Option<PreparedPlayback>,
+}
+
+impl Drop for ArmRequest {
+    fn drop(&mut self) {
+        // A queued command rejected or dropped before transferring its
+        // decoder cannot leave a permanently pending authorization.
+        if self.prepared.is_some() {
+            self.transition.cancel();
+        }
     }
 }
 
@@ -220,6 +267,249 @@ mod prepared_tests {
     }
 
     #[test]
+    fn cancellation_after_last_frame_still_prevents_successor_adoption() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let mut next = prepare_tone(&cache, root.path(), -8192);
+        next.metadata.track_id = first.metadata.track_id;
+        wait_ready(&first);
+        wait_ready(&next);
+        let fence = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::pcm::BOUNDARY_PENDING,
+        ));
+        let mut sequence = PcmSequence::new(first.source, Some((next.source, fence.clone())));
+        for _ in 0..960 {
+            assert_eq!(sequence.next(), Some(0.25));
+        }
+        assert_eq!(first.controller.listened_ms(), 10);
+        // The final audible frame has left the source, but the queue can
+        // still invalidate the occurrence until the adoption CAS wins.
+        assert!(
+            fence
+                .compare_exchange(
+                    crate::pcm::BOUNDARY_PENDING,
+                    crate::pcm::BOUNDARY_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok()
+        );
+        assert_eq!(sequence.next(), None);
+        assert_eq!(next.controller.listened_ms(), 0);
+        assert_eq!(next.controller.position_ms(), 0);
+    }
+
+    #[test]
+    fn dynamically_attached_successors_reconcile_each_occurrence_on_one_sequence() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let mut second = prepare_tone(&cache, root.path(), -8192);
+        let mut third = prepare_tone(&cache, root.path(), 16384);
+        second.metadata.track_id = first.metadata.track_id;
+        third.metadata.track_id = first.metadata.track_id;
+        for candidate in [&first, &second, &third] {
+            wait_ready(candidate);
+        }
+        let track = first.metadata.track_id;
+        let first_id = Uuid::new_v4();
+        let mut slot = Some(Arc::new(BoundarySlot::default()));
+        let mut sequence = PcmSequence::dynamic(first.source, slot.as_ref().unwrap().clone());
+        let mut active = Some((track, first.controller, 10, first_id));
+        let mut retired = None;
+        let mut reporter = ListeningReporter {
+            sender: Arc::new(std::sync::OnceLock::new()),
+            reported: None,
+        };
+        let mut platform = None;
+        assert_eq!(sequence.next(), Some(0.25));
+        let arm = |candidate: PreparedPlayback, slot: &Arc<BoundarySlot>| {
+            let transition = GaplessTransition {
+                playback_id: Uuid::new_v4(),
+                token: BoundaryToken::new(),
+            };
+            let next_slot = Arc::new(BoundarySlot::default());
+            assert!(slot.attach(
+                candidate.source,
+                0,
+                transition.token.clone(),
+                next_slot.clone()
+            ));
+            ArmedPlayback {
+                transition,
+                metadata: candidate.metadata,
+                controller: candidate.controller,
+                slot: next_slot,
+            }
+        };
+        let next = arm(second, slot.as_ref().unwrap());
+        let second_id = next.transition.playback_id();
+        let second_transition = next.transition.clone();
+        let mut armed = Some(next);
+        for _ in 1..960 {
+            assert_eq!(sequence.next(), Some(0.25));
+        }
+        assert_eq!(sequence.next(), Some(-0.25));
+        assert!(!second_transition.cancel(), "adoption won the CAS");
+        assert!(
+            reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert_eq!(active.as_ref().unwrap().3, second_id);
+        assert_eq!(retired.as_ref().unwrap()._active.1.listened_ms(), 10);
+        assert!(
+            !reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert!(retired.is_none());
+        let next = arm(third, slot.as_ref().unwrap());
+        let third_id = next.transition.playback_id();
+        armed = Some(next);
+        for _ in 1..960 {
+            assert_eq!(sequence.next(), Some(-0.25));
+        }
+        assert_eq!(sequence.next(), Some(0.5));
+        assert!(
+            reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert_eq!(active.as_ref().unwrap().3, third_id);
+        assert_ne!(first_id, second_id);
+        assert_ne!(second_id, third_id);
+        assert_eq!(retired.as_ref().unwrap()._active.1.listened_ms(), 10);
+        for _ in 1..960 {
+            assert_eq!(sequence.next(), Some(0.5));
+        }
+        assert_eq!(sequence.next(), None);
+        assert_eq!(active.as_ref().unwrap().1.listened_ms(), 10);
+    }
+
+    #[test]
+    fn required_native_handoff_never_reacquires_focus_and_propagates_denial() {
+        struct Native {
+            calls: Arc<Mutex<Vec<&'static str>>>,
+            allow: bool,
+        }
+        impl PlatformPlaybackSession for Native {
+            fn prepare(&mut self, _: &PlaybackMetadata) -> Result<(), PlaybackError> {
+                self.calls.lock().unwrap().push("prepare");
+                Ok(())
+            }
+            fn supports_gapless_handoff(&self) -> bool {
+                true
+            }
+            fn handoff_metadata(&mut self, _: &PlaybackMetadata) -> Result<(), PlaybackError> {
+                self.calls.lock().unwrap().push("handoff");
+                if self.allow {
+                    Ok(())
+                } else {
+                    Err(PlaybackError::DeviceUnavailable)
+                }
+            }
+            fn pause(&mut self) -> Result<(), PlaybackError> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), PlaybackError> {
+                Ok(())
+            }
+            fn update(&mut self, _: &PlaybackState) -> Result<(), PlaybackError> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+        }
+        for allow in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+            let first = prepare_tone(&cache, root.path(), 8192);
+            let second = prepare_tone(&cache, root.path(), -8192);
+            wait_ready(&first);
+            wait_ready(&second);
+            let mut slot = Some(Arc::new(BoundarySlot::default()));
+            let mut sequence = PcmSequence::dynamic(first.source, slot.as_ref().unwrap().clone());
+            let mut active = Some((
+                first.metadata.track_id,
+                first.controller,
+                10,
+                Uuid::new_v4(),
+            ));
+            let transition = GaplessTransition {
+                playback_id: Uuid::new_v4(),
+                token: BoundaryToken::new(),
+            };
+            let next_slot = Arc::new(BoundarySlot::default());
+            assert!(slot.as_ref().unwrap().attach(
+                second.source,
+                0,
+                transition.token.clone(),
+                next_slot.clone()
+            ));
+            let mut armed = Some(ArmedPlayback {
+                transition: transition.clone(),
+                metadata: second.metadata,
+                controller: second.controller,
+                slot: next_slot,
+            });
+            let mut retired = None;
+            let mut reporter = ListeningReporter {
+                sender: Arc::new(std::sync::OnceLock::new()),
+                reported: None,
+            };
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let mut platform: Option<Box<dyn PlatformPlaybackSession>> = Some(Box::new(Native {
+                calls: calls.clone(),
+                allow,
+            }));
+            for _ in 0..960 {
+                assert_eq!(sequence.next(), Some(0.25));
+            }
+            assert_eq!(sequence.next(), Some(-0.25));
+            let result = reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                true,
+            );
+            assert_eq!(result.is_ok(), allow);
+            assert_eq!(&*calls.lock().unwrap(), &["handoff"]);
+            assert_eq!(active.as_ref().unwrap().3, transition.playback_id());
+            if !allow {
+                // The worker's rejection path stops the adopted controller,
+                // never falls back to prepare or resumes without focus.
+                reporter.finish(&mut active);
+                assert_eq!(sequence.next(), None);
+            }
+        }
+    }
+
+    #[test]
     fn seek_invalidates_armed_boundary_even_if_successor_is_ready() {
         let root = tempfile::tempdir().unwrap();
         let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
@@ -326,6 +616,13 @@ pub trait PlaybackPlatform: Send + Sync {
 /// Drop and fence late callbacks from previously closed player instances.
 pub trait PlatformPlaybackSession: Send {
     fn prepare(&mut self, metadata: &PlaybackMetadata) -> Result<(), PlaybackError>;
+    fn supports_gapless_handoff(&self) -> bool {
+        false
+    }
+    /// Update an already authorized session; never request fresh focus.
+    fn handoff_metadata(&mut self, _metadata: &PlaybackMetadata) -> Result<(), PlaybackError> {
+        Err(PlaybackError::DeviceUnavailable)
+    }
     fn pause(&mut self) -> Result<(), PlaybackError>;
     fn resume(&mut self) -> Result<(), PlaybackError>;
     fn update(&mut self, state: &PlaybackState) -> Result<(), PlaybackError>;
@@ -474,6 +771,82 @@ pub struct QualifiedListening {
 type ListeningSender = tokio::sync::mpsc::UnboundedSender<QualifiedListening>;
 type ActivePlayback = (Uuid, PcmController, u64, Uuid);
 
+struct ArmedPlayback {
+    transition: GaplessTransition,
+    metadata: PlaybackMetadata,
+    controller: PcmController,
+    slot: Arc<BoundarySlot>,
+}
+
+struct RetiredPlayback {
+    _active: ActivePlayback,
+    _slot: Arc<BoundarySlot>,
+    transition: GaplessTransition,
+}
+
+fn cancel_armed(armed: &Option<ArmedPlayback>) {
+    if let Some(armed) = armed {
+        armed.transition.cancel();
+    }
+}
+
+fn reconcile_boundary(
+    active: &mut Option<ActivePlayback>,
+    slot: &mut Option<Arc<BoundarySlot>>,
+    armed: &mut Option<ArmedPlayback>,
+    retired: &mut Option<RetiredPlayback>,
+    reporter: &mut ListeningReporter,
+    platform: &mut Option<Box<dyn PlatformPlaybackSession>>,
+    requires_native: bool,
+) -> Result<bool, PlaybackError> {
+    if retired
+        .as_ref()
+        .is_some_and(|old| old.transition.token.switched.load(Ordering::Acquire))
+    {
+        *retired = None;
+    }
+    if armed
+        .as_ref()
+        .is_some_and(|next| next.transition.is_cancelled())
+    {
+        *armed = None;
+    }
+    if !armed
+        .as_ref()
+        .is_some_and(|next| next.transition.is_adopted())
+    {
+        return Ok(false);
+    }
+    let Some(next) = armed.take() else {
+        return Ok(false);
+    };
+    if let (Some(old), Some(old_slot)) = (active.take(), slot.take()) {
+        reporter.report(old.0, old.3, old.2, old.1.listened_ms());
+        // Keep the previous ring and slot alive until the mixer has swapped
+        // its references. Decoder destruction remains on the worker/reaper.
+        *retired = Some(RetiredPlayback {
+            _active: old,
+            _slot: old_slot,
+            transition: next.transition.clone(),
+        });
+    }
+    let track = next.metadata.track_id;
+    let duration = next.metadata.duration_ms;
+    let playback_id = next.transition.playback_id;
+    *active = Some((track, next.controller, duration, playback_id));
+    *slot = Some(next.slot);
+    if requires_native {
+        let native = platform.as_mut().ok_or(PlaybackError::DeviceUnavailable)?;
+        if !native.supports_gapless_handoff() {
+            return Err(PlaybackError::DeviceUnavailable);
+        }
+        native.handoff_metadata(&next.metadata)?;
+    } else {
+        let _ = optional_native_call(platform, |native| native.prepare(&next.metadata));
+    }
+    Ok(true)
+}
+
 struct ListeningReporter {
     sender: Arc<std::sync::OnceLock<ListeningSender>>,
     reported: Option<Uuid>,
@@ -556,6 +929,7 @@ pub struct PlaybackEngine {
     progress: watch::Receiver<Option<PlaybackProgressSample>>,
     listening: Arc<std::sync::OnceLock<ListeningSender>>,
     closing: Arc<AtomicBool>,
+    gapless_supported: bool,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 enum Command {
@@ -563,6 +937,7 @@ enum Command {
         playback_id: Uuid,
         request: Box<PlayRequest>,
     },
+    Arm(Box<ArmRequest>),
     Pause,
     Resume,
     Stop,
@@ -570,6 +945,7 @@ enum Command {
     Volume(f32),
     Artwork {
         track_id: Uuid,
+        playback_id: Option<Uuid>,
         bytes: Vec<u8>,
     },
     Shutdown,
@@ -657,7 +1033,7 @@ impl PlaybackEngine {
                 let mut platform = connect_optional_platform(platform, controls);
                 let requires_native = cfg!(target_os = "android");
                 if requires_native && platform.is_none() {
-                    let _ = ready_tx.send(false);
+                    let _ = ready_tx.send(None);
                     state_tx.send_replace(PlaybackState::Failed {
                         track_id: None,
                         code: "AUDIO_FOCUS_UNAVAILABLE".into(),
@@ -668,7 +1044,7 @@ impl PlaybackEngine {
                 let mut stream = match open_output(device_failed.clone()) {
                     Ok(stream) => Some(stream),
                     Err(_) => {
-                        let _ = ready_tx.send(false);
+                        let _ = ready_tx.send(None);
                         state_tx.send_replace(PlaybackState::Failed {
                             track_id: None,
                             code: "AUDIO_DEVICE_UNAVAILABLE".into(),
@@ -676,16 +1052,53 @@ impl PlaybackEngine {
                         return;
                     }
                 };
-                let _ = ready_tx.send(true);
+                let gapless_supported = !requires_native || platform.as_ref().is_some_and(|native| native.supports_gapless_handoff());
+                let _ = ready_tx.send(Some(gapless_supported));
                 let mut sink: Option<rodio::Sink> = None;
                 let mut active: Option<ActivePlayback> = None;
+                let mut boundary_slot: Option<Arc<BoundarySlot>> = None;
+                let mut armed: Option<ArmedPlayback> = None;
+                let mut retired: Option<RetiredPlayback> = None;
                 let mut paused = false;
                 let mut volume = 1.0f32;
                 let mut reported_underruns = 0u64;
                 let mut native_state: Option<PlaybackState> = None;
                 let mut native_updated = std::time::Instant::now();
+                let mut publish_adoption = false;
+                macro_rules! reconcile {
+                    () => {
+                        match reconcile_boundary(&mut active, &mut boundary_slot, &mut armed, &mut retired, &mut listening_reporter, &mut platform, requires_native) {
+                            Ok(true) => {
+                                publish_adoption = true;
+                                reported_underruns = 0;
+                                native_state = None;
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                let track_id = active.as_ref().map(|(track, ..)| *track);
+                                if let Some(current) = sink.take() { current.stop(); }
+                                listening_reporter.finish(&mut active);
+                                boundary_slot = None;
+                                progress_tx.send_replace(None);
+                                if let Some(native) = &mut platform { native.stop(); }
+                                paused = false;
+                                publish_adoption = false;
+                                native_state = None;
+                                state_tx.send_replace(PlaybackState::Failed { track_id, code: "AUDIO_FOCUS_UNAVAILABLE".into() });
+                            }
+                        }
+                    };
+                }
                 while !closed.load(Ordering::Acquire) {
-                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    let command = rx.recv_timeout(std::time::Duration::from_millis(100));
+                    if matches!(&command, Ok(Command::Play { .. } | Command::Stop | Command::Seek(_) | Command::Shutdown))
+                        || (requires_native && matches!(&command, Ok(Command::Pause)))
+                        || device_failed.load(Ordering::Acquire)
+                    {
+                        cancel_armed(&armed);
+                    }
+                    reconcile!();
+                    match command {
                         Ok(Command::Play { playback_id, request }) => {
                             let prepared = match *request {
                                 PlayRequest::Prepared(prepared) => prepared,
@@ -746,7 +1159,8 @@ impl PlaybackEngine {
                             let next = rodio::Sink::connect_new(output.mixer());
                             next.pause();
                             next.set_volume(volume);
-                            next.append(PcmSequence::new(source, None));
+                            let slot = Arc::new(BoundarySlot::default());
+                            next.append(PcmSequence::dynamic(source, slot.clone()));
                             // Keep the current decoder audible until the new
                             // decoder, output and native transport all succeed.
                             // Rejecting a replacement must not consume its
@@ -760,8 +1174,32 @@ impl PlaybackEngine {
                             next.play();
                             sink = Some(next);
                             active = Some((track, controller, duration_ms, playback_id));
+                            boundary_slot = Some(slot);
                             reported_underruns = 0;
                             paused = false;
+                        }
+                        Ok(Command::Arm(mut request)) => {
+                            if retired.as_ref().is_some_and(|old| old.transition.token.switched.load(Ordering::Acquire)) { retired = None; }
+                            if !gapless_supported || armed.is_some() || retired.is_some()
+                                || sink.as_ref().is_none_or(|sink| sink.empty())
+                                || request.transition.is_cancelled()
+                            {
+                                continue;
+                            }
+                            let (Some((_, predecessor, _, playback_id)), Some(slot)) = (&active, &boundary_slot) else { continue; };
+                            if *playback_id != request.predecessor || predecessor.seek_revision() != request.seek_revision {
+                                continue;
+                            }
+                            let Some(prepared) = request.prepared.take() else { continue; };
+                            let PreparedPlayback { metadata, controller, source } = prepared;
+                            if !controller.ready() || controller.position_ms() != 0 {
+                                request.transition.cancel();
+                                continue;
+                            }
+                            let next_slot = Arc::new(BoundarySlot::default());
+                            if slot.attach(source, request.seek_revision, request.transition.token.clone(), next_slot.clone()) {
+                                armed = Some(ArmedPlayback { transition: request.transition.clone(), metadata, controller, slot: next_slot });
+                            }
                         }
                         Ok(Command::Pause) => {
                             if let Some(current) = &sink {
@@ -789,6 +1227,7 @@ impl PlaybackEngine {
                                 current.stop();
                             }
                             listening_reporter.finish(&mut active);
+                            boundary_slot = None;
                             progress_tx.send_replace(None);
                             paused = false;
                             if let Some(native) = &mut platform {
@@ -808,13 +1247,14 @@ impl PlaybackEngine {
                                     code: "SEEK_ERROR".into(),
                                 });
                                 listening_reporter.finish(&mut active);
+                                boundary_slot = None;
                                 if let Some(native) = &mut platform {
                                     native.stop();
                                 }
                             }
                         }
-                        Ok(Command::Artwork { track_id, bytes }) => {
-                            if active.as_ref().is_some_and(|(id, ..)| *id == track_id)
+                        Ok(Command::Artwork { track_id, playback_id, bytes }) => {
+                            if active.as_ref().is_some_and(|(id, _, _, occurrence)| *id == track_id && playback_id.is_none_or(|expected| expected == *occurrence))
                                 && let Some(native) = &mut platform
                             {
                                 // Artwork failure never interrupts audio.
@@ -834,11 +1274,14 @@ impl PlaybackEngine {
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
                     if device_failed.swap(false, Ordering::AcqRel) {
+                        cancel_armed(&armed);
+                        let _ = reconcile_boundary(&mut active, &mut boundary_slot, &mut armed, &mut retired, &mut listening_reporter, &mut platform, requires_native);
                         let track_id = active.as_ref().map(|(track, ..)| *track);
                         if let Some(current) = sink.take() {
                             current.stop();
                         }
                         listening_reporter.finish(&mut active);
+                        boundary_slot = None;
                         stream = None;
                         if let Some(native) = &mut platform {
                             native.stop();
@@ -849,6 +1292,11 @@ impl PlaybackEngine {
                         });
                         continue;
                     }
+                    // Sink exhaustion is observed only after the mixer has
+                    // completed its final boundary decision. Reconcile again
+                    // before publishing Ended, including very short successors.
+                    let ended = sink.as_ref().is_some_and(|current| current.empty());
+                    reconcile!();
                     if let (Some(current), Some((track, controller, duration_ms, playback_id))) =
                         (&sink, &active)
                     {
@@ -883,9 +1331,12 @@ impl PlaybackEngine {
                         });
                         if let Some(code) = controller.failure() {
                             let track_id = *track;
+                            cancel_armed(&armed);
+                            armed = None;
                             current.stop();
                             sink = None;
                             listening_reporter.finish(&mut active);
+                            boundary_slot = None;
                             if let Some(native) = &mut platform {
                                 native.stop();
                             }
@@ -895,7 +1346,7 @@ impl PlaybackEngine {
                             });
                             continue;
                         }
-                        let value = if current.empty() {
+                        let value = if ended {
                             PlaybackState::Ended {
                                 track_id: *track,
                                 playback_id: *playback_id,
@@ -930,12 +1381,16 @@ impl PlaybackEngine {
                             native_state = Some(value.clone());
                             native_updated = std::time::Instant::now();
                         }
-                        if *state_tx.borrow() != value {
+                        if publish_adoption || *state_tx.borrow() != value {
                             state_tx.send_replace(value);
+                            publish_adoption = false;
                         }
-                        if current.empty() {
+                        if ended {
+                            cancel_armed(&armed);
+                            armed = None;
                             sink = None;
                             listening_reporter.finish(&mut active);
+                            boundary_slot = None;
                             paused = false;
                             if let Some(native) = &mut platform {
                                 native.stop();
@@ -943,6 +1398,8 @@ impl PlaybackEngine {
                         }
                     }
                 }
+                cancel_armed(&armed);
+                let _ = reconcile_boundary(&mut active, &mut boundary_slot, &mut armed, &mut retired, &mut listening_reporter, &mut platform, requires_native);
                 if let Some(sink) = sink {
                     sink.stop();
                 }
@@ -953,13 +1410,13 @@ impl PlaybackEngine {
                 state_tx.send_replace(PlaybackState::Idle);
             })
             .map_err(|_| PlaybackError::DeviceUnavailable)?;
-        if !ready_rx
+        let Some(gapless_supported) = ready_rx
             .recv()
             .map_err(|_| PlaybackError::DeviceUnavailable)?
-        {
+        else {
             let _ = worker.join();
             return Err(PlaybackError::DeviceUnavailable);
-        }
+        };
         Ok(Self {
             navigation: Some(navigation_rx),
             commands: tx,
@@ -967,6 +1424,7 @@ impl PlaybackEngine {
             progress,
             listening,
             closing,
+            gapless_supported,
             worker: Some(worker),
         })
     }
@@ -998,10 +1456,22 @@ impl PlaybackEngine {
         self.navigation.take()
     }
     pub fn set_artwork(&self, track_id: Uuid, bytes: Vec<u8>) -> Result<(), PlaybackError> {
+        self.set_artwork_for_occurrence(track_id, None, bytes)
+    }
+    pub fn set_artwork_for_occurrence(
+        &self,
+        track_id: Uuid,
+        playback_id: Option<Uuid>,
+        bytes: Vec<u8>,
+    ) -> Result<(), PlaybackError> {
         if bytes.len() > 256 * 1024 {
             return Err(PlaybackError::Media(MediaError::Artwork));
         }
-        self.send(Command::Artwork { track_id, bytes })
+        self.send(Command::Artwork {
+            track_id,
+            playback_id,
+            bytes,
+        })
     }
     pub fn state_changes(&self) -> watch::Receiver<PlaybackState> {
         self.state.clone()
@@ -1080,6 +1550,43 @@ impl PlaybackEngine {
             request: Box::new(PlayRequest::Prepared(prepared)),
         })?;
         Ok(playback_id)
+    }
+    /// Transfer a ready cached successor to the current sink without replacing
+    /// its device. A rejected submission returns the decoder for Ended fallback.
+    pub fn arm_successor(
+        &self,
+        predecessor: Uuid,
+        seek_revision: u64,
+        prepared: PreparedPlayback,
+    ) -> Result<GaplessTransition, PreparedPlayback> {
+        if !self.gapless_supported || !prepared.is_ready() || prepared.controller.position_ms() != 0
+        {
+            return Err(prepared);
+        }
+        let transition = GaplessTransition {
+            playback_id: Uuid::new_v4(),
+            token: BoundaryToken::new(),
+        };
+        let request = ArmRequest {
+            predecessor,
+            seek_revision,
+            transition: transition.clone(),
+            prepared: Some(prepared),
+        };
+        match self.commands.try_send(Command::Arm(Box::new(request))) {
+            Ok(()) => Ok(transition),
+            Err(
+                std::sync::mpsc::TrySendError::Full(Command::Arm(mut request))
+                | std::sync::mpsc::TrySendError::Disconnected(Command::Arm(mut request)),
+            ) => {
+                transition.cancel();
+                match request.prepared.take() {
+                    Some(prepared) => Err(prepared),
+                    None => unreachable!("unprocessed arm request owns decoder"),
+                }
+            }
+            Err(_) => unreachable!("only an Arm command was submitted"),
+        }
     }
     pub fn pause(&self) -> Result<(), PlaybackError> {
         self.send(Command::Pause)
@@ -1203,6 +1710,7 @@ mod tests {
             progress,
             listening: Arc::new(std::sync::OnceLock::new()),
             closing: Arc::new(AtomicBool::new(false)),
+            gapless_supported: true,
             worker: None,
         };
         let track_id = Uuid::new_v4();
@@ -1272,6 +1780,7 @@ mod tests {
             progress,
             listening: Arc::new(std::sync::OnceLock::new()),
             closing: Arc::new(AtomicBool::new(false)),
+            gapless_supported: true,
             worker: None,
         };
         assert!(matches!(

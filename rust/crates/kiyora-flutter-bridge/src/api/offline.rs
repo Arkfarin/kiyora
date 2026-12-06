@@ -7,6 +7,7 @@ pub enum Availability {
     RemoteOnly,
     Queued,
     Downloading,
+    Paused,
     PartiallyCached,
     FullyCached,
     FailedRetryable,
@@ -33,6 +34,7 @@ impl From<vault_core::DownloadInfo> for Download {
                 S::RemoteOnly => Availability::RemoteOnly,
                 S::Queued => Availability::Queued,
                 S::Downloading => Availability::Downloading,
+                S::Paused => Availability::Paused,
                 S::PartiallyCached => Availability::PartiallyCached,
                 S::FullyCached => Availability::FullyCached,
                 S::FailedRetryable => Availability::FailedRetryable,
@@ -67,7 +69,9 @@ pub async fn downloads(session_id: String) -> Result<DownloadList, BridgeError> 
     let (active, mut history): (Vec<_>, Vec<_>) = entries.into_iter().rev().partition(|entry| {
         matches!(
             entry.state,
-            vault_core::DownloadState::Queued | vault_core::DownloadState::Downloading
+            vault_core::DownloadState::Queued
+                | vault_core::DownloadState::Downloading
+                | vault_core::DownloadState::Paused
         )
     });
     // The core currently allows 67 active/queued jobs. Never silently hide
@@ -163,6 +167,40 @@ pub async fn cancel(
     download_request(
         session_id,
         VaultRequest::CancelDownload {
+            download_id: id(&download_id)?,
+        },
+        operation,
+    )
+    .await
+}
+
+/// Persist a manual offline transfer as Paused before cancelling its active
+/// source token. Automatic playback cache warming is intentionally not paused.
+pub async fn pause(
+    session_id: String,
+    download_id: String,
+    operation: &Operation,
+) -> Result<Download, BridgeError> {
+    download_request(
+        session_id,
+        VaultRequest::PauseDownload {
+            download_id: id(&download_id)?,
+        },
+        operation,
+    )
+    .await
+}
+
+/// Resume a paused manual transfer or retry a transient network failure.
+/// The core drains the previous network task before admitting the next one.
+pub async fn resume(
+    session_id: String,
+    download_id: String,
+    operation: &Operation,
+) -> Result<Download, BridgeError> {
+    download_request(
+        session_id,
+        VaultRequest::ResumeDownload {
             download_id: id(&download_id)?,
         },
         operation,
