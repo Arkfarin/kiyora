@@ -10,7 +10,12 @@ import 'auth.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `download_request`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+
+/// All active transfers plus a bounded recent history. Completed records are
+/// transfer receipts, not a guarantee that the underlying cache still exists.
+Future<DownloadList> downloads({required String sessionId}) =>
+    RustLib.instance.api.crateApiOfflineDownloads(sessionId: sessionId);
 
 Future<Download> download({
   required String sessionId,
@@ -178,4 +183,42 @@ class Download {
           bytesDownloaded == other.bytesDownloaded &&
           totalBytes == other.totalBytes &&
           pinned == other.pinned;
+}
+
+class DownloadList {
+  final List<DownloadRow> rows;
+  final int omittedHistory;
+
+  const DownloadList({required this.rows, required this.omittedHistory});
+
+  @override
+  int get hashCode => rows.hashCode ^ omittedHistory.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DownloadList &&
+          runtimeType == other.runtimeType &&
+          rows == other.rows &&
+          omittedHistory == other.omittedHistory;
+}
+
+class DownloadRow {
+  final Download download;
+  final String? title;
+  final String? artist;
+
+  const DownloadRow({required this.download, this.title, this.artist});
+
+  @override
+  int get hashCode => download.hashCode ^ title.hashCode ^ artist.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DownloadRow &&
+          runtimeType == other.runtimeType &&
+          download == other.download &&
+          title == other.title &&
+          artist == other.artist;
 }

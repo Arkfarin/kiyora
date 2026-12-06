@@ -10,6 +10,7 @@ import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
+import 'downloads_view.dart';
 import 'release_updates.dart';
 import '../../core/notifications/user_error.dart';
 
@@ -302,6 +303,20 @@ class _SettingsViewState extends State<SettingsView> {
             ),
             const SizedBox(height: 28),
             _title('Хранилище и загрузки'),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.download_outlined),
+              title: const Text('Загрузки'),
+              subtitle: const Text('Очередь, прогресс и история загрузок'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: !b.hasLibrary || b.switchingProfile
+                  ? null
+                  : () => Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => DownloadsView(backend: b),
+                      ),
+                    ),
+            ),
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Локальный кэш'),

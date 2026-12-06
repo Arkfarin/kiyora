@@ -69,6 +69,10 @@ void main() {
         ),
       );
       await tester.pump();
+      // Settings uses a lazy ListView; the cache tile is below the initial
+      // viewport and has not built until it is scrolled into view.
+      await tester.scrollUntilVisible(find.text('Локальный кэш'), 320);
+      await tester.pump();
       expect(native.requests.map((r) => r.$1), ['first-session']);
       expect(find.text('Загрузка размера кэша…'), findsOneWidget);
       expect(backend.busy, isFalse);

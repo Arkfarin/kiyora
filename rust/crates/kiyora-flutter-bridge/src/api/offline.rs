@@ -45,6 +45,63 @@ impl From<vault_core::DownloadInfo> for Download {
         }
     }
 }
+#[derive(Debug, Clone)]
+pub struct DownloadRow {
+    pub download: Download,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadList {
+    pub rows: Vec<DownloadRow>,
+    pub omitted_history: u32,
+}
+
+/// All active transfers plus a bounded recent history. Completed records are
+/// transfer receipts, not a guarantee that the underlying cache still exists.
+pub async fn downloads(session_id: String) -> Result<DownloadList, BridgeError> {
+    let runtime = runtime().await?;
+    let session = id(&session_id)?;
+    let entries = runtime.backend.downloads(session).await?;
+    let (active, mut history): (Vec<_>, Vec<_>) = entries.into_iter().rev().partition(|entry| {
+        matches!(
+            entry.state,
+            vault_core::DownloadState::Queued | vault_core::DownloadState::Downloading
+        )
+    });
+    // The core currently allows 67 active/queued jobs. Never silently hide
+    // cancellable transfers if that bound changes.
+    if active.len() > 128 {
+        return Err(ApiError::new(ErrorCode::Backpressure).into());
+    }
+    let omitted_history = history.len().saturating_sub(128) as u32;
+    history.truncate(128);
+    let entries: Vec<_> = active.into_iter().chain(history).collect();
+    let mut rows = Vec::with_capacity(entries.len());
+    if !entries.is_empty() {
+        let reader = runtime.backend.local_reader(session).await?;
+        let ids: Vec<_> = entries.iter().map(|entry| entry.track_id).collect();
+        let tracks = reader.tracks_by_ids(ids).await.map_err(ApiError::from)?;
+        for (entry, track) in entries.into_iter().zip(tracks) {
+            let (title, artist) = track.map_or((None, None), |track| {
+                (Some(track.metadata.title), Some(track.metadata.performer))
+            });
+            rows.push(DownloadRow {
+                download: entry.into(),
+                title,
+                artist,
+            });
+        }
+        // Fence the metadata read against a profile switch as well.
+        runtime.backend.local_reader(session).await?;
+    }
+    Ok(DownloadList {
+        rows,
+        omitted_history,
+    })
+}
+
 async fn download_request(
     session: String,
     request: VaultRequest,

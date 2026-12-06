@@ -193,6 +193,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Download dco_decode_download(dynamic raw);
 
   @protected
+  DownloadList dco_decode_download_list(dynamic raw);
+
+  @protected
+  DownloadRow dco_decode_download_row(dynamic raw);
+
+  @protected
   double dco_decode_f_64(dynamic raw);
 
   @protected
@@ -233,6 +239,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Candidate> dco_decode_list_candidate(dynamic raw);
+
+  @protected
+  List<DownloadRow> dco_decode_list_download_row(dynamic raw);
 
   @protected
   List<FileResult> dco_decode_list_file_result(dynamic raw);
@@ -582,6 +591,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Download sse_decode_download(SseDeserializer deserializer);
 
   @protected
+  DownloadList sse_decode_download_list(SseDeserializer deserializer);
+
+  @protected
+  DownloadRow sse_decode_download_row(SseDeserializer deserializer);
+
+  @protected
   double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
@@ -622,6 +637,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Candidate> sse_decode_list_candidate(SseDeserializer deserializer);
+
+  @protected
+  List<DownloadRow> sse_decode_list_download_row(SseDeserializer deserializer);
 
   @protected
   List<FileResult> sse_decode_list_file_result(SseDeserializer deserializer);
@@ -1020,6 +1038,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_download(Download self, SseSerializer serializer);
 
   @protected
+  void sse_encode_download_list(DownloadList self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_download_row(DownloadRow self, SseSerializer serializer);
+
+  @protected
   void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
@@ -1061,6 +1085,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_candidate(
     List<Candidate> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_download_row(
+    List<DownloadRow> self,
     SseSerializer serializer,
   );
 
