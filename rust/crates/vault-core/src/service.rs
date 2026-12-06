@@ -271,7 +271,9 @@ impl VaultService {
             if !info.pinned
                 && jobs
                     .values()
-                    .filter(|job| !job.info.pinned && job.info.state == DownloadState::Downloading)
+                    .filter(|job| {
+                        !job.info.pinned && job.info.state == DownloadState::Downloading
+                    })
                     .count()
                     >= 2
             {

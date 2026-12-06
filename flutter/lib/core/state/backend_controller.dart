@@ -400,7 +400,16 @@ class BackendController extends ChangeNotifier {
     final key = (sessionId, libraryRevision.value);
     if (_likedKey == key && _likedTracks != null) return _likedTracks!;
     _likedKey = key;
-    final pending = _readLikedTracks(key);
+    final pending = _readLikedTracks(key).catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      if (_likedKey == key) {
+        _likedKey = null;
+        _likedTracks = null;
+      }
+      Error.throwWithStackTrace(error, stack);
+    });
     _likedTracks = pending;
     return pending;
   }

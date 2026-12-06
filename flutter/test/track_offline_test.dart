@@ -6,6 +6,8 @@ import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/api/offline.dart' as offline;
+import 'package:kiyora/core/bridge/generated/api/edits.dart' as edits;
+import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/routing/navigation.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
@@ -30,6 +32,55 @@ class _OfflineApi extends TestApi {
   Completer<content.TrackDetail?>? delayedDetail;
   Completer<void>? delayedStart;
   bool failStart = false;
+  bool automaticJob = false;
+  bool liked = false;
+  int favoriteReads = 0;
+  final favoriteWrites = <bool>[];
+
+  @override
+  Future<edits.TrackPage> crateApiEditsFavorites({
+    required String sessionId,
+    required String setName,
+    required int offset,
+    required int limit,
+  }) async {
+    favoriteReads++;
+    expect(setName, 'liked');
+    return edits.TrackPage(
+      total: BigInt.from(liked ? 1 : 0),
+      offset: offset,
+      tracks: [
+        if (liked && offset == 0)
+          api.Track(
+            id: 'track',
+            revision: '1',
+            title: 'Track',
+            artist: 'Artist',
+            album: '',
+            durationMs: BigInt.zero,
+          ),
+      ],
+    );
+  }
+
+  @override
+  Future<edits.Command> crateApiEditsEdit({
+    required String sessionId,
+    required String operationId,
+    required String entityId,
+    required edits.LibraryEdit edit,
+    required auth.Operation operation,
+  }) async {
+    final favorite = edit as edits.LibraryEdit_Favorite;
+    expect(favorite.setName, 'liked');
+    liked = favorite.value;
+    favoriteWrites.add(liked);
+    return edits.Command(
+      operationId: operationId,
+      entityId: entityId,
+      state: edits.CommandState.applied,
+    );
+  }
 
   @override
   Future<String> crateApiNewOperationId() async => 'op-${++ids}';
@@ -104,7 +155,12 @@ class _OfflineApi extends TestApi {
     required auth.Operation operation,
   }) async {
     calls.add((sessionId, trackId, sourceId));
-    return result(downloadId, trackId);
+    return result(
+      automaticJob && jobState == offline.Availability.downloading
+          ? jobId!
+          : downloadId,
+      trackId,
+    );
   }
 
   @override
@@ -213,6 +269,46 @@ Future<void> _tap(WidgetTester tester, String label) async {
 }
 
 void main() {
+  testWidgets('track menu has one favorite action and toggles it', (tester) async {
+    final native = _OfflineApi();
+    final backend = await _mount(tester, native, menu: true);
+    backend.session = const api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'vault',
+    );
+    backend.runtime = vault.Status(
+      session: backend.session!,
+      mode: vault.Mode.onlineReady,
+    );
+    await _open(tester);
+    expect(find.text('Добавить в любимые'), findsOneWidget);
+    expect(find.text('Убрать из любимых'), findsNothing);
+    await _tap(tester, 'Добавить в любимые');
+    expect(native.favoriteWrites, [true]);
+    await _open(tester);
+    expect(find.text('Добавить в любимые'), findsNothing);
+    expect(find.text('Убрать из любимых'), findsOneWidget);
+    await _tap(tester, 'Убрать из любимых');
+    expect(native.favoriteWrites, [true, false]);
+    expect(native.favoriteReads, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('offline panel adopts an existing automatic download', (tester) async {
+    final native = _OfflineApi()
+      ..automaticJob = true
+      ..jobId = 'automatic-job';
+    await _mount(tester, native);
+    await _open(tester);
+    expect(find.text('Загрузка…'), findsOneWidget);
+    expect(find.text('Скачать'), findsNothing);
+    expect(native.downloads, 0);
+    await _tap(tester, 'Отменить загрузку');
+    expect(native.cancels, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'track action downloads preferred source, resumes progress on reopen, unpins live cache',
     (tester) async {

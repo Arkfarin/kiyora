@@ -20,6 +20,7 @@ class LoginApi extends TestApi {
     complete: true,
   );
   Object? discoveryError;
+  Completer<vault.DiscoveryResult>? pendingDiscovery;
   @override
   Future<vault.DiscoveryResult> crateApiVaultDiscoverAll({
     required String sessionId,
@@ -29,7 +30,8 @@ class LoginApi extends TestApi {
     discoveries++;
     discoveryScopes.add(extended);
     if (discoveryError != null) throw discoveryError!;
-    return discoveryResult;
+    final pending = pendingDiscovery;
+    return pending == null ? discoveryResult : await pending.future;
   }
 
   int creations = 0;
@@ -231,6 +233,26 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('vault discovery displays exactly one progress indicator', (
+    tester,
+  ) async {
+    native.pendingDiscovery = Completer<vault.DiscoveryResult>();
+    await backend.start();
+    backend.authorization = const auth.Authorization.ready();
+    native.result = const auth.Authorization.ready();
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: Onboarding(backend: backend))),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(native.discoveries, 1);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    native.pendingDiscovery!.complete(native.discoveryResult);
+    await tester.pumpAndSettle();
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('empty partial discovery allows only confirmed separate creation', (
     tester,

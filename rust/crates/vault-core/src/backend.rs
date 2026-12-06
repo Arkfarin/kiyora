@@ -990,18 +990,42 @@ impl Backend {
             .playback
             .as_ref()
             .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+        let cache_playback = needs_cache.then(|| playback.state_changes());
         session.playback_id = Some(
             playback
                 .play_input_identified(metadata, input)
                 .map_err(ApiError::from)?,
         );
         drop(guard);
-        if needs_cache && let Some(service) = service {
+        if let (Some(service), Some(mut changes)) = (service, cache_playback) {
             let playback_cancel = cancel.clone();
-            // Start only after playback has had a head start. Rapidly skipped
-            // tracks do not start downloads; once started, the service owns the
-            // job and cancels it when the profile is closed.
+            // Wait for actual audio playback, not just a queued decoder.
+            // Rapid skips do not start jobs. Once started, the service owns
+            // the download and cancels it when the profile closes.
             tokio::spawn(async move {
+                let ready = async {
+                    loop {
+                        let state = changes.borrow_and_update().clone();
+                        match state {
+                            vault_media::PlaybackState::Playing { track_id: id, .. }
+                                if id == track_id => return true,
+                            vault_media::PlaybackState::Failed { track_id: Some(id), .. }
+                                if id == track_id => return false,
+                            _ => {}
+                        }
+                        if changes.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                };
+                let playing = tokio::select! {
+                    biased;
+                    _ = playback_cancel.cancelled() => false,
+                    result = tokio::time::timeout(std::time::Duration::from_secs(60), ready) => result.unwrap_or(false),
+                };
+                if !playing {
+                    return;
+                }
                 tokio::select! {
                     biased;
                     _ = playback_cancel.cancelled() => return,

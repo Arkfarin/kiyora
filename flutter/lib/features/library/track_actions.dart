@@ -208,9 +208,13 @@ Future<void> showTrackActions(
       );
     case 'favorite':
       // Re-read after the menu was open; another device may have changed it.
-      final current = (await b.likedTracks()).contains(track.id);
-      if (b.session?.sessionId == sessionId) {
-        await setTrackFavorite(b, track.id, !current);
+      try {
+        final current = (await b.likedTracks()).contains(track.id);
+        if (b.session?.sessionId == sessionId) {
+          await setTrackFavorite(b, track.id, !current);
+        }
+      } catch (_) {
+        // A changed profile or projection invalidates the old menu action.
       }
     case 'remove':
       await b.operate((op) async {
