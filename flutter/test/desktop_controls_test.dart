@@ -46,6 +46,7 @@ class RecordingController extends BackendController {
   final moves = <api.QueueEdit>[];
   final transports = <api.Transport>[];
   final selectedProfiles = <String>[];
+  final volumeChanges = <double>[];
   @override
   Future<void> editQueue(api.QueueEdit edit) async {
     moves.add(edit);
@@ -54,6 +55,12 @@ class RecordingController extends BackendController {
   @override
   Future<void> transport(api.Transport command) async {
     transports.add(command);
+  }
+
+  @override
+  Future<void> setVolume(double volume) async {
+    volumeChanges.add(volume);
+    playbackVolume.value = volume;
   }
 
   @override
@@ -81,6 +88,61 @@ void main() {
     positionMs: BigInt.from(1000),
     durationMs: BigInt.from(10000),
   );
+
+  testWidgets('desktop volume and mute retain the previous audible level', (
+    tester,
+  ) async {
+    backend.playbackVolume.value = 0.6;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(child: DesktopVolumeControl(backend: backend)),
+        ),
+      ),
+    );
+    expect(find.byTooltip('Выключить звук'), findsOneWidget);
+    await tester.tap(find.byTooltip('Выключить звук'));
+    await tester.pump();
+    expect(backend.volumeChanges, [0.0]);
+    expect(find.byTooltip('Включить звук'), findsOneWidget);
+    await tester.tap(find.byTooltip('Включить звук'));
+    await tester.pump();
+    expect(backend.volumeChanges, [0.0, 0.6]);
+    final slider = find.byKey(const ValueKey('desktop-volume-slider'));
+    expect(slider, findsOneWidget);
+    await tester.drag(slider, const Offset(-25, 0));
+    await tester.pump();
+    expect(backend.volumeChanges.length, 3);
+    expect(backend.volumeChanges.last, inInclusiveRange(0.0, 1.0));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('desktop player keeps volume and transport within 900 px', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(900, 620);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    backend.playback.value = playing('first');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          bottomNavigationBar: PlayerBar(
+            backend: backend,
+            mobile: false,
+            openPlayer: () {},
+            openQueue: () {},
+            openLyrics: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('desktop-volume-slider')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('mini player follows buffering and idle without track metadata', (
     tester,
@@ -321,9 +383,7 @@ void main() {
             )
           : tester.getCenter(handles.at(to)) - const Offset(0, 20);
       final origin = tester.getCenter(handles.at(from));
-      final gesture = await tester.startGesture(
-        origin,
-      );
+      final gesture = await tester.startGesture(origin);
       await gesture.moveBy(Offset(0, to > from ? 24 : -24));
       await tester.pump();
       // Drag continuously across each virtualized row so ReorderableListView

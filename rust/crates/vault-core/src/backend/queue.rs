@@ -11,6 +11,8 @@ pub(super) struct Queue {
     repeat: RepeatMode,
     shuffle: bool,
     persistence: Option<QueuePersistence>,
+    resume_token: Uuid,
+    progress: PlaybackProgress,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QueueInfo {
@@ -51,6 +53,10 @@ struct QueueCheckpoint {
     tracks: Vec<Uuid>,
     order: Vec<usize>,
     position: Option<usize>,
+    #[serde(default)]
+    preferences: Option<PlaybackPreferences>,
+    #[serde(default)]
+    resume_token: Uuid,
 }
 struct QueueSave {
     checkpoint: QueueCheckpointSnapshot,
@@ -60,26 +66,54 @@ struct QueueCheckpointSnapshot {
     tracks: Arc<Vec<Uuid>>,
     order: Arc<Vec<usize>>,
     position: Option<usize>,
+    resume_token: Uuid,
 }
 #[derive(Serialize)]
 struct QueueCheckpointRef<'a> {
     tracks: &'a [Uuid],
     order: &'a [usize],
     position: Option<usize>,
+    preferences: PlaybackPreferences,
+    resume_token: Uuid,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct PlaybackProgress {
+    token: Uuid,
+    track_id: Option<Uuid>,
+    position_ms: u64,
+    duration_ms: u64,
+    volume: f32,
+}
+impl Default for PlaybackProgress {
+    fn default() -> Self {
+        Self {
+            token: Uuid::nil(),
+            track_id: None,
+            position_ms: 0,
+            duration_ms: 0,
+            volume: 1.0,
+        }
+    }
+}
+#[derive(Default)]
+struct PendingSave {
+    queue: Option<QueueSave>,
+    progress: Option<PlaybackProgress>,
 }
 
 /// One bounded, independently owned disk writer per active profile. The queue
 /// publisher only replaces the latest snapshot and sends a one-slot wakeup.
 /// Disk serialization, fsync, and rename never run under the session mutex.
 struct QueuePersistence {
-    pending: Arc<std::sync::Mutex<Option<QueueSave>>>,
+    pending: Arc<std::sync::Mutex<PendingSave>>,
     notify: Option<std::sync::mpsc::SyncSender<()>>,
     worker: Option<std::thread::JoinHandle<Result<(), ApiError>>>,
 }
 
 impl QueuePersistence {
     fn start(directory: std::path::PathBuf) -> Result<Self, ApiError> {
-        let pending = Arc::new(std::sync::Mutex::new(None::<QueueSave>));
+        let pending = Arc::new(std::sync::Mutex::new(PendingSave::default()));
         let shared = pending.clone();
         let (sender, receiver) = std::sync::mpsc::sync_channel::<()>(1);
         let worker = std::thread::Builder::new()
@@ -90,27 +124,27 @@ impl QueuePersistence {
                     // Merge a rapid burst of Next/Previous or queue edits.
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     while receiver.try_recv().is_ok() {}
-                    let save = shared
-                        .lock()
-                        .map_err(|_| ApiError::new(ErrorCode::Internal))?
-                        .take();
-                    if let Some(save) = save {
-                        if let Err(error) = persist_queue_save(&directory, &save) {
-                            last_error = Some(error);
-                            tracing::warn!("could not checkpoint playback queue");
-                        } else {
-                            last_error = None;
-                        }
+                    let save = std::mem::take(
+                        &mut *shared
+                            .lock()
+                            .map_err(|_| ApiError::new(ErrorCode::Internal))?,
+                    );
+                    if let Err(error) = persist_pending(&directory, save) {
+                        last_error = Some(error);
+                        tracing::warn!("could not checkpoint playback state");
+                    } else {
+                        last_error = None;
                     }
                 }
                 // A shutdown may race a producer that had just replaced the
                 // pending snapshot. Persist it before acknowledging close.
-                if let Some(save) = shared
-                    .lock()
-                    .map_err(|_| ApiError::new(ErrorCode::Internal))?
-                    .take()
-                {
-                    persist_queue_save(&directory, &save)?;
+                let save = std::mem::take(
+                    &mut *shared
+                        .lock()
+                        .map_err(|_| ApiError::new(ErrorCode::Internal))?,
+                );
+                if save.queue.is_some() || save.progress.is_some() {
+                    persist_pending(&directory, save)?;
                     last_error = None;
                 }
                 last_error.map_or(Ok(()), Err)
@@ -123,10 +157,20 @@ impl QueuePersistence {
     }
 
     fn publish(&self, save: QueueSave) -> Result<(), ApiError> {
-        *self
-            .pending
+        self.pending
             .lock()
-            .map_err(|_| ApiError::new(ErrorCode::Internal))? = Some(save);
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+            .queue = Some(save);
+        self.wake()
+    }
+    fn publish_progress(&self, progress: PlaybackProgress) -> Result<(), ApiError> {
+        self.pending
+            .lock()
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?
+            .progress = Some(progress);
+        self.wake()
+    }
+    fn wake(&self) -> Result<(), ApiError> {
         if let Some(sender) = &self.notify {
             match sender.try_send(()) {
                 Ok(()) | Err(std::sync::mpsc::TrySendError::Full(())) => Ok(()),
@@ -149,6 +193,16 @@ impl QueuePersistence {
     }
 }
 
+fn persist_pending(directory: &std::path::Path, save: PendingSave) -> Result<(), ApiError> {
+    if let Some(queue) = save.queue {
+        persist_queue_save(directory, &queue)?;
+    }
+    if let Some(progress) = save.progress {
+        persist_local_directory(directory, "playback-progress.v1.json", &progress)?;
+    }
+    Ok(())
+}
+
 fn persist_queue_save(directory: &std::path::Path, save: &QueueSave) -> Result<(), ApiError> {
     persist_local_directory(
         directory,
@@ -157,6 +211,8 @@ fn persist_queue_save(directory: &std::path::Path, save: &QueueSave) -> Result<(
             tracks: save.checkpoint.tracks.as_slice(),
             order: save.checkpoint.order.as_slice(),
             position: save.checkpoint.position,
+            preferences: save.preferences,
+            resume_token: save.checkpoint.resume_token,
         },
     )?;
     persist_local_directory(directory, "playback-preferences.v1.json", &save.preferences)
@@ -204,15 +260,18 @@ impl Queue {
                 tracks: self.tracks.as_ref().clone(),
                 order: self.order.as_ref().clone(),
                 position: self.position,
+                preferences: None,
+                resume_token: self.resume_token,
             },
         )
     }
-    fn checkpoint(&self, lease: &ProfileLease) {
+    pub(super) fn checkpoint(&self, lease: &ProfileLease) {
         let snapshot = QueueSave {
             checkpoint: QueueCheckpointSnapshot {
                 tracks: self.tracks.clone(),
                 order: self.order.clone(),
                 position: self.position,
+                resume_token: self.resume_token,
             },
             preferences: PlaybackPreferences {
                 repeat: self.repeat,
@@ -223,9 +282,52 @@ impl Queue {
             if writer.publish(snapshot).is_err() {
                 tracing::warn!("could not schedule playback checkpoint");
             }
-        } else if persist_queue_save(lease.directory(), &snapshot).is_err() {
-            // This path is only used if the background writer failed to start.
-            tracing::warn!("could not save local playback queue");
+        } else {
+            let _ = lease;
+            tracing::warn!("playback checkpoint writer unavailable");
+        }
+    }
+
+    pub(super) fn volume(&self) -> f32 {
+        self.progress.volume
+    }
+    pub(super) fn set_volume(&mut self, volume: f32) {
+        self.progress.volume = volume;
+        self.publish_progress();
+    }
+    pub(super) fn resume_position(&self) -> (u64, u64) {
+        if self.progress.token == self.resume_token
+            && self.progress.track_id == self.info().current_track_id
+        {
+            (self.progress.position_ms, self.progress.duration_ms)
+        } else {
+            (0, 0)
+        }
+    }
+    pub(super) fn reset_progress(&mut self) {
+        self.resume_token = Uuid::new_v4();
+        self.progress.token = self.resume_token;
+        self.progress.track_id = self.info().current_track_id;
+        self.progress.position_ms = 0;
+        self.progress.duration_ms = 0;
+        self.publish_progress();
+    }
+    pub(super) fn record_progress(&mut self, position_ms: u64, duration_ms: u64) {
+        self.progress.token = self.resume_token;
+        self.progress.track_id = self.info().current_track_id;
+        self.progress.duration_ms = duration_ms;
+        self.progress.position_ms = if duration_ms == 0 {
+            position_ms.min(86_400_000)
+        } else {
+            position_ms.min(duration_ms)
+        };
+        self.publish_progress();
+    }
+    fn publish_progress(&self) {
+        if let Some(writer) = &self.persistence
+            && writer.publish_progress(self.progress).is_err()
+        {
+            tracing::warn!("could not schedule playback progress");
         }
     }
 
@@ -265,11 +367,40 @@ impl Queue {
                 let mut ranks = saved.order.clone();
                 ranks.sort_unstable();
                 if ranks.iter().copied().eq(0..count) {
+                    if let Some(preferences) = saved.preferences {
+                        queue.repeat = preferences.repeat;
+                        queue.shuffle = preferences.shuffle;
+                    }
                     queue.tracks = Arc::new(saved.tracks);
                     queue.order = Arc::new(saved.order);
                     queue.position = saved.position;
+                    queue.resume_token = saved.resume_token;
                 }
             }
+        }
+        let path = lease.directory().join("playback-progress.v1.json");
+        if let Some(progress) = std::fs::symlink_metadata(&path)
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink() && m.len() <= 4096)
+            .and_then(|_| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<PlaybackProgress>(&bytes).ok())
+        {
+            if progress.volume.is_finite() && (0.0..=1.0).contains(&progress.volume) {
+                queue.progress.volume = progress.volume;
+            }
+            if !queue.resume_token.is_nil()
+                && progress.token == queue.resume_token
+                && progress.track_id == queue.info().current_track_id
+                && progress.position_ms <= 86_400_000
+                && (progress.duration_ms == 0 || progress.position_ms <= progress.duration_ms)
+            {
+                let volume = queue.progress.volume;
+                queue.progress = progress;
+                queue.progress.volume = volume;
+            }
+        }
+        if queue.resume_token.is_nil() {
+            queue.resume_token = Uuid::new_v4();
         }
         queue.persistence = match QueuePersistence::start(lease.directory().to_path_buf()) {
             Ok(writer) => Some(writer),
@@ -282,6 +413,96 @@ impl Queue {
     }
 }
 impl Backend {
+    pub async fn queue_library(
+        &self,
+        session_id: Uuid,
+        query: Option<String>,
+        downloaded_only: bool,
+        sort: vault_db::TrackSort,
+        selected: Option<Uuid>,
+        autoplay: bool,
+    ) -> Result<QueueInfo, ApiError> {
+        let expected = self.playback_generation(session_id).await?;
+        let reader = self.local_reader(session_id).await?;
+        let keys = if downloaded_only {
+            let cache = {
+                let guard = self.session.lock().await;
+                let session = guard
+                    .as_ref()
+                    .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+                check_session(session, session_id)?;
+                session.cache.clone()
+            };
+            Some(
+                tokio::task::spawn_blocking(move || cache.complete_keys())
+                    .await
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))??,
+            )
+        } else {
+            None
+        };
+        let tracks = reader.filtered_library_ids(query, keys, sort).await?;
+        self.queue_context_ids(session_id, tracks, selected, autoplay, expected)
+            .await
+    }
+
+    pub async fn queue_catalog(
+        &self,
+        session_id: Uuid,
+        album: Option<String>,
+        artist: String,
+        selected: Option<Uuid>,
+        autoplay: bool,
+    ) -> Result<QueueInfo, ApiError> {
+        let expected = self.playback_generation(session_id).await?;
+        let tracks = self
+            .local_reader(session_id)
+            .await?
+            .catalog_track_ids(album, artist)
+            .await?;
+        self.queue_context_ids(session_id, tracks, selected, autoplay, expected)
+            .await
+    }
+
+    pub async fn queue_favorites(
+        &self,
+        session_id: Uuid,
+        set_name: String,
+        selected: Option<Uuid>,
+        autoplay: bool,
+    ) -> Result<QueueInfo, ApiError> {
+        let expected = self.playback_generation(session_id).await?;
+        let tracks = self
+            .local_reader(session_id)
+            .await?
+            .favorite_track_ids(set_name)
+            .await?;
+        self.queue_context_ids(session_id, tracks, selected, autoplay, expected)
+            .await
+    }
+
+    async fn queue_context_ids(
+        &self,
+        session_id: Uuid,
+        tracks: Vec<Uuid>,
+        selected: Option<Uuid>,
+        autoplay: bool,
+        expected: Uuid,
+    ) -> Result<QueueInfo, ApiError> {
+        if tracks.is_empty() || tracks.len() > 100_000 {
+            return Err(ApiError::new(ErrorCode::InvalidInput));
+        }
+        let position = match selected {
+            Some(id) => tracks
+                .iter()
+                .position(|track| *track == id)
+                .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?,
+            None => 0,
+        };
+        self.set_queue_fenced(session_id, tracks, position as u32, autoplay, expected)
+            .await
+    }
+
     /// Capture an immutable order. Remote playlist edits do not reorder this
     /// queue; deleted tracks are skipped when navigation selects the next item.
     pub async fn set_queue(
@@ -347,6 +568,7 @@ impl Backend {
                 playback.stop()?;
             }
             let (repeat, shuffle) = (s.queue.repeat, s.queue.shuffle);
+            let volume = s.queue.volume();
             let persistence = s.queue.persistence.take();
             s.queue = Queue {
                 id: Uuid::new_v4(),
@@ -354,12 +576,17 @@ impl Backend {
                 order: Arc::new((0..tracks.len()).collect()),
                 tracks: Arc::new(tracks),
                 repeat,
+                progress: PlaybackProgress {
+                    volume,
+                    ..PlaybackProgress::default()
+                },
                 persistence,
                 ..Queue::default()
             };
             if shuffle {
                 s.queue.edit(QueueAction::Shuffle { enabled: true })?;
             }
+            s.queue.reset_progress();
             s.queue.checkpoint(&s.lease);
             let pending = if autoplay {
                 s.reserve_queue_item()
@@ -457,7 +684,10 @@ impl Backend {
                 let mut cached = Vec::new();
                 let mut remote = Vec::new();
                 for id in sources {
-                    if cache.acquire(&media_cache_key(track_id, id))?.is_some() {
+                    if cache
+                        .acquire_for_playback(&media_cache_key(track_id, id))?
+                        .is_some()
+                    {
                         cached.push(id);
                     } else {
                         remote.push(id);
@@ -579,6 +809,7 @@ impl Backend {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
             s.queue.position = next;
+            s.queue.reset_progress();
             s.queue.revision = s.queue.revision.wrapping_add(1);
             s.queue.checkpoint(&s.lease);
             s.invalidate_playback();
@@ -840,6 +1071,9 @@ impl Backend {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
             let restart = s.queue.edit(action)?;
+            if restart {
+                s.queue.reset_progress();
+            }
             s.queue.checkpoint(&s.lease);
             if restart {
                 s.invalidate_playback();
@@ -866,6 +1100,13 @@ impl Backend {
 mod tests {
     use super::*;
     async fn playback_fixture() -> (tempfile::TempDir, Backend, Uuid, Uuid) {
+        let (temp, backend, session_id, tracks) = playback_fixture_with_count(1).await;
+        (temp, backend, session_id, tracks[0])
+    }
+
+    async fn playback_fixture_with_count(
+        count: usize,
+    ) -> (tempfile::TempDir, Backend, Uuid, Vec<Uuid>) {
         use vault_domain::{Action, ChatId, Event, MessageId, Metadata, Source, UserId};
         let temp = tempfile::tempdir().unwrap();
         let backend = Backend::new(ProfileStore::at(temp.path()).unwrap(), "missing-tdjson.so");
@@ -881,34 +1122,44 @@ mod tests {
             owner_id: UserId::new(42).unwrap(),
             chat_id: ChatId::new(-100).unwrap(),
         };
-        let track = Uuid::new_v4();
+        let tracks: Vec<_> = (0..count).map(|_| Uuid::new_v4()).collect();
         let mut db = Database::open(temp.path().join("fixture.sqlite"), binding).unwrap();
-        db.apply_record(
-            MessageId::new(1).unwrap(),
-            &Record::Event(Box::new(Event {
-                vault_id: binding.vault_id,
-                op_id: Uuid::new_v4(),
-                device_id: "fixture".into(),
-                base_generation: 0,
-                entity_id: track,
-                action: Action::TrackRegister {
-                    metadata: Metadata {
-                        title: "Pending track".into(),
-                        ..Default::default()
-                    },
-                    source: Source {
-                        source_id: Uuid::new_v4(),
-                        chat_id: binding.chat_id,
-                        message_id: MessageId::new(100).unwrap(),
-                        sha256: None,
-                        size_bytes: None,
-                    },
-                },
-            })),
-        )
-        .unwrap();
+        let records: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .map(|(index, &track)| {
+                (
+                    MessageId::new(index as i64 + 1).unwrap(),
+                    Record::Event(Box::new(Event {
+                        vault_id: binding.vault_id,
+                        op_id: Uuid::new_v4(),
+                        device_id: "fixture".into(),
+                        base_generation: 0,
+                        entity_id: track,
+                        action: Action::TrackRegister {
+                            metadata: Metadata {
+                                title: format!("Pending track {index:06}"),
+                                performer: "Fixture artist".into(),
+                                album: "Fixture album".into(),
+                                track_number: index as u32 + 1,
+                                duration_ms: 180_000,
+                                ..Default::default()
+                            },
+                            source: Source {
+                                source_id: Uuid::new_v4(),
+                                chat_id: binding.chat_id,
+                                message_id: MessageId::new(index as i64 + 1_000_000).unwrap(),
+                                sha256: None,
+                                size_bytes: None,
+                            },
+                        },
+                    })),
+                )
+            })
+            .collect();
+        db.apply_records(&records).unwrap();
         backend.session.lock().await.as_mut().unwrap().reader = Some(ProjectionReader::new(db));
-        (temp, backend, session_id, track)
+        (temp, backend, session_id, tracks)
     }
 
     #[tokio::test]
@@ -932,6 +1183,243 @@ mod tests {
         let start = std::time::Instant::now();
         backend.shutdown().await.unwrap();
         eprintln!("100k queue shutdown: {:?}", start.elapsed());
+    }
+
+    #[tokio::test]
+    async fn playback_progress_and_muted_volume_survive_profile_switch_without_engine() {
+        let (temp, backend, session_id, track) = playback_fixture().await;
+        let (profile_id, binding) = {
+            let guard = backend.session.lock().await;
+            let s = guard.as_ref().unwrap();
+            (s.context.profile_id, s.reader.as_ref().unwrap().binding())
+        };
+        backend
+            .set_queue(session_id, vec![track, track], 1, false)
+            .await
+            .unwrap();
+        {
+            let mut guard = backend.session.lock().await;
+            let s = guard.as_mut().unwrap();
+            s.queue.record_progress(43_250, 180_000);
+        }
+        backend
+            .control_playback(session_id, PlaybackAction::SetVolume(0.0))
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .control_playback(session_id, PlaybackAction::SetVolume(f32::NAN))
+                .await
+                .is_err()
+        );
+        assert!(
+            backend
+                .control_playback(session_id, PlaybackAction::SetVolume(1.01))
+                .await
+                .is_err()
+        );
+        let other = backend.create_profile("Other".into()).unwrap();
+        let other_session = backend
+            .switch_profile(other.profile_id)
+            .await
+            .unwrap()
+            .context
+            .session_id;
+        assert_eq!(backend.playback_volume(other_session).await.unwrap(), 1.0);
+        assert!(matches!(
+            backend.playback_state(other_session).await.unwrap(),
+            vault_media::PlaybackState::Idle
+        ));
+        let restored = backend
+            .switch_profile(profile_id)
+            .await
+            .unwrap()
+            .context
+            .session_id;
+        {
+            let mut guard = backend.session.lock().await;
+            let s = guard.as_mut().unwrap();
+            s.reader = Some(ProjectionReader::new(
+                Database::open(temp.path().join("fixture.sqlite"), binding).unwrap(),
+            ));
+            assert!(s.playback.is_none());
+            assert_eq!(s.queue.info().position, Some(1));
+        }
+        assert_eq!(backend.playback_volume(restored).await.unwrap(), 0.0);
+        assert_eq!(
+            backend.playback_state(restored).await.unwrap(),
+            vault_media::PlaybackState::Paused {
+                track_id: track,
+                position_ms: 43_250,
+                duration_ms: 180_000
+            }
+        );
+        assert_eq!(
+            backend
+                .control_playback(restored, PlaybackAction::Seek(12_345))
+                .await
+                .unwrap(),
+            vault_media::PlaybackState::Paused {
+                track_id: track,
+                position_ms: 12_345,
+                duration_ms: 180_000
+            }
+        );
+        assert!(
+            backend
+                .control_playback(restored, PlaybackAction::Seek(180_001))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .control_playback(restored, PlaybackAction::Pause)
+                .await
+                .unwrap(),
+            vault_media::PlaybackState::Paused {
+                track_id: track,
+                position_ms: 12_345,
+                duration_ms: 180_000
+            }
+        );
+        // No cache or Telegram service: Resume must attempt playback of the
+        // saved occurrence, not advance or fail with a null-engine Conflict.
+        let previous_ticket = backend.playback_generation(restored).await.unwrap();
+        assert_eq!(
+            backend
+                .control_playback(restored, PlaybackAction::Resume)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::MediaUnavailable
+        );
+        assert_ne!(
+            backend.playback_generation(restored).await.unwrap(),
+            previous_ticket
+        );
+        assert_eq!(
+            backend.playback_state(restored).await.unwrap(),
+            vault_media::PlaybackState::Paused {
+                track_id: track,
+                position_ms: 12_345,
+                duration_ms: 180_000
+            }
+        );
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn progress_checkpoint_rejects_stale_occurrence_and_invalid_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::at(temp.path()).unwrap();
+        let profile = store.create("Progress".into()).unwrap();
+        let lease = store.acquire(profile.profile_id).unwrap();
+        let mut queue = Queue::load_preferences(&lease);
+        let duplicate = Uuid::new_v4();
+        queue.tracks = Arc::new(vec![duplicate, duplicate]);
+        queue.order = Arc::new(vec![0, 1]);
+        queue.position = Some(0);
+        queue.reset_progress();
+        queue.checkpoint(&lease);
+        queue.record_progress(17_123, 100_000);
+        queue.set_volume(0.35);
+        queue.finish_checkpoint().await.unwrap();
+        let mut restored = Queue::load_preferences(&lease);
+        assert_eq!(restored.resume_position(), (17_123, 100_000));
+        assert_eq!(restored.volume(), 0.35);
+        let old = restored.progress;
+        restored.position = Some(1);
+        restored.reset_progress();
+        restored.checkpoint(&lease);
+        restored.finish_checkpoint().await.unwrap();
+        // Simulate interrupted cross-file publication: new queue with old
+        // progress for an identical track UUID at another occurrence.
+        persist_local(&lease, "playback-progress.v1.json", &old).unwrap();
+        let mut restored = Queue::load_preferences(&lease);
+        assert_eq!(restored.resume_position(), (0, 0));
+        assert_eq!(restored.volume(), 0.35);
+        let invalid = PlaybackProgress {
+            token: restored.resume_token,
+            track_id: Some(duplicate),
+            position_ms: 100_001,
+            duration_ms: 100_000,
+            volume: 9.0,
+        };
+        restored.finish_checkpoint().await.unwrap();
+        persist_local(&lease, "playback-progress.v1.json", &invalid).unwrap();
+        let mut restored = Queue::load_preferences(&lease);
+        assert_eq!(restored.resume_position(), (0, 0));
+        assert_eq!(restored.volume(), 1.0);
+        restored.finish_checkpoint().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_library_context_installs_selected_track_and_rejects_stale_selection() {
+        let (_temp, backend, session_id, tracks) = playback_fixture_with_count(100).await;
+        let track = tracks[90];
+        let queue = backend
+            .queue_library(
+                session_id,
+                Some("Pending".into()),
+                false,
+                vault_db::TrackSort::Title,
+                Some(track),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue.total, 100);
+        assert_eq!(queue.position, Some(90));
+        assert_eq!(queue.current_track_id, Some(track));
+        assert_eq!(
+            backend
+                .playback_queue(session_id, 80, 20)
+                .await
+                .unwrap()
+                .track_ids,
+            tracks[80..]
+        );
+        assert!(
+            backend
+                .queue_library(
+                    session_id,
+                    None,
+                    false,
+                    vault_db::TrackSort::Existing,
+                    Some(Uuid::new_v4()),
+                    false,
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend
+                .playback_queue(session_id, 0, 1)
+                .await
+                .unwrap()
+                .info
+                .queue_id,
+            queue.queue_id
+        );
+        let album = backend
+            .queue_catalog(
+                session_id,
+                Some("Fixture album".into()),
+                "Fixture artist".into(),
+                Some(track),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(album.total, 100);
+        assert_eq!(album.position, Some(90));
+        let artist = backend
+            .queue_catalog(session_id, None, "Fixture artist".into(), None, false)
+            .await
+            .unwrap();
+        assert_eq!(artist.current_track_id, Some(tracks[0]));
+        assert_eq!(artist.total, 100);
+        backend.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -1267,5 +1755,13 @@ mod tests {
         .unwrap();
         assert_eq!(prefs.repeat, RepeatMode::Queue);
         assert!(prefs.shuffle);
+        assert!(saved.preferences.unwrap().shuffle);
+        // The checkpoint is authoritative even when the old preferences file
+        // was not updated before an interruption.
+        PlaybackPreferences::default().save(&lease).unwrap();
+        let restored = Queue::load_preferences(&lease);
+        assert!(restored.shuffle);
+        assert_eq!(restored.repeat, RepeatMode::Queue);
+        assert_eq!(restored.position, Some(127));
     }
 }

@@ -38,6 +38,76 @@ pub async fn play_playlist(
         .into())
 }
 
+pub async fn play_library_context(
+    session_id: String,
+    query: Option<String>,
+    downloaded_only: bool,
+    sort: super::TrackSort,
+    selected_track_id: Option<String>,
+) -> Result<super::Queue, BridgeError> {
+    page(query.as_deref().unwrap_or_default(), 1)?;
+    let sort = match sort {
+        super::TrackSort::Existing => vault_db::TrackSort::Existing,
+        super::TrackSort::Title => vault_db::TrackSort::Title,
+        super::TrackSort::Artist => vault_db::TrackSort::Artist,
+        super::TrackSort::Album => vault_db::TrackSort::Album,
+    };
+    Ok(runtime()
+        .await?
+        .backend
+        .queue_library(
+            id(&session_id)?,
+            query,
+            downloaded_only,
+            sort,
+            selected_track_id.as_deref().map(id).transpose()?,
+            true,
+        )
+        .await?
+        .into())
+}
+
+pub async fn play_catalog_context(
+    session_id: String,
+    album: Option<String>,
+    artist: String,
+    selected_track_id: Option<String>,
+) -> Result<super::Queue, BridgeError> {
+    page(&artist, 1)?;
+    page(album.as_deref().unwrap_or_default(), 1)?;
+    Ok(runtime()
+        .await?
+        .backend
+        .queue_catalog(
+            id(&session_id)?,
+            album,
+            artist,
+            selected_track_id.as_deref().map(id).transpose()?,
+            true,
+        )
+        .await?
+        .into())
+}
+
+pub async fn play_favorites_context(
+    session_id: String,
+    set_name: String,
+    selected_track_id: Option<String>,
+) -> Result<super::Queue, BridgeError> {
+    page(&set_name, 1)?;
+    Ok(runtime()
+        .await?
+        .backend
+        .queue_favorites(
+            id(&session_id)?,
+            set_name,
+            selected_track_id.as_deref().map(id).transpose()?,
+            true,
+        )
+        .await?
+        .into())
+}
+
 /// Device-local, real completed listens; no generated recommendations.
 pub async fn recently_played(
     session_id: String,

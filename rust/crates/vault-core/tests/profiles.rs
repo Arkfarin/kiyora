@@ -515,9 +515,15 @@ async fn playback_queue_keeps_captured_order_and_skips_remotely_deleted_tracks()
     assert_eq!(restored.track_ids, vec![a, b]);
     assert_eq!(restored.info.current_track_id, Some(a));
     assert_ne!(restored.info.queue_id, queue.queue_id);
+    // Restore the selected track's metadata as paused, without opening
+    // an audio device or starting playback.
     assert!(matches!(
         backend.playback_state(session).await.unwrap(),
-        vault_media::PlaybackState::Idle
+        vault_media::PlaybackState::Paused {
+            track_id,
+            position_ms: 0,
+            ..
+        } if track_id == a
     ));
     let queue = restored.info;
     db.apply_record(

@@ -58,8 +58,9 @@ struct Inner {
     leases: BTreeMap<Uuid, usize>,
     partial_leases: BTreeMap<String, u64>,
 }
+type SharedRangeRegistry = Mutex<BTreeMap<(String, i32, i64), Weak<crate::stream::SharedRanges>>>;
 #[derive(Clone)]
-pub struct CacheManager(Arc<Mutex<Inner>>);
+pub struct CacheManager(Arc<Mutex<Inner>>, Arc<SharedRangeRegistry>);
 pub struct CacheLease {
     pub path: PathBuf,
     pub entry: CacheEntry,
@@ -150,15 +151,33 @@ impl CacheManager {
                 entries: BTreeMap::new(),
             }
         };
-        let manager = Self(Arc::new(Mutex::new(Inner {
-            root,
-            quota,
-            index,
-            leases: BTreeMap::new(),
-            partial_leases: BTreeMap::new(),
-        })));
+        let manager = Self(
+            Arc::new(Mutex::new(Inner {
+                root,
+                quota,
+                index,
+                leases: BTreeMap::new(),
+                partial_leases: BTreeMap::new(),
+            })),
+            Arc::new(Mutex::new(BTreeMap::new())),
+        );
         manager.reconcile()?;
         Ok(manager)
+    }
+    pub(crate) fn shared_ranges(
+        &self,
+        key: &str,
+        file: &vault_telegram::RemoteFile,
+    ) -> Result<Arc<crate::stream::SharedRanges>, MediaError> {
+        let mut state = self.1.lock().map_err(|_| MediaError::CacheIndex)?;
+        state.retain(|_, value| value.strong_count() > 0);
+        let key = (key.to_owned(), file.file_id, file.size);
+        if let Some(ranges) = state.get(&key).and_then(Weak::upgrade) {
+            return Ok(ranges);
+        }
+        let ranges = Arc::new(crate::stream::SharedRanges::new());
+        state.insert(key, Arc::downgrade(&ranges));
+        Ok(ranges)
     }
     pub fn entries(&self) -> Result<Vec<CacheEntry>, MediaError> {
         let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
@@ -550,34 +569,61 @@ impl CacheManager {
         })
     }
     pub fn acquire(&self, key: &str) -> Result<Option<CacheLease>, MediaError> {
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
-        let Some(entry) = state.index.entries.get(key).cloned() else {
-            return Ok(None);
+        self.acquire_inner(key, false)
+    }
+    /// A missing or invalid local file is a cache miss for online playback.
+    /// Retain the index and file so an explicit repair can preserve pin state.
+    pub fn acquire_for_playback(&self, key: &str) -> Result<Option<CacheLease>, MediaError> {
+        self.acquire_inner(key, true)
+    }
+    fn acquire_inner(
+        &self,
+        key: &str,
+        tolerate_invalid_file: bool,
+    ) -> Result<Option<CacheLease>, MediaError> {
+        // Reserve a reader lease before hashing, so a long integrity check
+        // neither blocks the cache index nor races managed eviction.
+        let mut lease = {
+            let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+            let Some(entry) = state.index.entries.get(key).cloned() else {
+                return Ok(None);
+            };
+            let path = cache_path(&state.root, entry.file_id);
+            state
+                .leases
+                .entry(entry.file_id)
+                .and_modify(|n| *n += 1)
+                .or_insert(1);
+            CacheLease {
+                path,
+                entry,
+                inner: Arc::downgrade(&self.0),
+            }
         };
+        match verify_file(&lease.path, lease.entry.size_bytes, &lease.entry.sha256) {
+            Ok(()) => {}
+            Err(MediaError::CacheIndex) if tolerate_invalid_file => return Ok(None),
+            Err(MediaError::Io(error))
+                if tolerate_invalid_file && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
         let partial_name = hex::encode(Sha256::digest(key.as_bytes()));
         if !state.partial_leases.contains_key(&partial_name) {
             cleanup_partial_files(&state.root, key)?;
         }
-        let path = cache_path(&state.root, entry.file_id);
-        verify_file(&path, entry.size_bytes, &entry.sha256)?;
         let entry = state
             .index
             .entries
             .get_mut(key)
             .ok_or(MediaError::CacheIndex)?;
         entry.last_access_unix = now();
-        let entry = entry.clone();
+        lease.entry = entry.clone();
         persist(&state)?;
-        state
-            .leases
-            .entry(entry.file_id)
-            .and_modify(|n| *n += 1)
-            .or_insert(1);
-        Ok(Some(CacheLease {
-            path,
-            entry,
-            inner: Arc::downgrade(&self.0),
-        }))
+        Ok(Some(lease))
     }
     pub fn pin(&self, key: &str, pinned: bool) -> Result<(), MediaError> {
         let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;

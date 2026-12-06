@@ -59,25 +59,27 @@ impl Backend {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<vault_domain::Track>, ApiError> {
-        let guard = self.session.lock().await;
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-        check_session(session, session_id)?;
-        let reader = session
-            .service
-            .as_ref()
-            .map(VaultService::reader)
-            .or_else(|| session.reader.clone())
-            .ok_or_else(|| {
-                ApiError::new(if session.repair_required {
-                    ErrorCode::DatabaseCorrupt
-                } else {
-                    ErrorCode::NoVault
-                })
-            })?;
+        let (reader, cache) = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            let reader = session
+                .service
+                .as_ref()
+                .map(VaultService::reader)
+                .or_else(|| session.reader.clone())
+                .ok_or_else(|| {
+                    ApiError::new(if session.repair_required {
+                        ErrorCode::DatabaseCorrupt
+                    } else {
+                        ErrorCode::NoVault
+                    })
+                })?;
+            (reader, session.cache.clone())
+        };
         let keys = if downloaded_only {
-            let cache = session.cache.clone();
             Some(
                 tokio::task::spawn_blocking(move || cache.complete_keys())
                     .await
@@ -89,7 +91,13 @@ impl Backend {
         let tracks = reader
             .filtered_library(query, keys, sort, offset, limit)
             .await?;
-        drop(guard);
+        // The reader owns a connection lease, so profile switches can
+        // proceed during SQL. Reject a result produced for a detached profile.
+        let guard = self.session.lock().await;
+        let active = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(active, session_id)?;
         Ok(tracks)
     }
     /// Rehydrate transfers after a WebView reload without starting any downloads.

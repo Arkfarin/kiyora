@@ -38,29 +38,14 @@ class _OfflineApi extends TestApi {
   final favoriteWrites = <bool>[];
 
   @override
-  Future<edits.TrackPage> crateApiEditsFavorites({
+  Future<List<bool>> crateApiEditsFavoriteMembership({
     required String sessionId,
     required String setName,
-    required int offset,
-    required int limit,
+    required List<String> trackIds,
   }) async {
     favoriteReads++;
     expect(setName, 'liked');
-    return edits.TrackPage(
-      total: BigInt.from(liked ? 1 : 0),
-      offset: offset,
-      tracks: [
-        if (liked && offset == 0)
-          api.Track(
-            id: 'track',
-            revision: '1',
-            title: 'Track',
-            artist: 'Artist',
-            album: '',
-            durationMs: BigInt.zero,
-          ),
-      ],
-    );
+    return trackIds.map((id) => id == 'track' && liked).toList();
   }
 
   @override

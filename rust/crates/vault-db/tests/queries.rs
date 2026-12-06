@@ -82,7 +82,21 @@ fn upgrade_from_v1_rebuilds_order_and_keeps_duplicate_entries() {
     // This is the shipped v1 storage with its original rows intact.
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
-        .execute_batch("DROP TABLE playlist_positions; DROP TABLE playlist_position_ready; PRAGMA user_version=1;")
+        .execute_batch(
+            "DROP TRIGGER track_grams_insert;
+             DROP TRIGGER track_grams_update;
+             DROP TRIGGER track_grams_delete;
+             DROP TRIGGER playlist_grams_insert;
+             DROP TRIGGER playlist_grams_update;
+             DROP TRIGGER playlist_grams_delete;
+             DROP TABLE track_grams;
+             DROP TABLE playlist_grams;
+             DROP TABLE track_gram_keys;
+             DROP TABLE playlist_gram_keys;
+             DROP TABLE playlist_positions;
+             DROP TABLE playlist_position_ready;
+             PRAGMA user_version=1;",
+        )
         .unwrap();
     drop(connection);
     let upgraded = Database::open(&path, binding).unwrap();
@@ -496,6 +510,13 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
     assert!(db.playlist_track_ids(Uuid::new_v4()).unwrap().is_none());
     assert_eq!(db.favorite_sets(0, 5).unwrap(), ["liked"]);
     assert_eq!(
+        db.favorite_membership("liked", &[track, Uuid::new_v4(), track])
+            .unwrap(),
+        [true, false, true]
+    );
+    assert!(db.favorite_membership("liked", &[]).unwrap().is_empty());
+    assert!(db.favorite_membership("liked", &vec![track; 501]).is_err());
+    assert_eq!(
         db.favorites("liked", 0, 5).unwrap().tracks[0].track_id,
         track
     );
@@ -609,5 +630,93 @@ fn catalog_search_matches_cyrillic_case_independently() {
             .unwrap()[0]
             .track_id,
         track_id
+    );
+}
+
+#[test]
+fn substring_search_matches_middle_unicode_words_and_playlist_names() {
+    let binding = Binding {
+        vault_id: Uuid::new_v4(),
+        owner_id: UserId::new(42).unwrap(),
+        chat_id: ChatId::new(-100).unwrap(),
+    };
+    let mut db = Database::memory(binding).unwrap();
+    let playlist_id = Uuid::new_v4();
+    let titles = [
+        ("Psychopathic", "ANGELPLAYA", "Night Mode"),
+        ("Психопатия", "МУЗЫКАНТ", "Тихий Город"),
+        ("Tea & Coffee", "Other", "Mix"),
+    ];
+    for (index, (title, performer, album)) in titles.iter().enumerate() {
+        let track_id = Uuid::from_u128(index as u128 + 1);
+        let record = Record::Event(Box::new(Event {
+            vault_id: binding.vault_id,
+            op_id: Uuid::new_v4(),
+            device_id: "search-test".into(),
+            base_generation: 0,
+            entity_id: track_id,
+            action: Action::TrackRegister {
+                metadata: Metadata {
+                    title: (*title).into(),
+                    performer: (*performer).into(),
+                    album: (*album).into(),
+                    ..Default::default()
+                },
+                source: Source {
+                    source_id: Uuid::new_v4(),
+                    chat_id: binding.chat_id,
+                    message_id: MessageId::new(index as i64 + 1).unwrap(),
+                    sha256: None,
+                    size_bytes: None,
+                },
+            },
+        }));
+        db.apply_record(MessageId::new(index as i64 + 10).unwrap(), &record)
+            .unwrap();
+    }
+    db.apply_record(
+        MessageId::new(20).unwrap(),
+        &Record::Event(Box::new(Event {
+            vault_id: binding.vault_id,
+            op_id: Uuid::new_v4(),
+            device_id: "search-test".into(),
+            base_generation: 0,
+            entity_id: playlist_id,
+            action: Action::PlaylistCreate {
+                title: "Подборка & Mix".into(),
+            },
+        })),
+    )
+    .unwrap();
+    let by_title = |query| {
+        db.library(Some(query), 0, 20)
+            .unwrap()
+            .into_iter()
+            .map(|track| track.track_id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(by_title("Psy"), [Uuid::from_u128(1)]);
+    assert_eq!(by_title("pathic"), [Uuid::from_u128(1)]);
+    assert_eq!(by_title("angel"), [Uuid::from_u128(1)]);
+    assert_eq!(by_title("ANGEL Night"), [Uuid::from_u128(1)]);
+    assert_eq!(by_title("хОПаТ"), [Uuid::from_u128(2)]);
+    assert_eq!(by_title("& cof"), [Uuid::from_u128(3)]);
+    assert_eq!(by_title("a"), [Uuid::from_u128(1), Uuid::from_u128(3)]);
+    assert_eq!(
+        db.filtered_library_ids(Some("pathic"), None, TrackSort::Existing)
+            .unwrap(),
+        [Uuid::from_u128(1)]
+    );
+    assert_eq!(
+        db.filtered_library(Some("pathic"), None, TrackSort::Existing, 0, 5)
+            .unwrap()[0]
+            .track_id,
+        Uuid::from_u128(1)
+    );
+    assert_eq!(db.albums("горОД", 0, 5).unwrap()[0].title, "Тихий Город");
+    assert_eq!(db.artists("ЗЫКА", 0, 5).unwrap()[0].name, "МУЗЫКАНТ");
+    assert_eq!(
+        db.playlists(Some("борка &"), 0, 5).unwrap()[0].playlist_id,
+        playlist_id
     );
 }

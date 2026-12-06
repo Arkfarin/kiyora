@@ -48,7 +48,6 @@ class PlaybackService : Service() {
     private var foreground = false
     internal val isForeground: Boolean get() = foreground
     private var receiverRegistered = false
-    private var pausedAt: Long? = null
     private var lastPublishedState: String? = null
     private var wakeRenewedAt = 0L
     private val pendingIntents = mutableListOf<PendingIntent>()
@@ -56,8 +55,10 @@ class PlaybackService : Service() {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
             val player = active
-            if (player != null && ((focused && now - player.lastUpdateMs > 30_000) ||
-                    pausedAt?.let { now - it > 5 * 60_000 } == true)) {
+            // A paused session belongs to the Rust player. Android may
+            // reclaim this service, but elapsed pause time must never erase
+            // its queue, position or ability to resume.
+            if (player != null && focused && now - player.lastUpdateMs > 30_000) {
                 NativePlayback.control(player, "stop")
                 stopPlayback()
                 return
@@ -221,7 +222,7 @@ class PlaybackService : Service() {
             val result = audio.requestAudioFocus(request)
             focused = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         }
-        if (focused) { resumeOnFocusGain = false; pausedAt = null; renewWakeLock(); session?.isActive = true }
+        if (focused) { resumeOnFocusGain = false; renewWakeLock(); session?.isActive = true }
         return focused
     }
 
@@ -261,7 +262,6 @@ class PlaybackService : Service() {
 
     internal fun pausePlayback() {
         lastPublishedState = "paused"
-        if (pausedAt == null) pausedAt = SystemClock.elapsedRealtime()
         if (!resumeOnFocusGain) releaseFocus()
         if (wake.isHeld) wake.release()
         active?.state?.put("state", "paused")

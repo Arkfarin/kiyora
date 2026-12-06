@@ -1,6 +1,6 @@
 use crate::{CacheLease, CacheManager, DOWNLOAD_CHUNK_BYTES, MAX_IMPORT_BYTES, MediaError};
 use sha2::{Digest, Sha256};
-use std::io::{Read as StdRead, SeekFrom};
+use std::io::{self, SeekFrom};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use vault_telegram::{RemoteFile, Telegram};
@@ -47,16 +47,26 @@ pub async fn download_to_cache<T: Telegram>(
     } else {
         crate::STREAM_CHUNK_BYTES as i64
     };
+    let ranges = if options.pinned {
+        None
+    } else {
+        Some(cache.shared_ranges(&options.cache_key, file)?)
+    };
     let total = u64::try_from(file.size).map_err(|_| MediaError::Range)?;
-    let partial = cache.prepare_partial_download(
-        &options.cache_key,
-        i64::from(file.file_id),
-        total,
-        options.expected_sha256.as_deref(),
-    )?;
+    let partial = {
+        let cache = cache.clone();
+        let key = options.cache_key.clone();
+        let remote_id = i64::from(file.file_id);
+        let digest = options.expected_sha256.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.prepare_partial_download(&key, remote_id, total, digest.as_deref())
+        })
+        .await
+        .map_err(io::Error::other)??
+    };
     let staged_path = partial.path();
     let resumed = partial.offset();
-    let mut staged = std::fs::File::open(staged_path)?;
+    let mut staged = tokio::fs::File::open(staged_path).await?;
     let mut hasher = Sha256::new();
     let mut hashed = 0u64;
     let mut hash_buffer = vec![0u8; 256 * 1024];
@@ -66,7 +76,7 @@ pub async fn download_to_cache<T: Telegram>(
         }
         let remaining = usize::try_from((resumed - hashed).min(hash_buffer.len() as u64))
             .map_err(|_| MediaError::Range)?;
-        let read = staged.read(&mut hash_buffer[..remaining])?;
+        let read = staged.read(&mut hash_buffer[..remaining]).await?;
         if read == 0 {
             return Err(MediaError::Range);
         }
@@ -88,6 +98,18 @@ pub async fn download_to_cache<T: Telegram>(
             ));
         }
         let limit = (file.size - offset).min(range_bytes);
+        if let Some(ranges) = &ranges {
+            let bytes = ranges
+                .fetch(telegram, file, offset as u64, limit as usize, cancel)
+                .await?;
+            hasher.update(&bytes);
+            output.write_all(&bytes).await?;
+            offset = offset.checked_add(limit).ok_or(MediaError::Range)?;
+            output.sync_data().await?;
+            progress(u64::try_from(offset).map_err(|_| MediaError::Range)?, total);
+            tokio::task::yield_now().await;
+            continue;
+        }
         let mut last_error = None;
         let range = {
             let mut downloaded = None;
@@ -131,7 +153,7 @@ pub async fn download_to_cache<T: Telegram>(
         {
             return Err(MediaError::Range);
         }
-        let path_metadata = std::fs::symlink_metadata(&range.path)?;
+        let path_metadata = tokio::fs::symlink_metadata(&range.path).await?;
         if !path_metadata.is_file() || path_metadata.file_type().is_symlink() {
             return Err(MediaError::Range);
         }
@@ -171,10 +193,17 @@ pub async fn download_to_cache<T: Telegram>(
         .as_deref()
         .is_some_and(|expected| expected != digest)
     {
-        partial.discard()?;
+        tokio::task::spawn_blocking(move || partial.discard())
+            .await
+            .map_err(io::Error::other)??;
         return Err(MediaError::Range);
     }
-    partial.publish(&digest, options.pinned)
+    if cancel.is_cancelled() {
+        return Err(vault_telegram::TelegramError::Cancelled.into());
+    }
+    tokio::task::spawn_blocking(move || partial.publish(&digest, options.pinned))
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn valid_digest(value: &str) -> bool {

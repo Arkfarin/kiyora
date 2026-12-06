@@ -17,6 +17,7 @@ class _SearchApi extends EmptyLibrary {
   final int trackCount;
   final searches = <(String, String)>[];
   final plays = <(List<String>, int)>[];
+  final contextPlays = <(String?, bool, api.TrackSort, String?)>[];
   final track = api.Track(
     id: 'track-one',
     revision: '1',
@@ -87,6 +88,26 @@ class _SearchApi extends EmptyLibrary {
       total: BigInt.from(trackIds.length),
       position: BigInt.from(position),
       currentTrackId: trackIds[position],
+      shuffle: false,
+      repeat: api.Repeat.off,
+    );
+  }
+
+  @override
+  Future<api.Queue> crateApiContentPlayLibraryContext({
+    required String sessionId,
+    String? query,
+    required bool downloadedOnly,
+    required api.TrackSort sort,
+    String? selectedTrackId,
+  }) async {
+    contextPlays.add((query, downloadedOnly, sort, selectedTrackId));
+    return api.Queue(
+      id: 'queue',
+      revision: BigInt.one,
+      total: BigInt.from(trackCount),
+      position: BigInt.zero,
+      currentTrackId: selectedTrackId,
       shuffle: false,
       repeat: api.Repeat.off,
     );
@@ -197,8 +218,10 @@ void main() {
     await tester.pumpAndSettle(const Duration(milliseconds: 250));
     await tester.tap(title);
     await tester.pumpAndSettle();
-    expect(native.plays.length, 2);
-    expect(native.plays.last.$1, ['track-one']);
+    expect(native.plays.length, 1);
+    expect(native.contextPlays, [
+      ('Track', false, api.TrackSort.existing, 'track-one'),
+    ]);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -462,4 +462,6 @@ sealed class Transport with _$Transport {
   const factory Transport.next() = Transport_Next;
   const factory Transport.previous() = Transport_Previous;
   const factory Transport.seek({required BigInt milliseconds}) = Transport_Seek;
+  const factory Transport.setVolume({required double volume}) =
+      Transport_SetVolume;
 }

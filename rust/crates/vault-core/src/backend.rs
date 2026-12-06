@@ -141,6 +141,7 @@ struct Session {
     cache: vault_media::CacheManager,
     playback: Option<vault_media::PlaybackEngine>,
     playback_volume: f32,
+    restore_pending: bool,
     context: Context,
 }
 struct PendingPlayback {
@@ -153,6 +154,15 @@ impl Session {
         self.playback_cancel.cancel();
         self.playback_ticket = Uuid::new_v4();
         self.playback_id = None;
+        self.restore_pending = false;
+    }
+    fn checkpoint_playback_progress(&mut self) {
+        if let Some(sample) = self.playback.as_ref().and_then(|engine| engine.progress())
+            && self.playback_id == Some(sample.playback_id)
+        {
+            self.queue
+                .record_progress(sample.position_ms, sample.duration_ms);
+        }
     }
     fn check_playback_generation(&self, expected: Uuid) -> Result<(), ApiError> {
         if self.playback_ticket != expected {
@@ -366,8 +376,11 @@ impl Backend {
             mode: RuntimeMode::AuthRequired,
             vault: None,
         };
+        let queue = queue::Queue::load_preferences(&lease);
+        let playback_volume = queue.volume();
+        let restore_pending = queue.info().current_track_id.is_some();
         let session = Session {
-            queue: queue::Queue::load_preferences(&lease),
+            queue,
             playback_id: None,
             playback_ticket: Uuid::nil(),
             playback_cancel: CancellationToken::new(),
@@ -380,7 +393,8 @@ impl Backend {
             repair_required,
             cache,
             playback: None,
-            playback_volume: 1.0,
+            playback_volume,
+            restore_pending,
             context: context.clone(),
         };
         *self
@@ -765,7 +779,7 @@ impl Backend {
             .filter(|track| track.sources.contains_key(&source_id))
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
         let key = format!("{track_id}:{source_id}");
-        let lease = tokio::task::spawn_blocking(move || cache.acquire(&key))
+        let lease = tokio::task::spawn_blocking(move || cache.acquire_for_playback(&key))
             .await
             .map_err(|_| ApiError::new(ErrorCode::Internal))??;
         let needs_cache = lease.is_none();
@@ -802,6 +816,7 @@ impl Backend {
             .await
             .map_err(|_| ApiError::new(ErrorCode::Internal))??;
             let mut changes = engine.state_changes();
+            let progress_changes = engine.progress_changes();
             let mut navigation = engine
                 .take_navigation()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -823,6 +838,10 @@ impl Backend {
                 let mut pending: Option<NavigationJob> = None;
                 let mut deferred_end: Option<NavigationJob> = None;
                 let mut navigation_open = true;
+                let mut last_progress: Option<(
+                    vault_media::PlaybackProgressSample,
+                    std::time::Instant,
+                )> = None;
                 loop {
                     let action = tokio::select! {
                         biased;
@@ -924,6 +943,33 @@ impl Backend {
                     }
                     let value = changes.borrow_and_update().clone();
                     events.emit(&context, EventData::Playback(value.clone()));
+                    // Sample progress outside the callback. A short lock is
+                    // taken only for periodic checkpoints or pause/seek changes.
+                    let sample = *progress_changes.borrow();
+                    if let Some(sample) = sample {
+                        let should_save = last_progress.is_none_or(|(old, at)| {
+                            old.playback_id != sample.playback_id
+                                || old.paused != sample.paused
+                                || old.seek_revision != sample.seek_revision
+                                || (sample.paused && old.position_ms != sample.position_ms)
+                                || (sample.position_ms != old.position_ms
+                                    && at.elapsed() >= std::time::Duration::from_secs(5))
+                        });
+                        if should_save {
+                            let mut guard = backend.session.lock().await;
+                            if let Some(s) = guard.as_mut().filter(|s| {
+                                s.context == context
+                                    && s.playback.as_ref().is_some_and(|engine| {
+                                        engine.state_changes().same_channel(&changes)
+                                    })
+                            }) {
+                                s.checkpoint_playback_progress();
+                            }
+                            last_progress = Some((sample, std::time::Instant::now()));
+                        }
+                    } else {
+                        last_progress = None;
+                    }
                     if let vault_media::PlaybackState::Ended {
                         playback_id,
                         track_id,
@@ -991,9 +1037,15 @@ impl Backend {
             .as_ref()
             .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
         let cache_playback = needs_cache.then(|| playback.state_changes());
+        let (position_ms, _) = session.queue.resume_position();
+        let position_ms = if metadata.duration_ms > 0 {
+            position_ms.min(metadata.duration_ms.saturating_sub(1))
+        } else {
+            position_ms
+        };
         session.playback_id = Some(
             playback
-                .play_input_identified(metadata, input)
+                .play_input_identified_at(metadata, input, position_ms)
                 .map_err(ApiError::from)?,
         );
         drop(guard);
@@ -1089,11 +1141,51 @@ impl Backend {
             .as_ref()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
-        Ok(session
-            .playback
+        if let Some(engine) = &session.playback {
+            return Ok(engine.state());
+        }
+        if !session.restore_pending {
+            return Ok(vault_media::PlaybackState::Idle);
+        }
+        let track_id = session.queue.info().current_track_id;
+        let reader = session.reader.clone();
+        drop(guard);
+        if let (Some(track_id), Some(reader)) = (track_id, reader)
+            && let Some(track) = reader.track(track_id).await?
+        {
+            let duration_ms = track.metadata.duration_ms;
+            let guard = self.session.lock().await;
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            if s.restore_pending && s.queue.info().current_track_id == Some(track_id) {
+                let (position_ms, _) = s.queue.resume_position();
+                return Ok(vault_media::PlaybackState::Paused {
+                    track_id,
+                    position_ms: if duration_ms > 0 {
+                        position_ms.min(duration_ms)
+                    } else {
+                        position_ms
+                    },
+                    duration_ms,
+                });
+            }
+            return Ok(s
+                .playback
+                .as_ref()
+                .map(vault_media::PlaybackEngine::state)
+                .unwrap_or(vault_media::PlaybackState::Idle));
+        }
+        Ok(vault_media::PlaybackState::Idle)
+    }
+    pub async fn playback_volume(&self, session_id: Uuid) -> Result<f32, ApiError> {
+        let guard = self.session.lock().await;
+        let session = guard
             .as_ref()
-            .map(vault_media::PlaybackEngine::state)
-            .unwrap_or(vault_media::PlaybackState::Idle))
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(session, session_id)?;
+        Ok(session.playback_volume)
     }
     pub async fn control_playback(
         &self,
@@ -1179,11 +1271,93 @@ impl Backend {
         }
         if action == PlaybackAction::Stop {
             session.invalidate_playback();
+            session.queue.reset_progress();
+            session.queue.checkpoint(&session.lease);
             // Stop also succeeds while the first track is still resolving and
             // no decoder has been created yet.
             if session.playback.is_none() {
                 return Ok(vault_media::PlaybackState::Idle);
             }
+        }
+        if let PlaybackAction::SetVolume(volume) = action {
+            if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+                return Err(ApiError::new(ErrorCode::InvalidInput));
+            }
+            if let Some(engine) = &session.playback {
+                engine.set_volume(volume)?;
+            }
+            session.playback_volume = volume;
+            session.queue.set_volume(volume);
+            drop(guard);
+            return self.playback_state(session_id).await;
+        }
+        if let PlaybackAction::Seek(position_ms) = action
+            && session.playback.is_none()
+            && session.restore_pending
+        {
+            let track_id = session
+                .queue
+                .info()
+                .current_track_id
+                .ok_or_else(|| ApiError::new(ErrorCode::Conflict))?;
+            let reader = session
+                .reader
+                .clone()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoVault))?;
+            let generation = session.playback_ticket;
+            drop(guard);
+            let track = reader
+                .track(track_id)
+                .await?
+                .ok_or_else(|| ApiError::new(ErrorCode::MediaSourceMissing))?;
+            let duration = track.metadata.duration_ms;
+            if position_ms > 86_400_000 || (duration != 0 && position_ms > duration) {
+                return Err(ApiError::new(ErrorCode::InvalidInput));
+            }
+            let mut guard = self.session.lock().await;
+            let s = guard
+                .as_mut()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            s.check_playback_generation(generation)?;
+            if !s.restore_pending || s.queue.info().current_track_id != Some(track_id) {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
+            s.queue.record_progress(position_ms, duration);
+            s.queue.checkpoint(&s.lease);
+            let state = vault_media::PlaybackState::Paused {
+                track_id,
+                position_ms,
+                duration_ms: duration,
+            };
+            self.events
+                .emit(&s.context, EventData::Playback(state.clone()));
+            return Ok(state);
+        }
+        if action == PlaybackAction::Pause && session.playback.is_none() && session.restore_pending
+        {
+            drop(guard);
+            return self.playback_state(session_id).await;
+        }
+        if action == PlaybackAction::Resume
+            && session.playback.is_none()
+            && let Some(pending) = session.reserve_queue_item()
+        {
+            session.queue.checkpoint(&session.lease);
+            let ticket = pending.ticket;
+            drop(guard);
+            if let Err(error) = self.play_queue_item(session_id, pending).await {
+                let mut guard = self.session.lock().await;
+                if let Some(s) = guard.as_mut()
+                    && s.context.session_id == session_id
+                    && s.playback_ticket == ticket
+                    && s.playback.is_none()
+                {
+                    s.restore_pending = true;
+                }
+                return Err(error);
+            }
+            return self.playback_state(session_id).await;
         }
         let playback = session
             .playback
@@ -1194,16 +1368,13 @@ impl Backend {
             PlaybackAction::Resume => playback.resume(),
             PlaybackAction::Stop => playback.stop(),
             PlaybackAction::Seek(position_ms) => playback.seek(position_ms),
-            PlaybackAction::SetVolume(volume) => playback.set_volume(volume),
+            PlaybackAction::SetVolume(_) => unreachable!("handled above"),
             PlaybackAction::Next | PlaybackAction::Previous => {
                 return Err(ApiError::new(ErrorCode::Internal));
             }
         }
         .map_err(ApiError::from)?;
         let state = playback.state();
-        if let PlaybackAction::SetVolume(volume) = action {
-            session.playback_volume = volume;
-        }
         Ok(state)
     }
     pub async fn export_backup(
@@ -2517,6 +2688,7 @@ fn start_session_service(s: &mut Session, mut context: Context, events: &EventBu
 }
 
 async fn close_session(mut session: Session) -> Result<(), ApiError> {
+    session.checkpoint_playback_progress();
     session.playback_cancel.cancel();
     session.jobs.shutdown().await;
     close_playback(session.playback.take()).await?;

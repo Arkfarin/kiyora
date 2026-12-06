@@ -168,7 +168,10 @@ impl Database {
     pub fn memory(binding: Binding) -> Result<Self, DbError> {
         Self::initialize(Connection::open_in_memory()?, binding)
     }
-    fn register_query_functions(connection: &Connection) -> Result<(), DbError> {
+    /// Register Unicode folding for external SQLite connections used by
+    /// disposable benchmarks and migration fixtures. Every production reader
+    /// and writer registers these functions during normal Database::open.
+    pub fn register_query_functions(connection: &Connection) -> Result<(), DbError> {
         connection.busy_timeout(Duration::from_secs(5))?;
         // SQLite NOCASE only folds ASCII. Fold Unicode case for the
         // catalogue (including Cyrillic), with track ID as a stable tie-break.
@@ -190,6 +193,26 @@ impl Database {
                     .chars()
                     .flat_map(char::to_lowercase)
                     .collect::<String>())
+            },
+        )?;
+        // Match each whitespace-separated word against any field. This last
+        // filter handles 1-2 character terms and punctuation while the
+        // trigram FTS index narrows longer queries first.
+        connection.create_scalar_function(
+            "KIYORA_SEARCH",
+            4,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let title: String = ctx.get(0)?;
+                let artist: String = ctx.get(1)?;
+                let album: String = ctx.get(2)?;
+                let query: String = ctx.get(3)?;
+                let fields = [title, artist, album].map(|s| s.to_lowercase());
+                Ok(i32::from(query.split_whitespace().all(|part| {
+                    let needle = part.to_lowercase();
+                    fields.iter().any(|field| field.contains(&needle))
+                })))
             },
         )?;
         Ok(())
@@ -514,7 +537,7 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<Track>, DbError> {
-        self.search("tracks", "track_fts", "track_id", query, offset, limit)
+        self.search("tracks", "track_id", query, offset, limit)
     }
 
     /// Filter complete cached media against the currently registered sources,
@@ -528,17 +551,22 @@ impl Database {
         limit: u32,
     ) -> Result<Vec<Track>, DbError> {
         let query = query.map(str::trim).filter(|s| !s.is_empty());
-        let literal = query.map(fts_prefix_query);
+        let indexed = query.and_then(indexed_substring_query);
         let cached = cached_keys.map(serde_json::to_string).transpose()?;
-        let source = if query.is_some() {
-            "tracks t JOIN track_fts f ON f.vault_id=t.vault_id AND f.track_id=t.track_id"
+        let source = if indexed.is_some() {
+            "tracks t JOIN track_grams g ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
         } else {
             "tracks t"
         };
         let search = if query.is_some() {
-            "AND track_fts MATCH ?4"
+            "AND KIYORA_SEARCH(t.title,t.performer,t.album,?4)=1"
         } else {
             "AND ?4 IS NULL"
+        };
+        let indexed_filter = if indexed.is_some() {
+            "AND track_grams MATCH ?6"
+        } else {
+            "AND ?6 IS NULL"
         };
         // The cache index can contain retired sources and non-audio entries.
         // Match the full track:source key against live source IDs; DISTINCT
@@ -554,6 +582,9 @@ impl Database {
             "AND ?5 IS NULL"
         };
         let order = match sort {
+            TrackSort::Existing if query.is_some() => {
+                "CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?4) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?4))=1 THEN 1 WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?4) THEN 2 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?4))=1 THEN 3 ELSE 4 END,t.title COLLATE KIYORA_TEXT,t.track_id"
+            }
             TrackSort::Existing => "t.track_id",
             TrackSort::Title => "t.title COLLATE KIYORA_TEXT,t.track_id",
             TrackSort::Artist => {
@@ -564,15 +595,16 @@ impl Database {
             }
         };
         let sql = format!(
-            "SELECT t.json FROM {source} WHERE t.vault_id=?1 {search} {filter} ORDER BY {order} LIMIT ?2 OFFSET ?3"
+            "SELECT t.json FROM {source} WHERE t.vault_id=?1 {search} {indexed_filter} {filter} ORDER BY {order} LIMIT ?2 OFFSET ?3"
         );
         let mut stmt = self.connection.prepare(&sql)?;
         let mut rows = stmt.query(params![
             self.binding.vault_id.to_string(),
             limit.clamp(1, 500),
             offset,
-            literal,
-            cached
+            query,
+            cached,
+            indexed
         ])?;
         let mut results = Vec::new();
         while let Some(row) = rows.next()? {
@@ -586,28 +618,39 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<Playlist>, DbError> {
-        self.search(
-            "playlists",
-            "playlist_fts",
-            "playlist_id",
-            query,
-            offset,
-            limit,
-        )
+        self.search("playlists", "playlist_id", query, offset, limit)
     }
     fn search<T: serde::de::DeserializeOwned>(
         &self,
         table: &str,
-        fts: &str,
         id: &str,
         query: Option<&str>,
         offset: u32,
         limit: u32,
     ) -> Result<Vec<T>, DbError> {
         let query = query.map(str::trim).filter(|s| !s.is_empty());
+        let indexed = query.and_then(indexed_substring_query);
         let sql = if query.is_some() {
+            let (source, indexed_filter) = if indexed.is_some() {
+                let grams = if table == "tracks" {
+                    "track_grams"
+                } else {
+                    "playlist_grams"
+                };
+                (
+                    format!("{table} t JOIN {grams} g ON g.vault_id=t.vault_id AND g.{id}=t.{id}"),
+                    format!(" AND {grams} MATCH ?5"),
+                )
+            } else {
+                (format!("{table} t"), " AND ?5 IS NULL".to_string())
+            };
+            let fields = if table == "tracks" {
+                "t.title,t.performer,t.album"
+            } else {
+                "t.title,'',''"
+            };
             format!(
-                "SELECT t.json FROM {table} t JOIN {fts} f ON f.vault_id=t.vault_id AND f.{id}=t.{id} WHERE t.vault_id=?1 AND {fts} MATCH ?4 ORDER BY t.{id} LIMIT ?2 OFFSET ?3"
+                "SELECT t.json FROM {source} WHERE t.vault_id=?1 AND KIYORA_SEARCH({fields},?4)=1 {indexed_filter} ORDER BY CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?4) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?4))=1 THEN 1 ELSE 2 END,t.title COLLATE KIYORA_TEXT,t.{id} LIMIT ?2 OFFSET ?3"
             )
         } else {
             format!("SELECT json FROM {table} WHERE vault_id=?1 ORDER BY {id} LIMIT ?2 OFFSET ?3")
@@ -616,9 +659,7 @@ impl Database {
         let vault = self.binding.vault_id.to_string();
         let limit = limit.clamp(1, 500);
         let mut rows = if let Some(q) = query {
-            // Treat UI search as literal text, never as executable FTS query syntax.
-            let literal = fts_prefix_query(q);
-            stmt.query(params![vault, limit, offset, literal])?
+            stmt.query(params![vault, limit, offset, q, indexed])?
         } else {
             stmt.query(params![vault, limit, offset])?
         };
@@ -786,8 +827,14 @@ pub struct Command {
     pub outcome: Option<Outcome>,
 }
 
-/// Quoted FTS5 phrase with a prefix match on its final token. The star must
-/// be outside the quotes; user-provided operators remain literal text.
-pub(crate) fn fts_prefix_query(query: &str) -> String {
-    format!("\"{}\"*", query.replace('"', "\"\""))
+/// Quote user input as FTS phrases. Only terms with at least three Unicode
+/// scalar values can be indexed by the trigram tokenizer; shorter terms are
+/// still checked by KIYORA_SEARCH after the indexed candidate lookup.
+pub(crate) fn indexed_substring_query(query: &str) -> Option<String> {
+    let terms = query
+        .split_whitespace()
+        .filter(|word| word.chars().count() >= 3)
+        .map(|word| format!("\"{}\"", word.to_lowercase().replace('"', "\"\"")))
+        .collect::<Vec<_>>();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
 }

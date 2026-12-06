@@ -2,10 +2,11 @@
 //! never on the Tokio executor or the OS audio callback.
 use crate::{MAX_IMPORT_BYTES, MediaError};
 use std::{
+    collections::{BTreeMap, VecDeque},
     future::Future,
     io::{self, Read, Seek, SeekFrom},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -15,6 +16,71 @@ use vault_telegram::{RemoteFile, Telegram, TelegramError};
 pub const STREAM_CHUNK_BYTES: usize = 256 * 1024;
 type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, MediaError>> + Send>>;
 type Fetch = dyn Fn(u64, usize, CancellationToken) -> FetchFuture + Send + Sync;
+
+// A bounded set of shared ranges for one active media source. Exact range
+// gates serialize duplicate reads without blocking unrelated seeks on retries.
+type RangeKey = (u64, usize);
+struct RangeState {
+    cached: VecDeque<(RangeKey, Vec<u8>)>,
+    pending: BTreeMap<RangeKey, Weak<tokio::sync::Mutex<()>>>,
+}
+pub(crate) struct SharedRanges {
+    state: Mutex<RangeState>,
+}
+impl SharedRanges {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(RangeState {
+                cached: VecDeque::with_capacity(4),
+                pending: BTreeMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) async fn fetch<T: Telegram>(
+        &self,
+        telegram: &T,
+        file: &RemoteFile,
+        offset: u64,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, MediaError> {
+        let key = (offset, limit);
+        let gate = {
+            let mut state = self.state.lock().map_err(|_| MediaError::CacheIndex)?;
+            state.pending.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = state.pending.get(&key).and_then(Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                state.pending.insert(key, Arc::downgrade(&gate));
+                gate
+            }
+        };
+        let _guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TelegramError::Cancelled.into()),
+            guard = gate.lock() => guard,
+        };
+        {
+            let mut state = self.state.lock().map_err(|_| MediaError::CacheIndex)?;
+            if let Some(index) = state.cached.iter().position(|(cached, _)| *cached == key)
+                && let Some(entry) = state.cached.remove(index)
+            {
+                let bytes = entry.1.clone();
+                state.cached.push_back(entry);
+                return Ok(bytes);
+            }
+        }
+        let bytes = fetch_range(telegram, file, offset, limit, cancel).await?;
+        let mut state = self.state.lock().map_err(|_| MediaError::CacheIndex)?;
+        if state.cached.len() == 4 {
+            state.cached.pop_front();
+        }
+        state.cached.push_back((key, bytes.clone()));
+        Ok(bytes)
+    }
+}
 
 #[derive(Clone)]
 pub struct RemoteStream {
@@ -30,6 +96,22 @@ impl RemoteStream {
         telegram: T,
         file: RemoteFile,
     ) -> Result<Self, MediaError> {
+        Self::new_inner(telegram, file, None)
+    }
+    pub fn new_cached<T: Telegram + Clone + 'static>(
+        telegram: T,
+        file: RemoteFile,
+        cache: &crate::CacheManager,
+        key: &str,
+    ) -> Result<Self, MediaError> {
+        let ranges = cache.shared_ranges(key, &file)?;
+        Self::new_inner(telegram, file, Some(ranges))
+    }
+    fn new_inner<T: Telegram + Clone + 'static>(
+        telegram: T,
+        file: RemoteFile,
+        ranges: Option<Arc<SharedRanges>>,
+    ) -> Result<Self, MediaError> {
         let size = u64::try_from(file.size).map_err(|_| MediaError::Range)?;
         if file.file_id <= 0 || size == 0 || size > MAX_IMPORT_BYTES {
             return Err(MediaError::Range);
@@ -39,7 +121,15 @@ impl RemoteStream {
             move |offset: u64, limit: usize, cancel: CancellationToken| -> FetchFuture {
                 let telegram = telegram.clone();
                 let file = file.clone();
-                Box::pin(async move { fetch_range(&telegram, &file, offset, limit, &cancel).await })
+                let ranges = ranges.clone();
+                Box::pin(async move {
+                    match ranges {
+                        Some(ranges) => {
+                            ranges.fetch(&telegram, &file, offset, limit, &cancel).await
+                        }
+                        None => fetch_range(&telegram, &file, offset, limit, &cancel).await,
+                    }
+                })
             },
         );
         Ok(Self {
@@ -275,6 +365,9 @@ async fn fetch_range<T: Telegram>(
                 error @ (TelegramError::Timeout
                 | TelegramError::Backpressure
                 | TelegramError::Closed
+                | TelegramError::Request {
+                    code: 408 | 500..=599,
+                }
                 | TelegramError::RateLimited { .. }),
             ) => last = error,
             Err(error) => return Err(error.into()),

@@ -36,6 +36,42 @@ Future<Queue> playPlaylist({
   position: position,
 );
 
+Future<Queue> playLibraryContext({
+  required String sessionId,
+  String? query,
+  required bool downloadedOnly,
+  required TrackSort sort,
+  String? selectedTrackId,
+}) => RustLib.instance.api.crateApiContentPlayLibraryContext(
+  sessionId: sessionId,
+  query: query,
+  downloadedOnly: downloadedOnly,
+  sort: sort,
+  selectedTrackId: selectedTrackId,
+);
+
+Future<Queue> playCatalogContext({
+  required String sessionId,
+  String? album,
+  required String artist,
+  String? selectedTrackId,
+}) => RustLib.instance.api.crateApiContentPlayCatalogContext(
+  sessionId: sessionId,
+  album: album,
+  artist: artist,
+  selectedTrackId: selectedTrackId,
+);
+
+Future<Queue> playFavoritesContext({
+  required String sessionId,
+  required String setName,
+  String? selectedTrackId,
+}) => RustLib.instance.api.crateApiContentPlayFavoritesContext(
+  sessionId: sessionId,
+  setName: setName,
+  selectedTrackId: selectedTrackId,
+);
+
 /// Device-local, real completed listens; no generated recommendations.
 Future<List<Track>> recentlyPlayed({
   required String sessionId,

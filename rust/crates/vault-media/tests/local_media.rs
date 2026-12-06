@@ -77,6 +77,58 @@ fn ui_cover_thumbnails_preserve_alpha_and_sizes() {
     assert!(vault_media::ui_artwork_thumbnail(b"invalid", 128).is_err());
 }
 
+#[tokio::test]
+async fn streaming_and_automatic_download_reuse_the_same_remote_range() {
+    use std::io::Read;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    wav(&path, 8000);
+    let server = FakeServer::new(ChatId::new(-100).unwrap(), UserId::new(42).unwrap());
+    let telegram = server.client().unwrap();
+    let cancel = CancellationToken::new();
+    let file = telegram
+        .send_document(
+            ChatId::new(-100).unwrap(),
+            path.clone(),
+            String::new(),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .file
+        .unwrap();
+    let cache = CacheManager::open(dir.path().join("cache"), 1024 * 1024).unwrap();
+    let stream =
+        vault_media::RemoteStream::new_cached(telegram.clone(), file.clone(), &cache, "shared")
+            .unwrap();
+    let reader = stream.reader(cancel.clone());
+    let expected = std::fs::read(&path).unwrap();
+    let playback = tokio::task::spawn_blocking(move || {
+        let mut reader = reader;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let lease = download_to_cache(
+        &telegram,
+        &file,
+        &cache,
+        DownloadOptions {
+            cache_key: "shared".into(),
+            expected_sha256: Some(hex::encode(Sha256::digest(&expected))),
+            pinned: false,
+        },
+        &cancel,
+        &|_, _| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(playback.await.unwrap(), expected);
+    assert_eq!(std::fs::read(&lease.path).unwrap(), expected);
+    assert_eq!(server.download_calls().unwrap(), 1);
+    drop(stream);
+}
+
 #[tokio::test(start_paused = true)]
 async fn downloads_honor_telegram_flood_wait_before_retrying() {
     let dir = tempdir().unwrap();
@@ -250,6 +302,7 @@ fn cache_quota_respects_pins_and_active_leases_and_checks_content() {
     std::fs::write(&c.path, b"tampered").unwrap();
     drop(c);
     assert!(matches!(cache.acquire("c"), Err(MediaError::CacheIndex)));
+    assert!(cache.acquire_for_playback("c").unwrap().is_none());
     assert_eq!(cache.clear_unpinned().unwrap(), 40);
 }
 

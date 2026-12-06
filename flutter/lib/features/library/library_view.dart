@@ -642,7 +642,7 @@ class _LibraryViewState extends State<LibraryView> {
         if (_total != null) Text('$_total композиций'),
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: _page.items.isEmpty ? null : () => _play(0),
+          onPressed: _page.items.isEmpty ? null : () => _play(),
           icon: const Icon(Icons.play_arrow),
           label: const Text('Слушать'),
         ),
@@ -674,19 +674,53 @@ class _LibraryViewState extends State<LibraryView> {
           );
   }
 
-  void _play(int index) {
-    if (widget.location.destination == Destination.playlist) {
-      final item = _page.items[index] as edits.PlaylistEntry;
-      b.action(() async {
-        b.queue.value = await content.playPlaylist(
-          sessionId: b.sessionId,
-          playlistId: widget.location.id!,
-          position: item.position,
+  void _play([int? index]) {
+    final location = widget.location;
+    final item = index == null ? null : _page.items[index];
+    final selected = item is api.Track ? item.id : null;
+    final query = _query;
+    final sort = _sort;
+    final downloadedOnly = _filter == LibraryFilter.downloaded;
+    switch (location.destination) {
+      case Destination.playlist:
+        final position = item is edits.PlaylistEntry ? item.position : 0;
+        b.playContext(
+          (sessionId) => content.playPlaylist(
+            sessionId: sessionId,
+            playlistId: location.id!,
+            position: position,
+          ),
         );
-      });
-    } else {
-      final tracks = _page.items.whereType<api.Track>().toList();
-      b.play(tracks.map((t) => t.id).toList(), index);
+      case Destination.album:
+      case Destination.artist:
+        b.playContext(
+          (sessionId) => content.playCatalogContext(
+            sessionId: sessionId,
+            album: location.destination == Destination.album
+                ? location.title
+                : null,
+            artist: location.artist!,
+            selectedTrackId: selected,
+          ),
+        );
+      case Destination.favorites:
+        b.playContext(
+          (sessionId) => content.playFavoritesContext(
+            sessionId: sessionId,
+            setName: 'liked',
+            selectedTrackId: selected,
+          ),
+        );
+      default:
+        b.playContext(
+          (sessionId) => content.playLibraryContext(
+            sessionId: sessionId,
+            query: query,
+            downloadedOnly: downloadedOnly,
+            sort: sort,
+            selectedTrackId: selected,
+          ),
+        );
     }
   }
 

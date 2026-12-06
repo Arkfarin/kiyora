@@ -188,11 +188,23 @@ impl PlaybackControls {
     }
 }
 
+/// Audio-worker sample. Identity and position belong to the same decoder,
+/// even when consecutive queue occurrences share a track UUID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackProgressSample {
+    pub playback_id: Uuid,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub paused: bool,
+    pub seek_revision: u64,
+}
+
 /// Opens a real OS output device and keeps the cache lease while its decoder reads.
 pub struct PlaybackEngine {
     navigation: Option<tokio::sync::mpsc::Receiver<PlaybackNavigation>>,
     commands: std::sync::mpsc::SyncSender<Command>,
     state: watch::Receiver<PlaybackState>,
+    progress: watch::Receiver<Option<PlaybackProgressSample>>,
     closing: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -201,6 +213,7 @@ enum Command {
         playback_id: Uuid,
         metadata: PlaybackMetadata,
         input: Box<PlaybackInput>,
+        position_ms: u64,
     },
     Pause,
     Resume,
@@ -270,6 +283,7 @@ impl PlaybackEngine {
             commands: tx.clone(),
         };
         let (state_tx, state) = watch::channel(PlaybackState::Idle);
+        let (progress_tx, progress) = watch::channel(None);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let closing = Arc::new(AtomicBool::new(false));
         let closed = closing.clone();
@@ -305,6 +319,7 @@ impl PlaybackEngine {
                             metadata,
                             input,
                             playback_id,
+                            position_ms,
                         }) => {
                             let track = metadata.track_id;
                             let duration_ms = metadata.duration_ms;
@@ -312,6 +327,7 @@ impl PlaybackEngine {
                                 old.stop();
                             }
                             active = None;
+                            progress_tx.send_replace(None);
                             if device_failed.swap(false, Ordering::AcqRel) {
                                 stream = None;
                             }
@@ -335,7 +351,7 @@ impl PlaybackEngine {
                             if closed.load(Ordering::Acquire) {
                                 break;
                             }
-                            match PcmController::start(*input, duration_ms) {
+                            match PcmController::start_at(*input, duration_ms, position_ms) {
                                 Ok((controller, source)) => {
                                     let next = rodio::Sink::connect_new(output.mixer());
                                     next.set_volume(volume);
@@ -381,6 +397,7 @@ impl PlaybackEngine {
                                 current.stop();
                             }
                             active = None;
+                            progress_tx.send_replace(None);
                             paused = false;
                             if let Some(native) = &mut platform {
                                 native.stop();
@@ -455,6 +472,19 @@ impl PlaybackEngine {
                             reported_underruns = starvation;
                         }
                         let position_ms = controller.position_ms();
+                        let progress = Some(PlaybackProgressSample {
+                            playback_id: *playback_id,
+                            position_ms,
+                            duration_ms: *duration_ms,
+                            paused,
+                            seek_revision: controller.seek_revision(),
+                        });
+                        progress_tx.send_if_modified(|previous| {
+                            if *previous == progress { false } else {
+                                *previous = progress;
+                                true
+                            }
+                        });
                         if let Some(code) = controller.failure() {
                             let track_id = *track;
                             current.stop();
@@ -538,6 +568,7 @@ impl PlaybackEngine {
             navigation: Some(navigation_rx),
             commands: tx,
             state,
+            progress,
             closing,
             worker: Some(worker),
         })
@@ -548,6 +579,13 @@ impl PlaybackEngine {
     }
     pub fn state(&self) -> PlaybackState {
         self.state.borrow().clone()
+    }
+    /// Identity and consumed PCM position from the same audio worker sample.
+    pub fn progress(&self) -> Option<PlaybackProgressSample> {
+        *self.progress.borrow()
+    }
+    pub fn progress_changes(&self) -> watch::Receiver<Option<PlaybackProgressSample>> {
+        self.progress.clone()
     }
     pub fn take_navigation(&mut self) -> Option<tokio::sync::mpsc::Receiver<PlaybackNavigation>> {
         self.navigation.take()
@@ -597,11 +635,20 @@ impl PlaybackEngine {
         metadata: PlaybackMetadata,
         input: PlaybackInput,
     ) -> Result<Uuid, PlaybackError> {
+        self.play_input_identified_at(metadata, input, 0)
+    }
+    pub fn play_input_identified_at(
+        &self,
+        metadata: PlaybackMetadata,
+        input: PlaybackInput,
+        position_ms: u64,
+    ) -> Result<Uuid, PlaybackError> {
         let playback_id = Uuid::new_v4();
         self.send(Command::Play {
             metadata,
             input: Box::new(input),
             playback_id,
+            position_ms,
         })?;
         Ok(playback_id)
     }

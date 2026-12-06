@@ -6,7 +6,7 @@
 use rusqlite::{Connection, params};
 use std::{collections::BTreeMap, error::Error, time::Instant};
 use uuid::Uuid;
-use vault_db::{Binding, Database};
+use vault_db::{Binding, Database, TrackSort};
 use vault_domain::{
     ChatId, MessageId, Metadata, Playlist, PlaylistEntry, Source, State, Track, UserId,
 };
@@ -79,6 +79,7 @@ fn run(size: usize) -> Result<(), Box<dyn Error>> {
     let playlist_id = Uuid::from_u128(20);
     drop(Database::open(&path, binding)?);
     let mut connection = Connection::open(&path)?;
+    Database::register_query_functions(&connection)?;
     connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;")?;
     let started = Instant::now();
     let tx = connection.transaction()?;
@@ -201,6 +202,17 @@ fn run(size: usize) -> Result<(), Box<dyn Error>> {
         assert!(!rows.is_empty());
         Ok(())
     })?;
+    let substring_us = sample(|| {
+        let rows = db.library(Some("rack 000001"), 0, 50)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].track_id, Uuid::from_u128(100_001));
+        Ok(())
+    })?;
+    let queue_context_us = sample(|| {
+        let ids = db.filtered_library_ids(None, None, TrackSort::Existing)?;
+        assert_eq!(ids.len(), size);
+        Ok(())
+    })?;
     let legacy_connection = Connection::open(&path)?;
     let mut legacy = Vec::with_capacity(7);
     for _ in 0..7 {
@@ -222,6 +234,8 @@ fn run(size: usize) -> Result<(), Box<dyn Error>> {
                 percentile(&legacy, 99), *legacy.last().unwrap_or(&0)
             ],
             "fts_search_p50_p95_p99_max_us": search_us,
+            "substring_search_p50_p95_p99_max_us": substring_us,
+            "full_queue_ids_p50_p95_p99_max_us": queue_context_us,
             "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         })
     );

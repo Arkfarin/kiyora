@@ -215,6 +215,7 @@ pub enum Transport {
     Next,
     Previous,
     Seek { milliseconds: u64 },
+    SetVolume { volume: f64 },
 }
 #[derive(Debug, Clone)]
 pub enum Playback {
@@ -301,6 +302,10 @@ pub async fn control(session_id: String, action: Transport) -> Result<Playback, 
         Transport::Next => A::Next,
         Transport::Previous => A::Previous,
         Transport::Seek { milliseconds } => A::Seek(milliseconds),
+        Transport::SetVolume { volume } if volume.is_finite() && (0.0..=1.0).contains(&volume) => {
+            A::SetVolume(volume as f32)
+        }
+        Transport::SetVolume { .. } => return Err(invalid()),
     };
     Ok(runtime()
         .await?

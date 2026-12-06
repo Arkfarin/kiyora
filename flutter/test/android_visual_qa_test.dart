@@ -283,6 +283,7 @@ void main() {
         connection: 'ready',
         serviceRunning: true,
         repairRequired: false,
+        playbackVolume: 1.0,
       )
       ..runtime = const vault.Status(
         session: _session,

@@ -51,6 +51,7 @@ pub struct SessionDetails {
     pub connection: String,
     pub service_running: bool,
     pub repair_required: bool,
+    pub playback_volume: f64,
     pub creation: Option<Creation>,
 }
 pub async fn session_details(session_id: String) -> Result<SessionDetails, BridgeError> {
@@ -67,6 +68,7 @@ pub async fn session_details(session_id: String) -> Result<SessionDetails, Bridg
         connection: s.telegram_connection,
         service_running: s.service_running,
         repair_required: s.repair_required,
+        playback_volume: f64::from(s.playback_volume),
         creation: s.creation.map(|c| Creation {
             vault_id: c.vault_id.to_string(),
             chat_id: c.chat_id.map(|v| v.to_string()),

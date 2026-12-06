@@ -35,6 +35,38 @@ impl ReadPool {
     }
 }
 impl ProjectionReader {
+    pub async fn filtered_library_ids(
+        &self,
+        query: Option<String>,
+        cached_keys: Option<Vec<String>>,
+        sort: vault_db::TrackSort,
+    ) -> Result<Vec<Uuid>, SyncError> {
+        self.read(move |db| db.filtered_library_ids(query.as_deref(), cached_keys.as_deref(), sort))
+            .await
+    }
+
+    pub async fn catalog_track_ids(
+        &self,
+        album: Option<String>,
+        artist: String,
+    ) -> Result<Vec<Uuid>, SyncError> {
+        self.read(move |db| db.catalog_track_ids(album.as_deref(), &artist))
+            .await
+    }
+
+    pub async fn favorite_track_ids(&self, set_name: String) -> Result<Vec<Uuid>, SyncError> {
+        self.read(move |db| db.favorite_track_ids(&set_name)).await
+    }
+
+    pub async fn favorite_membership(
+        &self,
+        set_name: String,
+        track_ids: Vec<Uuid>,
+    ) -> Result<Vec<bool>, SyncError> {
+        self.read(move |db| db.favorite_membership(&set_name, &track_ids))
+            .await
+    }
+
     pub async fn tracks_by_ids(
         &self,
         ids: Vec<Uuid>,

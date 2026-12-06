@@ -271,9 +271,7 @@ impl VaultService {
             if !info.pinned
                 && jobs
                     .values()
-                    .filter(|job| {
-                        !job.info.pinned && job.info.state == DownloadState::Downloading
-                    })
+                    .filter(|job| !job.info.pinned && job.info.state == DownloadState::Downloading)
                     .count()
                     >= 2
             {
@@ -518,7 +516,14 @@ async fn run<T: Telegram + Clone + 'static>(
                     _ = cancel.cancelled() => Err(ApiError::new(ErrorCode::Closed)),
                     result = engine.media_file(job.track_id, job.source_id, &job.cancel) => result.map_err(ApiError::from),
                 }.and_then(|(file, _, _)| {
-                    vault_media::RemoteStream::new(engine.transport_clone(), file)
+                    let remote = match cache.as_ref() {
+                        Some(cache) => vault_media::RemoteStream::new_cached(
+                            engine.transport_clone(), file, cache,
+                            &media_cache_key(job.track_id, job.source_id),
+                        ),
+                        None => vault_media::RemoteStream::new(engine.transport_clone(), file),
+                    };
+                    remote
                         .map(|remote| vault_media::PlaybackInput::Remote(remote.with_lifetime(cancel.clone())))
                         .map_err(ApiError::from)
                 });

@@ -97,6 +97,18 @@ Future<TrackPage> favorites({
   limit: limit,
 );
 
+/// One indexed SQLite projection query for up to 500 membership flags.
+/// Response positions correspond exactly to requested IDs.
+Future<List<bool>> favoriteMembership({
+  required String sessionId,
+  required String setName,
+  required List<String> trackIds,
+}) => RustLib.instance.api.crateApiEditsFavoriteMembership(
+  sessionId: sessionId,
+  setName: setName,
+  trackIds: trackIds,
+);
+
 class Command {
   final String operationId;
   final String entityId;

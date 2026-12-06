@@ -80,7 +80,7 @@ class _OnboardingState extends State<Onboarding> {
                 const Text('Открываем вашу музыку…'),
               ] else
                 ..._step(context),
-              if (b.busy) ...[
+              if (b.busy && !b.starting) ...[
                 const SizedBox(height: 20),
                 const LinearProgressIndicator(),
                 if (b.canCancel)
@@ -130,7 +130,7 @@ class _OnboardingState extends State<Onboarding> {
     final session = b.sessionId;
     final epoch = ++_discoveryEpoch;
     setState(() {
-      _candidates = null;
+      if (!extended) _candidates = null;
       _attempted = true;
       _complete = false;
     });
@@ -145,7 +145,16 @@ class _OnboardingState extends State<Onboarding> {
           b.session?.sessionId == session &&
           b.authorization is auth.Authorization_Ready) {
         setState(() {
-          _candidates = result.candidates;
+          // Extended discovery can return a partial page or temporarily miss
+          // chats already confirmed in the first pass. Retain those entries.
+          final candidates = <String, vault.Candidate>{
+            if (extended)
+              for (final candidate in _candidates ?? <vault.Candidate>[])
+                candidate.chatId: candidate,
+            for (final candidate in result.candidates)
+              candidate.chatId: candidate,
+          };
+          _candidates = candidates.values.toList();
           _complete = result.complete;
         });
       }
@@ -187,6 +196,82 @@ class _OnboardingState extends State<Onboarding> {
     }
     await b.operate((op) async {
       await vault.create(sessionId: session, operation: op);
+    });
+  }
+
+  Future<void> _attachByChatId() async {
+    if (b.busy || b.session == null || b.hasLibrary) return;
+    final session = b.sessionId;
+    final epoch = _discoveryEpoch;
+    var enteredId = '';
+    String? validation;
+    final chatId = await showDialog<String>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, redraw) => AlertDialog(
+          title: const Text('Подключить по ID чата'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Укажите числовой ID Telegram-чата, в котором хранится ваша медиатека.',
+              ),
+              const SizedBox(height: 16),
+              TextField(
+                keyboardType: const TextInputType.numberWithOptions(
+                  signed: true,
+                ),
+                maxLength: 21,
+                decoration: InputDecoration(
+                  labelText: 'ID чата',
+                  hintText: '-1001234567890',
+                  errorText: validation,
+                ),
+                onChanged: (value) {
+                  enteredId = value;
+                  if (validation != null) redraw(() => validation = null);
+                },
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Отмена'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final id = enteredId.trim();
+                final numeric = BigInt.tryParse(id);
+                if (numeric == null ||
+                    numeric == BigInt.zero ||
+                    numeric < BigInt.parse('-9223372036854775808') ||
+                    numeric > BigInt.parse('9223372036854775807')) {
+                  redraw(
+                    () => validation = 'Введите корректный числовой ID чата',
+                  );
+                  return;
+                }
+                Navigator.pop(context, id);
+              },
+              child: const Text('Подключить'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted ||
+        chatId == null ||
+        epoch != _discoveryEpoch ||
+        session != b.sessionId ||
+        b.busy ||
+        b.hasLibrary ||
+        b.authorization is! auth.Authorization_Ready) {
+      return;
+    }
+    await b.operate((op) async {
+      await vault.attach(sessionId: session, chatId: chatId, operation: op);
     });
   }
 
@@ -255,20 +340,20 @@ class _OnboardingState extends State<Onboarding> {
       return [
         if (b.details?.creation != null)
           _heading('Продолжим создание хранилища')
-        else if (pending)
-          _heading('Ищем ваши хранилища')
         else if (found)
           _heading('Мы нашли ваши хранилища')
+        else if (pending)
+          _heading('Ищем ваши хранилища')
         else if (noneFound)
           _heading('Не удалось найти существующее хранилище')
         else
           _heading('Не удалось завершить поиск'),
-        if (pending)
+        if (found)
+          const Text('Выберите хранилище, которое хотите подключить.')
+        else if (pending)
           const Text('Проверяем ваш аккаунт Telegram')
         else if (noneFound)
           const Text('Создать новое хранилище для вашей музыки?')
-        else if (found)
-          const Text('Выберите хранилище, которое хотите подключить.')
         else if (incomplete)
           const Text(
             'Поиск завершён не полностью. Попробуйте расширенный поиск.',
@@ -337,7 +422,9 @@ class _OnboardingState extends State<Onboarding> {
             child: const Text('Повторить поиск'),
           ),
         ],
-        if (b.details?.creation == null && !pending && (incomplete || found)) ...[
+        if (b.details?.creation == null &&
+            !pending &&
+            (incomplete || found)) ...[
           const SizedBox(height: 12),
           OutlinedButton(
             onPressed: b.busy ? null : () => _discover(extended: true),
@@ -350,6 +437,14 @@ class _OnboardingState extends State<Onboarding> {
               child: const Text('Создать отдельное хранилище'),
             ),
           ],
+        ],
+        if (b.details?.creation == null && !pending) ...[
+          const SizedBox(height: 12),
+          TextButton.icon(
+            onPressed: b.busy ? null : _attachByChatId,
+            icon: const Icon(Icons.link),
+            label: const Text('Подключить по ID чата'),
+          ),
         ],
       ];
     }

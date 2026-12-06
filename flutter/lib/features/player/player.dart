@@ -390,6 +390,71 @@ class _PlaybackIcon extends StatelessWidget {
   }
 }
 
+/// Desktop control is local to playback. Dragging changes only this slider's
+/// visual value; the final volume is sent once through the playback lane.
+class DesktopVolumeControl extends StatefulWidget {
+  const DesktopVolumeControl({super.key, required this.backend});
+  final BackendController backend;
+
+  @override
+  State<DesktopVolumeControl> createState() => _DesktopVolumeControlState();
+}
+
+class _DesktopVolumeControlState extends State<DesktopVolumeControl> {
+  double _lastAudible = 0.7;
+  double? _drag;
+
+  void _toggleMute() {
+    final current = widget.backend.playbackVolume.value;
+    if (current > 0) {
+      _lastAudible = current;
+      widget.backend.setVolume(0);
+    } else {
+      widget.backend.setVolume(_lastAudible.clamp(0.01, 1.0));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<double>(
+    valueListenable: widget.backend.playbackVolume,
+    builder: (context, volume, _) {
+      if (volume > 0) _lastAudible = volume;
+      final display = _drag ?? volume;
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: display == 0 ? 'Включить звук' : 'Выключить звук',
+            onPressed: _toggleMute,
+            icon: Icon(
+              display == 0
+                  ? Icons.volume_off_outlined
+                  : display < 0.5
+                  ? Icons.volume_down_outlined
+                  : Icons.volume_up_outlined,
+            ),
+          ),
+          SizedBox(
+            width: 78,
+            child: Slider(
+              key: const ValueKey('desktop-volume-slider'),
+              value: display.clamp(0.0, 1.0),
+              max: 1,
+              semanticFormatterCallback: (value) =>
+                  'Громкость ' + (value * 100).round().toString() + '%',
+              onChanged: (next) => setState(() => _drag = next),
+              onChangeEnd: (next) {
+                setState(() => _drag = null);
+                widget.backend.setVolume(next);
+              },
+            ),
+          ),
+        ],
+      );
+    },
+  );
+}
+
 class PlayerBar extends StatelessWidget {
   const PlayerBar({
     super.key,
@@ -520,10 +585,11 @@ class PlayerBar extends StatelessWidget {
                 ),
               ),
               SizedBox(
-                width: 144,
+                width: 270,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
+                    DesktopVolumeControl(backend: backend),
                     IconButton(
                       tooltip: 'Текст песни',
                       onPressed: openLyrics,
@@ -726,15 +792,16 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
             ),
             ListenableBuilder(
               listenable: Listenable.merge([b, b.libraryRevision]),
-              builder: (context, _) => FutureBuilder<Set<String>>(
-                future: track == null || !b.hasLibrary ? null : b.likedTracks(),
+              builder: (context, _) => FutureBuilder<bool>(
+                future: track == null || !b.hasLibrary
+                    ? null
+                    : b.isFavorite(track.id),
                 builder: (context, snapshot) {
                   final id = track?.id;
                   final ready =
                       snapshot.connectionState == ConnectionState.done &&
                       snapshot.hasData;
-                  final liked =
-                      id != null && ready && snapshot.data!.contains(id);
+                  final liked = id != null && ready && snapshot.data == true;
                   return IconButton(
                     tooltip: liked ? 'Убрать из любимых' : 'Добавить в любимые',
                     onPressed: id == null || !ready || !canWriteSharedLibrary(b)

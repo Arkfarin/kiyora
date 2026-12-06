@@ -107,7 +107,7 @@ Future<void> showTrackActions(
   bool? liked;
   if (sessionId != null && b.hasLibrary) {
     try {
-      liked = (await b.likedTracks()).contains(track.id);
+      liked = await b.isFavorite(track.id);
     } catch (_) {
       // Keep the other actions available if the local membership read fails.
     }
@@ -209,7 +209,7 @@ Future<void> showTrackActions(
     case 'favorite':
       // Re-read after the menu was open; another device may have changed it.
       try {
-        final current = (await b.likedTracks()).contains(track.id);
+        final current = await b.isFavorite(track.id);
         if (b.session?.sessionId == sessionId) {
           await setTrackFavorite(b, track.id, !current);
         }

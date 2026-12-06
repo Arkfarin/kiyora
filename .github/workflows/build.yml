@@ -141,6 +141,7 @@ jobs:
           (cd rust && cargo test --workspace --locked)
           python3 -m unittest discover -s flutter/tool -p test_android_package.py
           python3 flutter/tool/test_build_config.py
+          python3 -m unittest discover -s flutter/tool -p test_smoke_linux_ci.py
       - name: Validate generated Flutter/Rust bridge bindings
         if: matrix.platform == 'linux-x64'
         run: |
@@ -217,7 +218,8 @@ jobs:
           python3 flutter/tool/package_desktop.py
           archive=flutter/build/packages/kiyora-flutter-linux-x64-release.tar.gz
           python3 flutter/tool/verify_linux_package.py "$archive"
-          xvfb-run -a -s '-screen 0 1280x800x24' python3 flutter/tool/smoke_linux_ci.py "$archive"
+          # Leave room for the default 1280x720 client plus WM decorations.
+          xvfb-run -a -s '-screen 0 1600x1000x24' python3 flutter/tool/smoke_linux_ci.py "$archive"
           mkdir -p dist
           if [[ "$RELEASE_BUILD" == true ]]; then
             cp "$archive" dist/kiyora-linux-x64.tar.gz

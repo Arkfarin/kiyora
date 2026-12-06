@@ -47,6 +47,128 @@ pub struct ArtistSummary {
 }
 
 impl Database {
+    /// Full, stable playback context without decoding 100,000 Track JSON
+    /// records. The extra row lets the queue reject an unsupported oversized
+    /// context explicitly instead of silently truncating it.
+    pub fn filtered_library_ids(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: crate::TrackSort,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let indexed = query.and_then(crate::indexed_substring_query);
+        let cached = cached_keys.map(serde_json::to_string).transpose()?;
+        let source = if indexed.is_some() {
+            "tracks t JOIN track_grams g ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
+        } else {
+            "tracks t"
+        };
+        let grams = if indexed.is_some() {
+            "AND track_grams MATCH ?4"
+        } else {
+            "AND ?4 IS NULL"
+        };
+        let filter = if cached.is_some() {
+            "AND t.track_id IN (
+                SELECT DISTINCT ctrack.track_id FROM json_each(?3) c
+                JOIN tracks ctrack ON ctrack.vault_id=?1 AND ctrack.track_id=substr(c.value,1,36)
+                JOIN json_each(ctrack.json,'$.sources') s
+                  ON c.value=ctrack.track_id || ':' || s.key
+             )"
+        } else {
+            "AND ?3 IS NULL"
+        };
+        let order = match sort {
+            crate::TrackSort::Existing if query.is_some() => {
+                "CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?2))=1 THEN 1 WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?2) THEN 2 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?2))=1 THEN 3 ELSE 4 END,t.title COLLATE KIYORA_TEXT,t.track_id"
+            }
+            crate::TrackSort::Existing => "t.track_id",
+            crate::TrackSort::Title => "t.title COLLATE KIYORA_TEXT,t.track_id",
+            crate::TrackSort::Artist => {
+                "t.performer COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
+            }
+            crate::TrackSort::Album => {
+                "t.album COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
+            }
+        };
+        let search = if query.is_some() {
+            "AND KIYORA_SEARCH(t.title,t.performer,t.album,?2)=1"
+        } else {
+            "AND ?2 IS NULL"
+        };
+        let sql = format!(
+            "SELECT t.track_id FROM {source} WHERE t.vault_id=?1 {search} {filter} {grams} ORDER BY {order} LIMIT 100001"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        statement
+            .query_map(
+                params![self.binding.vault_id.to_string(), query, cached, indexed],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
+            .collect()
+    }
+
+    pub fn catalog_track_ids(
+        &self,
+        album: Option<&str>,
+        artist: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let sql = if album.is_some() {
+            "SELECT track_id FROM tracks WHERE vault_id=?1 AND album=?2 AND COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer)=?3 ORDER BY CAST(json_extract(json,'$.metadata.disc_number') AS INTEGER),CAST(json_extract(json,'$.metadata.track_number') AS INTEGER),title,track_id LIMIT 100001"
+        } else {
+            "SELECT track_id FROM tracks WHERE vault_id=?1 AND ?2 IS NULL AND performer=?3 ORDER BY album,CAST(json_extract(json,'$.metadata.disc_number') AS INTEGER),CAST(json_extract(json,'$.metadata.track_number') AS INTEGER),title,track_id LIMIT 100001"
+        };
+        let mut statement = self.connection.prepare(sql)?;
+        statement
+            .query_map(
+                params![self.binding.vault_id.to_string(), album, artist],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
+            .collect()
+    }
+
+    pub fn favorite_track_ids(&self, set_name: &str) -> Result<Vec<Uuid>, DbError> {
+        let mut statement = self.connection.prepare(
+            "SELECT t.track_id FROM favorites f JOIN tracks t ON t.vault_id=f.vault_id AND t.track_id=f.track_id WHERE f.vault_id=?1 AND f.set_name=?2 ORDER BY t.title,t.track_id LIMIT 100001",
+        )?;
+        statement
+            .query_map(
+                params![self.binding.vault_id.to_string(), set_name],
+                |row| row.get::<_, String>(0),
+            )?
+            .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
+            .collect()
+    }
+
+    /// Check a page of membership with a single indexed SQL statement.
+    /// The input order (including duplicate track IDs) is preserved, and no
+    /// other favorite rows or Track JSON documents are read.
+    pub fn favorite_membership(&self, set_name: &str, ids: &[Uuid]) -> Result<Vec<bool>, DbError> {
+        if ids.len() > 500 || set_name.len() > 1024 {
+            return Err(DbError::Schema);
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let serialized =
+            serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        let mut statement = self.connection.prepare(
+            "SELECT EXISTS(
+                SELECT 1 FROM favorites f
+                WHERE f.vault_id=?1 AND f.set_name=?2 AND f.track_id=j.value
+             ) FROM json_each(?3) j ORDER BY CAST(j.key AS INTEGER)",
+        )?;
+        statement
+            .query_map(
+                params![self.binding.vault_id.to_string(), set_name, serialized],
+                |row| row.get::<_, bool>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(DbError::from)
+    }
     /// One indexed batch for a visible queue page, preserving occurrence order
     /// and missing-track positions. Repeated track IDs are decoded just once.
     pub fn tracks_by_ids(&self, ids: &[Uuid]) -> Result<Vec<Option<Track>>, DbError> {
@@ -220,13 +342,23 @@ impl Database {
         let query = query.trim();
         // Always filter BEFORE LIMIT/OFFSET. The position is the index in the
         // complete reducer order, so a searched result keeps stable move IDs.
-        // User text is a quoted literal phrase rather than raw FTS syntax.
+        // A three-character term selects index candidates. The final
+        // Unicode-aware check supports mixed fields and shorter fragments.
         let mut values = vec![Value::Text(vault.clone()), Value::Text(id.to_string())];
         let filter = if query.is_empty() {
-            ""
+            String::new()
         } else {
-            values.push(Value::Text(crate::fts_prefix_query(query)));
-            " AND ordered.track_id IN (SELECT track_id FROM track_fts WHERE vault_id=?1 AND track_fts MATCH ?3)"
+            values.push(Value::Text(query.to_string()));
+            let indexed = crate::indexed_substring_query(query);
+            let candidate = if let Some(indexed) = indexed {
+                values.push(Value::Text(indexed));
+                " AND ordered.track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?4)"
+            } else {
+                ""
+            };
+            format!(
+                " AND ordered.track_id IN (SELECT track_id FROM tracks WHERE vault_id=?1 AND KIYORA_SEARCH(title,performer,album,?3)=1){candidate}"
+            )
         };
         let count_sql = format!(
             "SELECT COUNT(*) FROM playlist_positions ordered WHERE ordered.vault_id=?1 AND ordered.playlist_id=?2{filter}"
@@ -342,14 +474,24 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<AlbumSummary>, DbError> {
-        let mut stmt = self.connection.prepare("SELECT album, COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer) AS artist, count(*) FROM tracks WHERE vault_id=?1 AND album<>'' AND instr(KIYORA_FOLD(album),KIYORA_FOLD(?2))>0 GROUP BY album,artist ORDER BY album,artist LIMIT ?3 OFFSET ?4")?;
+        let indexed = crate::indexed_substring_query(query);
+        let indexed_filter = if indexed.is_some() {
+            "AND track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?5)"
+        } else {
+            "AND ?5 IS NULL"
+        };
+        let sql = format!(
+            "SELECT album, COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer) AS artist, count(*) FROM tracks WHERE vault_id=?1 AND album<>'' AND KIYORA_SEARCH(album,'','',?2)=1 {indexed_filter} GROUP BY album,artist ORDER BY CASE WHEN KIYORA_FOLD(album)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(album),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,album,artist LIMIT ?3 OFFSET ?4"
+        );
+        let mut stmt = self.connection.prepare(&sql)?;
         Ok(stmt
             .query_map(
                 params![
                     self.binding.vault_id.to_string(),
                     query,
                     limit.clamp(1, 500),
-                    offset
+                    offset,
+                    indexed
                 ],
                 |r| {
                     Ok(AlbumSummary {
@@ -367,14 +509,24 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<ArtistSummary>, DbError> {
-        let mut stmt = self.connection.prepare("SELECT performer,count(*) FROM tracks WHERE vault_id=?1 AND performer<>'' AND instr(KIYORA_FOLD(performer),KIYORA_FOLD(?2))>0 GROUP BY performer ORDER BY performer LIMIT ?3 OFFSET ?4")?;
+        let indexed = crate::indexed_substring_query(query);
+        let indexed_filter = if indexed.is_some() {
+            "AND track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?5)"
+        } else {
+            "AND ?5 IS NULL"
+        };
+        let sql = format!(
+            "SELECT performer,count(*) FROM tracks WHERE vault_id=?1 AND performer<>'' AND KIYORA_SEARCH(performer,'','',?2)=1 {indexed_filter} GROUP BY performer ORDER BY CASE WHEN KIYORA_FOLD(performer)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(performer),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,performer LIMIT ?3 OFFSET ?4"
+        );
+        let mut stmt = self.connection.prepare(&sql)?;
         Ok(stmt
             .query_map(
                 params![
                     self.binding.vault_id.to_string(),
                     query,
                     limit.clamp(1, 500),
-                    offset
+                    offset,
+                    indexed
                 ],
                 |r| {
                     Ok(ArtistSummary {

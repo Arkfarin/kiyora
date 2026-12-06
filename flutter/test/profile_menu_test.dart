@@ -79,6 +79,7 @@ class ProfileActionsApi extends TestApi {
     connection: 'not_started',
     serviceRunning: false,
     repairRequired: false,
+    playbackVolume: 1.0,
   );
 
   @override

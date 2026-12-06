@@ -151,6 +151,7 @@ class SessionDetails {
   final String connection;
   final bool serviceRunning;
   final bool repairRequired;
+  final double playbackVolume;
   final Creation? creation;
 
   const SessionDetails({
@@ -161,6 +162,7 @@ class SessionDetails {
     required this.connection,
     required this.serviceRunning,
     required this.repairRequired,
+    required this.playbackVolume,
     this.creation,
   });
 
@@ -173,6 +175,7 @@ class SessionDetails {
       connection.hashCode ^
       serviceRunning.hashCode ^
       repairRequired.hashCode ^
+      playbackVolume.hashCode ^
       creation.hashCode;
 
   @override
@@ -187,6 +190,7 @@ class SessionDetails {
           connection == other.connection &&
           serviceRunning == other.serviceRunning &&
           repairRequired == other.repairRequired &&
+          playbackVolume == other.playbackVolume &&
           creation == other.creation;
 }
 

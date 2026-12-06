@@ -12,6 +12,7 @@ import 'backend_controller_test.dart' show TestApi;
 import 'desktop_shell_test.dart' show EmptyLibrary;
 
 class _FilteredApi extends EmptyLibrary {
+  final plays = <(String?, bool, api.TrackSort, String?)>[];
   final requests = <(String?, bool, api.TrackSort, int, int)>[];
   final tracks = [
     for (var i = 0; i < 85; i++)
@@ -25,6 +26,25 @@ class _FilteredApi extends EmptyLibrary {
       ),
   ];
   bool hasDownloads = true;
+
+  @override
+  Future<api.Queue> crateApiContentPlayLibraryContext({
+    required String sessionId,
+    String? query,
+    required bool downloadedOnly,
+    required api.TrackSort sort,
+    String? selectedTrackId,
+  }) async {
+    expect(sessionId, 'session');
+    plays.add((query, downloadedOnly, sort, selectedTrackId));
+    return api.Queue(
+      id: 'full-context',
+      revision: BigInt.one,
+      total: BigInt.from(84),
+      shuffle: false,
+      repeat: api.Repeat.off,
+    );
+  }
 
   @override
   Future<List<api.Track>> crateApiLibrary({
@@ -110,6 +130,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(native.requests.last, ('', true, api.TrackSort.title, 0, 80));
       expect(find.text('Song 00'), findsOneWidget);
+      await tester.tap(find.text('Song 00'));
+      await tester.pumpAndSettle();
+      expect(native.plays.single, ('', true, api.TrackSort.title, '84'));
+      expect(backend.queue.value?.total, BigInt.from(84));
+      expect(native.requests.last, ('', true, api.TrackSort.title, 0, 80));
       final scroll = find
           .descendant(
             of: find.byType(CustomScrollView),

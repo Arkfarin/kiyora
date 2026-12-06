@@ -360,3 +360,27 @@ pub async fn favorites(
         _ => Err(ApiError::new(ErrorCode::Internal).into()),
     }
 }
+
+/// One indexed SQLite projection query for up to 500 membership flags.
+/// Response positions correspond exactly to requested IDs.
+pub async fn favorite_membership(
+    session_id: String,
+    set_name: String,
+    track_ids: Vec<String>,
+) -> Result<Vec<bool>, BridgeError> {
+    if track_ids.len() > 500 || set_name.len() > 1024 {
+        return Err(invalid());
+    }
+    let track_ids = track_ids
+        .iter()
+        .map(|value| id(value))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(runtime()
+        .await?
+        .backend
+        .local_reader(id(&session_id)?)
+        .await?
+        .favorite_membership(set_name, track_ids)
+        .await
+        .map_err(ApiError::from)?)
+}

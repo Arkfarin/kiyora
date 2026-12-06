@@ -24,6 +24,7 @@ class BackendController extends ChangeNotifier {
   bool get canCancel => busy && _operation != null;
   Object? error;
   final playback = ValueNotifier<api.Playback>(const api.Playback.idle());
+  final playbackVolume = ValueNotifier<double>(1.0);
   final queue = ValueNotifier<api.Queue?>(null);
   final currentTrack = ValueNotifier<content.TrackDetail?>(null);
   final syncRunning = ValueNotifier<bool>(false);
@@ -34,8 +35,8 @@ class BackendController extends ChangeNotifier {
   auth.Operation? _operation;
   int _epoch = 0;
   int _trackRequest = 0;
-  (String, int)? _likedKey;
-  Future<Set<String>>? _likedTracks;
+  (String, int)? _favoriteKey;
+  final _favoriteLookups = <String, Future<bool>>{};
   int _authRequest = 0;
   bool _closing = false;
   Future<void>? _starting;
@@ -158,10 +159,11 @@ class BackendController extends ChangeNotifier {
     details = null;
     runtime = null;
     playback.value = const api.Playback.idle();
+    playbackVolume.value = 1.0;
     queue.value = null;
     currentTrack.value = null;
-    _likedKey = null;
-    _likedTracks = null;
+    _favoriteKey = null;
+    _favoriteLookups.clear();
     syncRunning.value = false;
     commandResults.value = null;
     notifyListeners();
@@ -224,6 +226,7 @@ class BackendController extends ChangeNotifier {
     final info = await vault.sessionDetails(sessionId: id);
     if (epoch != _epoch) return BigInt.zero;
     details = info;
+    playbackVolume.value = info.playbackVolume.clamp(0.0, 1.0);
     session = info.session;
     BigInt watermark = BigInt.parse(info.eventSequence);
     if (info.session.vaultId != null) {
@@ -394,49 +397,33 @@ class BackendController extends ChangeNotifier {
     }
   }
 
-  /// A single paged local read per library revision, shared by the player
-  /// and track menus. Never request membership separately for every row.
-  Future<Set<String>> likedTracks() {
+  /// A single indexed membership lookup is reused by the player and menus.
+  /// Reading a heart never materializes an entire favorites list.
+  Future<bool> isFavorite(String trackId) {
     final key = (sessionId, libraryRevision.value);
-    if (_likedKey == key && _likedTracks != null) return _likedTracks!;
-    _likedKey = key;
-    final pending = _readLikedTracks(key).catchError((
-      Object error,
-      StackTrace stack,
-    ) {
-      if (_likedKey == key) {
-        _likedKey = null;
-        _likedTracks = null;
-      }
-      Error.throwWithStackTrace(error, stack);
-    });
-    _likedTracks = pending;
-    return pending;
-  }
-
-  Future<Set<String>> _readLikedTracks((String, int) key) async {
-    final ids = <String>{};
-    var offset = 0;
-    while (!_closing &&
-        session?.sessionId == key.$1 &&
-        libraryRevision.value == key.$2) {
-      final page = await edits.favorites(
-        sessionId: key.$1,
-        setName: 'liked',
-        offset: offset,
-        limit: 500,
-      );
-      ids.addAll(page.tracks.map((track) => track.id));
-      offset += page.tracks.length;
-      if (page.tracks.isEmpty || BigInt.from(offset) >= page.total) {
-        if (session?.sessionId == key.$1 &&
-            libraryRevision.value == key.$2) {
-          return ids;
-        }
-        break;
-      }
+    if (_favoriteKey != key) {
+      _favoriteKey = key;
+      _favoriteLookups.clear();
     }
-    throw StateError('Library changed while reading favorites');
+    return _favoriteLookups.putIfAbsent(trackId, () async {
+      try {
+        final result = await edits.favoriteMembership(
+          sessionId: key.$1,
+          setName: 'liked',
+          trackIds: [trackId],
+        );
+        if (_closing ||
+            session?.sessionId != key.$1 ||
+            libraryRevision.value != key.$2 ||
+            result.length != 1) {
+          throw StateError('Favorite state changed while reading it');
+        }
+        return result.single;
+      } catch (_) {
+        if (_favoriteKey == key) _favoriteLookups.remove(trackId);
+        rethrow;
+      }
+    });
   }
 
   /// User commands aren't automatically replayed after timeout.
@@ -522,6 +509,13 @@ class BackendController extends ChangeNotifier {
     final state = await api.control(sessionId: sessionId, action: command);
     if (epoch == _epoch) _setPlayback(state);
   });
+  Future<void> setVolume(double value) async {
+    if (!value.isFinite) return;
+    final adjusted = value.clamp(0.0, 1.0);
+    playbackVolume.value = adjusted;
+    await transport(api.Transport.setVolume(volume: adjusted));
+  }
+
   Future<void> togglePlayback() => transport(
     playbackWantsAudio(playback.value)
         ? const api.Transport.pause()
@@ -534,6 +528,13 @@ class BackendController extends ChangeNotifier {
       trackIds: tracks,
       position: index,
     );
+    if (epoch == _epoch) queue.value = state;
+  });
+  Future<void> playContext(
+    Future<api.Queue> Function(String sessionId) command,
+  ) => _interactive(() async {
+    final epoch = _epoch;
+    final state = await command(sessionId);
     if (epoch == _epoch) queue.value = state;
   });
   Future<void> editQueue(api.QueueEdit edit) => _interactive(() async {

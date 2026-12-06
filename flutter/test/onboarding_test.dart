@@ -35,6 +35,19 @@ class LoginApi extends TestApi {
   }
 
   int creations = 0;
+  String? attachedChatId;
+  int attachments = 0;
+  @override
+  Future<vault.Status> crateApiVaultAttach({
+    required String sessionId,
+    required String chatId,
+    required auth.Operation operation,
+  }) async {
+    attachments++;
+    attachedChatId = chatId;
+    return vault.Status(session: TestApi.session, mode: runtimeMode);
+  }
+
   @override
   Future<vault.Status> crateApiVaultCreate({
     required String sessionId,
@@ -216,7 +229,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Renamed Vault'), findsOneWidget);
       expect(find.text('Подключить хранилище'), findsOneWidget);
-      expect(find.text('Выберите хранилище, которое хотите подключить.'), findsOneWidget);
+      expect(
+        find.text('Выберите хранилище, которое хотите подключить.'),
+        findsOneWidget,
+      );
       expect(find.textContaining('Поиск завершён не полностью'), findsNothing);
       expect(find.text('Или создать новое'), findsNothing);
       native.discoveryResult = const vault.DiscoveryResult(
@@ -242,7 +258,9 @@ void main() {
     backend.authorization = const auth.Authorization.ready();
     native.result = const auth.Authorization.ready();
     await tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: Onboarding(backend: backend))),
+      MaterialApp(
+        home: Scaffold(body: Onboarding(backend: backend)),
+      ),
     );
     await tester.pump();
     await tester.pump();
@@ -254,32 +272,102 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('empty partial discovery allows only confirmed separate creation', (
-    tester,
-  ) async {
-    native.discoveryResult = const vault.DiscoveryResult(
-      candidates: [],
-      complete: false,
-    );
-    await showStep(tester, const auth.Authorization.ready());
-    expect(find.text('Создать хранилище'), findsNothing);
-    final separate = find.text('Создать отдельное хранилище');
-    expect(separate, findsOneWidget);
-    await tester.ensureVisible(separate);
-    await tester.tap(separate);
-    await tester.pumpAndSettle();
-    expect(find.text('Создать отдельное хранилище?'), findsOneWidget);
-    expect(native.creations, 0);
-    await tester.tap(find.text('Отмена'));
-    await tester.pumpAndSettle();
-    expect(native.creations, 0);
-    await tester.tap(separate);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Создать новое'));
-    await tester.pumpAndSettle();
-    expect(native.creations, 1);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+  testWidgets(
+    'extended discovery retains previously found vaults while loading',
+    (tester) async {
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(
+            vaultId: 'first',
+            chatId: '-1001',
+            title: 'My Archive',
+          ),
+        ],
+        complete: false,
+      );
+      await showStep(tester, const auth.Authorization.ready());
+      expect(find.text('My Archive'), findsOneWidget);
+      native.pendingDiscovery = Completer<vault.DiscoveryResult>();
+      await tester.ensureVisible(find.text('Найти другие хранилища'));
+      await tester.tap(find.text('Найти другие хранилища'));
+      await tester.pump();
+      expect(find.text('My Archive'), findsOneWidget);
+      expect(find.text('Мы нашли ваши хранилища'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      native.pendingDiscovery!.complete(
+        const vault.DiscoveryResult(
+          candidates: [
+            vault.Candidate(
+              vaultId: 'second',
+              chatId: '-1002',
+              title: 'My Library',
+            ),
+          ],
+          complete: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('My Archive'), findsOneWidget);
+      expect(find.text('My Library'), findsOneWidget);
+      expect(find.text('Или создать новое'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'manual vault chat ID rejects invalid input and attaches existing',
+    (tester) async {
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [],
+        complete: false,
+      );
+      await showStep(tester, const auth.Authorization.ready());
+      final manual = find.text('Подключить по ID чата');
+      await tester.ensureVisible(manual);
+      await tester.tap(manual);
+      await tester.pumpAndSettle();
+      expect(find.text('ID чата'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '0');
+      await tester.tap(find.text('Подключить'));
+      await tester.pumpAndSettle();
+      expect(find.text('Введите корректный числовой ID чата'), findsOneWidget);
+      expect(native.attachments, 0);
+      await tester.enterText(find.byType(TextField), '-1001234567890');
+      await tester.tap(find.text('Подключить'));
+      await tester.pumpAndSettle();
+      expect(native.attachments, 1);
+      expect(native.attachedChatId, '-1001234567890');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'empty partial discovery allows only confirmed separate creation',
+    (tester) async {
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [],
+        complete: false,
+      );
+      await showStep(tester, const auth.Authorization.ready());
+      expect(find.text('Создать хранилище'), findsNothing);
+      final separate = find.text('Создать отдельное хранилище');
+      expect(separate, findsOneWidget);
+      await tester.ensureVisible(separate);
+      await tester.tap(separate);
+      await tester.pumpAndSettle();
+      expect(find.text('Создать отдельное хранилище?'), findsOneWidget);
+      expect(native.creations, 0);
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(native.creations, 0);
+      await tester.tap(separate);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Создать новое'));
+      await tester.pumpAndSettle();
+      expect(native.creations, 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets(
     'authorization loss in the same profile invalidates completed discovery',

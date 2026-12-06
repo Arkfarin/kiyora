@@ -200,21 +200,36 @@ impl Shared {
     }
 }
 impl PcmController {
+    #[cfg(test)]
     pub fn start(
         input: PlaybackInput,
         duration_ms: u64,
     ) -> Result<(Self, PcmSource), PlaybackError> {
+        Self::start_at(input, duration_ms, 0)
+    }
+    pub fn start_at(
+        input: PlaybackInput,
+        duration_ms: u64,
+        position_ms: u64,
+    ) -> Result<(Self, PcmSource), PlaybackError> {
+        if duration_ms != 0 && position_ms > duration_ms {
+            return Err(PlaybackError::Seek);
+        }
+        let position_base = position_ms
+            .checked_mul(u64::from(RATE) * u64::from(CHANNELS))
+            .ok_or(PlaybackError::Seek)?
+            / 1000;
         let initial_blocks = match &input {
             PlaybackInput::Cached(_) => 1,
             PlaybackInput::Remote(_) => 2,
         };
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
-                seek: Some(0),
+                seek: Some(position_ms),
                 cancel: CancellationToken::new(),
                 eof: false,
                 failure: None,
-                position_base: 0,
+                position_base,
             }),
             ring: PcmRing::new(),
             wake: Condvar::new(),
@@ -253,6 +268,9 @@ impl PcmController {
     }
     pub fn position_ms(&self) -> u64 {
         self.shared.position_samples() / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
+    }
+    pub fn seek_revision(&self) -> u64 {
+        self.shared.epoch.load(Ordering::Acquire)
     }
     pub fn buffering(&self) -> bool {
         self.shared.consumed_epoch.load(Ordering::Acquire)
@@ -720,6 +738,30 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+    #[test]
+    fn initial_position_decodes_from_saved_offset_before_first_audible_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-tones.wav");
+        let mut bytes = wav(48_000);
+        for sample in bytes[44 + 24_000 * 2..].chunks_exact_mut(2) {
+            sample.copy_from_slice(&(-8192i16).to_le_bytes());
+        }
+        File::create(&path).unwrap().write_all(&bytes).unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+        let lease = cache
+            .insert(
+                "tone".into(),
+                &path,
+                &hex::encode(Sha256::digest(&bytes)),
+                false,
+            )
+            .unwrap();
+        let (controller, mut source) =
+            PcmController::start_at(PlaybackInput::Cached(lease), 1000, 750).unwrap();
+        assert_eq!(controller.position_ms(), 750);
+        wait_block(&controller);
+        assert_eq!(next_audio(&controller, &mut source), -0.25);
     }
     #[test]
     fn seek_discards_buffered_audio_and_updates_playback_position() {

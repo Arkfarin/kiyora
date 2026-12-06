@@ -150,6 +150,7 @@ class TestApi extends RustLibApi {
     connection: 'not_started',
     serviceRunning: false,
     repairRequired: false,
+    playbackVolume: 1.0,
   );
   @override
   Future<api.Playback> crateApiPlayback({required String sessionId}) async =>

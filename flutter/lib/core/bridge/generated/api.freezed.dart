@@ -2201,7 +2201,7 @@ extension TransportPatterns on Transport {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( Transport_Pause value)?  pause,TResult Function( Transport_Resume value)?  resume,TResult Function( Transport_Stop value)?  stop,TResult Function( Transport_Next value)?  next,TResult Function( Transport_Previous value)?  previous,TResult Function( Transport_Seek value)?  seek,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( Transport_Pause value)?  pause,TResult Function( Transport_Resume value)?  resume,TResult Function( Transport_Stop value)?  stop,TResult Function( Transport_Next value)?  next,TResult Function( Transport_Previous value)?  previous,TResult Function( Transport_Seek value)?  seek,TResult Function( Transport_SetVolume value)?  setVolume,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case Transport_Pause() when pause != null:
@@ -2210,7 +2210,8 @@ return resume(_that);case Transport_Stop() when stop != null:
 return stop(_that);case Transport_Next() when next != null:
 return next(_that);case Transport_Previous() when previous != null:
 return previous(_that);case Transport_Seek() when seek != null:
-return seek(_that);case _:
+return seek(_that);case Transport_SetVolume() when setVolume != null:
+return setVolume(_that);case _:
   return orElse();
 
 }
@@ -2228,7 +2229,7 @@ return seek(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( Transport_Pause value)  pause,required TResult Function( Transport_Resume value)  resume,required TResult Function( Transport_Stop value)  stop,required TResult Function( Transport_Next value)  next,required TResult Function( Transport_Previous value)  previous,required TResult Function( Transport_Seek value)  seek,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( Transport_Pause value)  pause,required TResult Function( Transport_Resume value)  resume,required TResult Function( Transport_Stop value)  stop,required TResult Function( Transport_Next value)  next,required TResult Function( Transport_Previous value)  previous,required TResult Function( Transport_Seek value)  seek,required TResult Function( Transport_SetVolume value)  setVolume,}){
 final _that = this;
 switch (_that) {
 case Transport_Pause():
@@ -2237,7 +2238,8 @@ return resume(_that);case Transport_Stop():
 return stop(_that);case Transport_Next():
 return next(_that);case Transport_Previous():
 return previous(_that);case Transport_Seek():
-return seek(_that);}
+return seek(_that);case Transport_SetVolume():
+return setVolume(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -2251,7 +2253,7 @@ return seek(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( Transport_Pause value)?  pause,TResult? Function( Transport_Resume value)?  resume,TResult? Function( Transport_Stop value)?  stop,TResult? Function( Transport_Next value)?  next,TResult? Function( Transport_Previous value)?  previous,TResult? Function( Transport_Seek value)?  seek,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( Transport_Pause value)?  pause,TResult? Function( Transport_Resume value)?  resume,TResult? Function( Transport_Stop value)?  stop,TResult? Function( Transport_Next value)?  next,TResult? Function( Transport_Previous value)?  previous,TResult? Function( Transport_Seek value)?  seek,TResult? Function( Transport_SetVolume value)?  setVolume,}){
 final _that = this;
 switch (_that) {
 case Transport_Pause() when pause != null:
@@ -2260,7 +2262,8 @@ return resume(_that);case Transport_Stop() when stop != null:
 return stop(_that);case Transport_Next() when next != null:
 return next(_that);case Transport_Previous() when previous != null:
 return previous(_that);case Transport_Seek() when seek != null:
-return seek(_that);case _:
+return seek(_that);case Transport_SetVolume() when setVolume != null:
+return setVolume(_that);case _:
   return null;
 
 }
@@ -2277,7 +2280,7 @@ return seek(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  pause,TResult Function()?  resume,TResult Function()?  stop,TResult Function()?  next,TResult Function()?  previous,TResult Function( BigInt milliseconds)?  seek,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function()?  pause,TResult Function()?  resume,TResult Function()?  stop,TResult Function()?  next,TResult Function()?  previous,TResult Function( BigInt milliseconds)?  seek,TResult Function( double volume)?  setVolume,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case Transport_Pause() when pause != null:
 return pause();case Transport_Resume() when resume != null:
@@ -2285,7 +2288,8 @@ return resume();case Transport_Stop() when stop != null:
 return stop();case Transport_Next() when next != null:
 return next();case Transport_Previous() when previous != null:
 return previous();case Transport_Seek() when seek != null:
-return seek(_that.milliseconds);case _:
+return seek(_that.milliseconds);case Transport_SetVolume() when setVolume != null:
+return setVolume(_that.volume);case _:
   return orElse();
 
 }
@@ -2303,7 +2307,7 @@ return seek(_that.milliseconds);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  pause,required TResult Function()  resume,required TResult Function()  stop,required TResult Function()  next,required TResult Function()  previous,required TResult Function( BigInt milliseconds)  seek,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function()  pause,required TResult Function()  resume,required TResult Function()  stop,required TResult Function()  next,required TResult Function()  previous,required TResult Function( BigInt milliseconds)  seek,required TResult Function( double volume)  setVolume,}) {final _that = this;
 switch (_that) {
 case Transport_Pause():
 return pause();case Transport_Resume():
@@ -2311,7 +2315,8 @@ return resume();case Transport_Stop():
 return stop();case Transport_Next():
 return next();case Transport_Previous():
 return previous();case Transport_Seek():
-return seek(_that.milliseconds);}
+return seek(_that.milliseconds);case Transport_SetVolume():
+return setVolume(_that.volume);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -2325,7 +2330,7 @@ return seek(_that.milliseconds);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  pause,TResult? Function()?  resume,TResult? Function()?  stop,TResult? Function()?  next,TResult? Function()?  previous,TResult? Function( BigInt milliseconds)?  seek,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function()?  pause,TResult? Function()?  resume,TResult? Function()?  stop,TResult? Function()?  next,TResult? Function()?  previous,TResult? Function( BigInt milliseconds)?  seek,TResult? Function( double volume)?  setVolume,}) {final _that = this;
 switch (_that) {
 case Transport_Pause() when pause != null:
 return pause();case Transport_Resume() when resume != null:
@@ -2333,7 +2338,8 @@ return resume();case Transport_Stop() when stop != null:
 return stop();case Transport_Next() when next != null:
 return next();case Transport_Previous() when previous != null:
 return previous();case Transport_Seek() when seek != null:
-return seek(_that.milliseconds);case _:
+return seek(_that.milliseconds);case Transport_SetVolume() when setVolume != null:
+return setVolume(_that.volume);case _:
   return null;
 
 }
@@ -2563,6 +2569,74 @@ class _$Transport_SeekCopyWithImpl<$Res>
   return _then(Transport_Seek(
 milliseconds: null == milliseconds ? _self.milliseconds : milliseconds // ignore: cast_nullable_to_non_nullable
 as BigInt,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class Transport_SetVolume extends Transport {
+  const Transport_SetVolume({required this.volume}): super._();
+  
+
+ final  double volume;
+
+/// Create a copy of Transport
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$Transport_SetVolumeCopyWith<Transport_SetVolume> get copyWith => _$Transport_SetVolumeCopyWithImpl<Transport_SetVolume>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+    return identical(this, other) || (other.runtimeType == runtimeType&&other is Transport_SetVolume&&(identical(other.volume, volume) || other.volume == volume));
+}
+
+
+@override
+int get hashCode {
+    return Object.hash(runtimeType,volume);
+}
+
+@override
+String toString() {
+    return 'Transport.setVolume(volume: $volume)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $Transport_SetVolumeCopyWith<$Res> implements $TransportCopyWith<$Res> {
+  factory $Transport_SetVolumeCopyWith(Transport_SetVolume value, $Res Function(Transport_SetVolume) _then) = _$Transport_SetVolumeCopyWithImpl;
+@useResult
+$Res call({
+ double volume
+});
+
+
+
+
+}
+/// @nodoc
+class _$Transport_SetVolumeCopyWithImpl<$Res>
+    implements $Transport_SetVolumeCopyWith<$Res> {
+  _$Transport_SetVolumeCopyWithImpl(this._self, this._then);
+
+  final Transport_SetVolume _self;
+  final $Res Function(Transport_SetVolume) _then;
+
+/// Create a copy of Transport
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? volume = null,}) {
+  return _then(Transport_SetVolume(
+volume: null == volume ? _self.volume : volume // ignore: cast_nullable_to_non_nullable
+as double,
   ));
 }
 
