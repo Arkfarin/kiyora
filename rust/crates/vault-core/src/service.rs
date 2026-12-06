@@ -1232,7 +1232,7 @@ fn take_queued_download(
         .iter()
         .filter(|(_, job)| {
             job.info.state == DownloadState::Queued
-                && download_slot_available(&jobs, job.info.pinned)
+                && download_slot_available(jobs, job.info.pinned)
         })
         .min_by_key(|(_, job)| (!job.requested_pinned, job.order))
         .map(|(id, _)| *id)?;
@@ -1368,6 +1368,81 @@ fn valid_download_dispatch(downloads: &Downloads, request: &VaultRequest) -> boo
     })
 }
 
+// While a download's local cache I/O is pending, the actor can still resolve
+// playback sources. Only this actor borrows the mutable engine; never run
+// require_online/catch_up concurrently on a second engine.
+struct PlaybackLane<'a> {
+    jobs: &'a mut mpsc::Receiver<PlaybackJob>,
+    context: &'a Context,
+    events: &'a EventBus,
+    status: &'a watch::Sender<Status>,
+    observed: &'a mut ProjectionObservation,
+    lifetime: &'a CancellationToken,
+    cache: Option<&'a vault_media::CacheManager>,
+    last_activity: &'a mut tokio::time::Instant,
+}
+impl PlaybackLane<'_> {
+    async fn serve<T: Telegram + Clone + 'static>(
+        &mut self,
+        engine: &mut SyncEngine<T>,
+        job: PlaybackJob,
+    ) {
+        if job.cancel.is_cancelled() || job.reply.is_closed() {
+            let _ = job.reply.send(Err(ApiError::new(ErrorCode::Cancelled)));
+            return;
+        }
+        *self.last_activity = tokio::time::Instant::now();
+        let result = tokio::select! {
+                biased;
+                _ = self.lifetime.cancelled() => Err(ApiError::new(ErrorCode::Closed)),
+                result = engine.media_file(job.track_id, job.source_id, &job.cancel) => result.map_err(ApiError::from),
+            }.and_then(|(file, _, _)| {
+                let remote = match self.cache {
+                    Some(cache) => vault_media::RemoteStream::new_cached(
+                        engine.transport_clone(), file, cache,
+                        &media_cache_key(job.track_id, job.source_id),
+                    ),
+                    None => vault_media::RemoteStream::new(engine.transport_clone(), file),
+                };
+                remote
+                    .map(|remote| vault_media::PlaybackInput::Remote(remote.with_lifetime(self.lifetime.clone())))
+                    .map_err(ApiError::from)
+            });
+        // Reply before projection/event refresh, which may scan commands.
+        let _ = job.reply.send(result);
+        refresh(
+            engine,
+            self.context,
+            self.events,
+            self.status,
+            self.observed,
+        )
+        .await;
+    }
+
+    async fn while_io<T: Telegram + Clone + 'static, F: std::future::Future>(
+        &mut self,
+        engine: &mut SyncEngine<T>,
+        future: F,
+    ) -> F::Output {
+        tokio::pin!(future);
+        let mut listening = !self.lifetime.is_cancelled();
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut future => return result,
+                _ = self.lifetime.cancelled(), if listening => listening = false,
+                job = self.jobs.recv(), if listening => {
+                    match job {
+                        Some(job) => self.serve(engine, job).await,
+                        None => listening = false,
+                    }
+                }
+            }
+        }
+    }
+}
+
 // The actor owns all mutable sync state and exclusively performs remote writes.
 #[allow(clippy::too_many_arguments)]
 async fn run<T: Telegram + Clone + 'static>(
@@ -1444,23 +1519,9 @@ async fn run<T: Telegram + Clone + 'static>(
             job=playback_jobs.recv()=> {
                 let Some(job) = job else { break; };
                 last_activity = tokio::time::Instant::now();
-                let result = tokio::select! {
-                    _ = cancel.cancelled() => Err(ApiError::new(ErrorCode::Closed)),
-                    result = engine.media_file(job.track_id, job.source_id, &job.cancel) => result.map_err(ApiError::from),
-                }.and_then(|(file, _, _)| {
-                    let remote = match cache.as_ref() {
-                        Some(cache) => vault_media::RemoteStream::new_cached(
-                            engine.transport_clone(), file, cache,
-                            &media_cache_key(job.track_id, job.source_id),
-                        ),
-                        None => vault_media::RemoteStream::new(engine.transport_clone(), file),
-                    };
-                    remote
-                        .map(|remote| vault_media::PlaybackInput::Remote(remote.with_lifetime(cancel.clone())))
-                        .map_err(ApiError::from)
-                });
-                refresh(&mut engine, &context, &events, &status, &mut last_cursor).await;
-                let _ = job.reply.send(result);
+                PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
+                    status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity }
+                    .serve(&mut engine, job).await;
             },
             _=favorite_wake.notified()=>{
                 report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
@@ -1489,9 +1550,15 @@ async fn run<T: Telegram + Clone + 'static>(
                 let valid = valid_download_dispatch(&downloads, &job.request);
                 let result=if !valid {Err(ApiError::new(ErrorCode::Conflict))}
                     else if job.cancel.is_cancelled(){Err(ApiError::new(ErrorCode::Cancelled))}
-                    else {handle(&mut engine,job.request,&job.cancel,&context,&events,cache.as_ref(),&downloads,&import_storage).await};
+                    else {
+                        let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
+                            status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                        handle(&mut engine,job.request,&job.cancel,&context,&events,cache.as_ref(),&downloads,&import_storage,Some(&mut lane)).await
+                    };
                 if valid && let (Some(id), Err(error)) = (download_id, &result) {
-                    finish_download_error(id, error, &downloads, &context, &events).await;
+                    let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
+                        status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                    lane.while_io(&mut engine, finish_download_error(id, error, &downloads, &context, &events)).await;
                 }
                 if !background_download && let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
                 if result.is_ok() && let Some(config) = new_maintenance {
@@ -1507,9 +1574,15 @@ async fn run<T: Telegram + Clone + 'static>(
                     let VaultRequest::DownloadForOffline { download_id, pinned, .. } = &request else { unreachable!() };
                     let (id, pinned) = (*download_id, *pinned);
                     let result = if token.is_cancelled() { Err(ApiError::new(ErrorCode::Cancelled)) }
-                        else { handle(&mut engine, request, &token, &context, &events, cache.as_ref(), &downloads, &import_storage).await };
+                        else {
+                            let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
+                                status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                            handle(&mut engine, request, &token, &context, &events, cache.as_ref(), &downloads, &import_storage, Some(&mut lane)).await
+                        };
                     if let Err(error) = result {
-                        finish_download_error(id, &error, &downloads, &context, &events).await;
+                        let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
+                            status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                        lane.while_io(&mut engine, finish_download_error(id, &error, &downloads, &context, &events)).await;
                         if pinned { events.emit(&context, EventData::Warning(error)); }
                     }
                     // A second eligible job may fit; yield to playback on the next select.
@@ -1550,7 +1623,7 @@ async fn run<T: Telegram + Clone + 'static>(
             _=tokio::time::sleep_until(next_maintenance),if maintenance.enabled=>{
                 if last_activity.elapsed() >= Duration::from_secs(maintenance.idle_seconds) {
                     let result = match crate::maintenance::due(&mut engine, &maintenance).await {
-                        Ok(true) => handle(&mut engine, VaultRequest::Snapshot, &cancel, &context, &events, cache.as_ref(), &downloads, &import_storage).await.map(|_| ()),
+                        Ok(true) => handle(&mut engine, VaultRequest::Snapshot, &cancel, &context, &events, cache.as_ref(), &downloads, &import_storage, None).await.map(|_| ()),
                         Ok(false) => Ok(()),
                         Err(error) => Err(error),
                     };
@@ -1882,6 +1955,7 @@ async fn handle<T: Telegram + Clone + 'static>(
     cache: Option<&vault_media::CacheManager>,
     downloads: &Downloads,
     import_storage: &Result<crate::imports::Storage, ApiError>,
+    playback_lane: Option<&mut PlaybackLane<'_>>,
 ) -> Result<VaultResponse, ApiError> {
     Ok(match request {
         VaultRequest::GetMaintenanceConfig => {
@@ -2295,10 +2369,41 @@ async fn handle<T: Telegram + Clone + 'static>(
                 return Err(ApiError::new(ErrorCode::Cancelled));
             }
             let key = media_cache_key(track_id, source_id);
-            // Invalid cached media is a miss, not a fatal download error.
-            // Keep the old index entry until verified publication: the cache
-            // manager preserves its pin and refuses to replace leased files.
-            if let Some(lease) = cache.acquire_for_playback(&key).map_err(ApiError::from)? {
+            let lane = playback_lane.ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+            // Integrity verification hashes the full file and persists LRU;
+            // pinning also persists an index. Do neither on the actor/executor.
+            // Keep the lease during pin and receipt publication. The actor
+            // awaits this worker (including on shutdown) while servicing only
+            // playback; ordinary requests and resume barriers stay ordered.
+            let probe = {
+                let cache = cache.clone();
+                let key = key.clone();
+                let cancel = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err(ApiError::new(ErrorCode::Cancelled));
+                    }
+                    let lease = cache.acquire_for_playback(&key)?;
+                    if cancel.is_cancelled() {
+                        return Err(ApiError::new(ErrorCode::Cancelled));
+                    }
+                    if let Some(lease) = &lease
+                        && pinned
+                        && !lease.entry.pinned
+                    {
+                        cache.pin(&key, true)?;
+                    }
+                    Ok::<_, ApiError>(lease)
+                })
+            };
+            let lease = lane
+                .while_io(engine, probe)
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+            if cancel.is_cancelled() {
+                return Err(ApiError::new(ErrorCode::Cancelled));
+            }
+            if let Some(lease) = lease {
                 let info = DownloadInfo {
                     download_id,
                     track_id,
@@ -2307,15 +2412,34 @@ async fn handle<T: Telegram + Clone + 'static>(
                     total_bytes: Some(lease.entry.size_bytes),
                     pinned: lease.entry.pinned || pinned,
                 };
+                lane.while_io(
+                    engine,
+                    complete_download(downloads, download_id, Ok(info.clone()), context, events),
+                )
+                .await;
+                drop(lease);
                 if cancel.is_cancelled() {
                     return Err(ApiError::new(ErrorCode::Cancelled));
                 }
-                if pinned && !lease.entry.pinned {
-                    cache.pin(&key, true).map_err(ApiError::from)?;
-                }
-                complete_download(downloads, download_id, Ok(info.clone()), context, events).await;
                 VaultResponse::Download(info)
             } else {
+                // A playback request can arrive just as the disk probe
+                // completes. Give the currently queued playback jobs a turn
+                // before entering the serialized online source resolution.
+                // Bound the drain by the queue's initial length: a flood of
+                // new playback requests cannot indefinitely prevent dispatch.
+                for _ in 0..lane.jobs.len() {
+                    if cancel.is_cancelled() || lane.lifetime.is_cancelled() {
+                        return Err(ApiError::new(ErrorCode::Cancelled));
+                    }
+                    let Ok(job) = lane.jobs.try_recv() else {
+                        break;
+                    };
+                    lane.serve(engine, job).await;
+                }
+                if cancel.is_cancelled() {
+                    return Err(ApiError::new(ErrorCode::Cancelled));
+                }
                 let (file, expected_sha, total) =
                     engine.media_file(track_id, source_id, cancel).await?;
                 if file.size < 0 || u64::try_from(file.size).ok() != Some(total) {
@@ -2331,11 +2455,8 @@ async fn handle<T: Telegram + Clone + 'static>(
                         .find(|entry| entry.key == key)
                         .map(|entry| entry.sha256),
                 };
-                if let Ok(mut queue) = downloads.lock()
-                    && let Some(job) = queue.jobs.get_mut(&download_id)
-                {
-                    job.info.total_bytes = Some(total);
-                    job.updated = Instant::now();
+                if cancel.is_cancelled() {
+                    return Err(ApiError::new(ErrorCode::Cancelled));
                 }
                 let initial = DownloadInfo {
                     download_id,
@@ -2345,7 +2466,9 @@ async fn handle<T: Telegram + Clone + 'static>(
                     total_bytes: Some(total),
                     pinned,
                 };
-                events.emit(context, EventData::Download(initial.clone()));
+                // A pause may have committed while media_file awaited the
+                // network. Never publish Downloading after that transition.
+                update_download(downloads, initial.clone(), context, events);
                 let download_cancel = downloads
                     .lock()
                     .map_err(|_| ApiError::new(ErrorCode::Internal))?
@@ -2753,4 +2876,142 @@ async fn handle<T: Telegram + Clone + 'static>(
             return Err(ApiError::new(ErrorCode::Internal));
         }
     })
+}
+
+#[cfg(test)]
+mod playback_lane_tests {
+    use super::*;
+    use vault_db::{Binding, Database};
+    use vault_domain::{Action, ChatId, Metadata, Source, UserId};
+    use vault_protocol::{Record, VaultInit, encode_text};
+    use vault_testkit::FakeServer;
+
+    #[tokio::test]
+    async fn blocked_download_io_yields_to_playback_and_drains_on_shutdown() {
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let server = FakeServer::new(binding.chat_id, binding.owner_id);
+        let transport = server.client().unwrap();
+        let lifetime = CancellationToken::new();
+        transport
+            .send_text(
+                binding.chat_id,
+                encode_text(&Record::Init(VaultInit {
+                    vault_id: binding.vault_id,
+                    owner_telegram_user_id: binding.owner_id,
+                    created_by: "kiyora".into(),
+                    created_at_utc: "2026-10-21T00:00:00Z".into(),
+                }))
+                .unwrap(),
+                &lifetime,
+            )
+            .await
+            .unwrap();
+        let mut engine = SyncEngine::new(
+            transport,
+            Database::memory(binding).unwrap(),
+            "setup".into(),
+        );
+        engine.initialize(&lifetime).await.unwrap();
+        let bytes = vec![1; 4096];
+        let remote = server
+            .add_incoming_document("test.wav".into(), "audio/wav".into(), bytes.clone())
+            .unwrap();
+        let track_id = Uuid::new_v4();
+        let source_id = Uuid::new_v4();
+        engine
+            .execute(
+                Uuid::new_v4(),
+                track_id,
+                Action::TrackRegister {
+                    metadata: Metadata {
+                        title: "Priority".into(),
+                        ..Default::default()
+                    },
+                    source: Source {
+                        source_id,
+                        chat_id: binding.chat_id,
+                        message_id: remote.id,
+                        sha256: Some(vault_snapshot::digest(&bytes)),
+                        size_bytes: Some(bytes.len() as u64),
+                    },
+                },
+                &lifetime,
+            )
+            .await
+            .unwrap();
+
+        let context = Context {
+            profile_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            vault_id: Some(binding.vault_id),
+        };
+        let events = EventBus::default();
+        let (status, _) = watch::channel(Status {
+            context: context.clone(),
+            mode: RuntimeMode::OnlineReady,
+            vault: None,
+        });
+        let (send, mut jobs) = mpsc::channel(8);
+        let mut observed = ProjectionObservation::default();
+        let mut last_activity = tokio::time::Instant::now();
+        let mut lane = PlaybackLane {
+            jobs: &mut jobs,
+            context: &context,
+            events: &events,
+            status: &status,
+            observed: &mut observed,
+            lifetime: &lifetime,
+            cache: None,
+            last_activity: &mut last_activity,
+        };
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let io = tokio::task::spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            7
+        });
+        let drive = lane.while_io(&mut engine, io);
+        let check = async {
+            started_rx.await.unwrap();
+            let (reply, result) = oneshot::channel();
+            send.send(PlaybackJob {
+                track_id,
+                source_id,
+                cancel: CancellationToken::new(),
+                reply,
+            })
+            .await
+            .unwrap();
+            let resolved = tokio::time::timeout(Duration::from_secs(2), result)
+                .await
+                .expect("playback stalled behind download cache I/O")
+                .unwrap()
+                .unwrap();
+            assert!(matches!(resolved, vault_media::PlaybackInput::Remote(_)));
+            // Shutdown must not detach the still-running cache worker.
+            lifetime.cancel();
+            let (reply, mut result) = oneshot::channel();
+            send.send(PlaybackJob {
+                track_id,
+                source_id,
+                cancel: CancellationToken::new(),
+                reply,
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut result)
+                    .await
+                    .is_err()
+            );
+            release_tx.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(drive, check);
+        assert_eq!(result.unwrap(), 7);
+    }
 }
