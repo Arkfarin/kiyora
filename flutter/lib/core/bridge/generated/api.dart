@@ -16,7 +16,7 @@ part 'api.freezed.dart';
 
 // These functions are ignored because they are not marked as `pub`: `id`, `invalid`, `restore_session`, `runtime`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Runtime`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`
 
 /// Desktop initialization uses the shared ProfileStore and OS keyring.
 /// Android must install its native storage/media adapters first.
@@ -50,6 +50,19 @@ Future<Session> switchProfile({required String profileId}) =>
 
 Future<Playback> playback({required String sessionId}) =>
     RustLib.instance.api.crateApiPlayback(sessionId: sessionId);
+
+Future<AudioEffects> audioEffects({required String sessionId}) =>
+    RustLib.instance.api.crateApiAudioEffects(sessionId: sessionId);
+
+Future<AudioEffects> setAudioEffects({
+  required String sessionId,
+  required int crossfadeMs,
+  required bool normalization,
+}) => RustLib.instance.api.crateApiSetAudioEffects(
+  sessionId: sessionId,
+  crossfadeMs: crossfadeMs,
+  normalization: normalization,
+);
 
 Future<Playback> control({
   required String sessionId,
@@ -141,6 +154,24 @@ abstract class EventFeed implements RustOpaqueInterface {
   Future<void> close();
 
   Future<Notification?> next();
+}
+
+class AudioEffects {
+  final int crossfadeMs;
+  final bool normalization;
+
+  const AudioEffects({required this.crossfadeMs, required this.normalization});
+
+  @override
+  int get hashCode => crossfadeMs.hashCode ^ normalization.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AudioEffects &&
+          runtimeType == other.runtimeType &&
+          crossfadeMs == other.crossfadeMs &&
+          normalization == other.normalization;
 }
 
 class BridgeError {

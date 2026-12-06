@@ -88,6 +88,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ArtworkPath dco_decode_artwork_path(dynamic raw);
 
   @protected
+  AudioEffects dco_decode_audio_effects(dynamic raw);
+
+  @protected
   Authorization dco_decode_authorization(dynamic raw);
 
   @protected
@@ -491,6 +494,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ArtworkPath sse_decode_artwork_path(SseDeserializer deserializer);
+
+  @protected
+  AudioEffects sse_decode_audio_effects(SseDeserializer deserializer);
 
   @protected
   Authorization sse_decode_authorization(SseDeserializer deserializer);
@@ -932,6 +938,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_artwork_path(ArtworkPath self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_audio_effects(AudioEffects self, SseSerializer serializer);
 
   @protected
   void sse_encode_authorization(Authorization self, SseSerializer serializer);

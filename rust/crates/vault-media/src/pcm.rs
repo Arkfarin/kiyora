@@ -18,6 +18,38 @@ const CHANNELS: u16 = 2;
 const RATE: u32 = 48_000;
 const BLOCK_SAMPLES: usize = 4096;
 const BLOCKS: usize = 8;
+pub(crate) const MAX_CROSSFADE_MS: u32 = 5_000;
+// The physical ring never changes on the mixer. Keep the ordinary 8-block
+// logical limit unless a fade is enabled. Two extra blocks cover a partially
+// consumed outgoing block and the incoming conservative reserve calculation.
+const MAX_FADE_FRAMES: usize = MAX_CROSSFADE_MS as usize * RATE as usize / 1000;
+const MAX_RESERVE_BLOCKS: usize = (MAX_FADE_FRAMES * CHANNELS as usize).div_ceil(BLOCK_SAMPLES) + 2;
+// Power-of-two physical capacity keeps cursor-to-slot mapping correct even
+// when the wrapping usize sequence rolls over, and makes hot indexing cheap.
+const MAX_BLOCKS: usize = MAX_RESERVE_BLOCKS.next_power_of_two();
+fn reserve_blocks(frames: usize) -> usize {
+    ((frames.min(MAX_FADE_FRAMES) * CHANNELS as usize).div_ceil(BLOCK_SAMPLES) + 2).max(BLOCKS)
+}
+const RMS_TARGET: f32 = 0.125;
+const GAIN_SLEW: f32 = 1.0 / 4800.0;
+
+#[derive(Default)]
+pub(crate) struct AudioEffects(AtomicU32);
+impl AudioEffects {
+    pub(crate) fn set(&self, crossfade_ms: u32, normalization: bool) {
+        self.0.store(
+            crossfade_ms.min(MAX_CROSSFADE_MS) | ((normalization as u32) << 31),
+            Ordering::Release,
+        );
+    }
+    pub(crate) fn get(&self) -> (usize, bool) {
+        let value = self.0.load(Ordering::Acquire);
+        (
+            ((value & 0x7fff_ffff) as usize * RATE as usize / 1000).min(MAX_FADE_FRAMES),
+            value >> 31 != 0,
+        )
+    }
+}
 
 pub enum PlaybackInput {
     Cached(CacheLease),
@@ -72,12 +104,12 @@ impl Source for PrimedDecoder {
 // Preallocated SPSC slots. Atomics also make an in-flight sample read safe
 // when the control thread discards a generation and the producer reuses a slot.
 struct RingSlot {
-    samples: Box<[AtomicU32]>,
     epoch: AtomicU64,
     len: AtomicUsize,
 }
 struct PcmRing {
     slots: Box<[RingSlot]>,
+    samples: Box<[AtomicU32]>,
     read: AtomicUsize,
     write: AtomicUsize,
 }
@@ -90,12 +122,14 @@ struct BlockCursor {
 impl PcmRing {
     fn new() -> Self {
         Self {
-            slots: (0..BLOCKS)
+            slots: (0..MAX_BLOCKS)
                 .map(|_| RingSlot {
-                    samples: (0..BLOCK_SAMPLES).map(|_| AtomicU32::new(0)).collect(),
                     epoch: AtomicU64::new(0),
                     len: AtomicUsize::new(0),
                 })
+                .collect(),
+            samples: (0..MAX_BLOCKS * BLOCK_SAMPLES)
+                .map(|_| AtomicU32::new(0))
                 .collect(),
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -106,19 +140,23 @@ impl PcmRing {
         self.write
             .load(Ordering::Acquire)
             .wrapping_sub(read)
-            .min(BLOCKS)
+            .min(MAX_BLOCKS)
     }
     fn slot(&self, sequence: usize) -> &RingSlot {
-        &self.slots[sequence % BLOCKS]
+        &self.slots[sequence % MAX_BLOCKS]
+    }
+    fn samples(&self, sequence: usize) -> &[AtomicU32] {
+        let offset = (sequence % MAX_BLOCKS) * BLOCK_SAMPLES;
+        &self.samples[offset..offset + BLOCK_SAMPLES]
     }
     // Only the producer publishes a block, under the control mutex. Release
     // publishes all sample bits and metadata to the acquiring consumer.
     fn push(&self, epoch: u64, block: &[f32]) {
         let sequence = self.write.load(Ordering::Relaxed);
-        debug_assert!(self.len() < BLOCKS);
+        debug_assert!(self.len() < MAX_BLOCKS);
         debug_assert!(!block.is_empty() && block.len() <= BLOCK_SAMPLES);
         let slot = self.slot(sequence);
-        for (target, sample) in slot.samples.iter().zip(block) {
+        for (target, sample) in self.samples(sequence).iter().zip(block) {
             target.store(sample.to_bits(), Ordering::Release);
         }
         slot.len.store(block.len(), Ordering::Release);
@@ -155,11 +193,14 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     ring: PcmRing,
+    reserve_blocks: AtomicUsize,
     wake: Condvar,
     stopped: AtomicBool,
     epoch: AtomicU64,
     terminal_epoch: AtomicU64,
     terminal_sequence: AtomicUsize,
+    terminal_samples: AtomicU64,
+    rms_gain: AtomicU32,
     clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
@@ -186,6 +227,7 @@ pub(crate) struct PcmSource {
     refill_blocks: usize,
     initial_blocks: usize,
     stop_on_drop: bool,
+    gain: f32,
 }
 impl Shared {
     fn position_samples(&self) -> u64 {
@@ -237,11 +279,14 @@ impl PcmController {
                 position_base,
             }),
             ring: PcmRing::new(),
+            reserve_blocks: AtomicUsize::new(BLOCKS),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             terminal_epoch: AtomicU64::new(u64::MAX),
             terminal_sequence: AtomicUsize::new(0),
+            terminal_samples: AtomicU64::new(0),
+            rms_gain: AtomicU32::new(1.0f32.to_bits()),
             clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
@@ -264,6 +309,14 @@ impl PcmController {
             },
             source,
         ))
+    }
+    /// Control-thread only. Decreasing the target drains existing PCM without
+    /// discarding it or moving either cursor; producer waits for room.
+    pub(crate) fn set_fade_reserve(&self, frames: usize) {
+        self.shared
+            .reserve_blocks
+            .store(reserve_blocks(frames), Ordering::Release);
+        self.shared.wake.notify_all();
     }
     pub fn position_ms(&self) -> u64 {
         self.shared.position_samples() / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
@@ -455,7 +508,7 @@ impl Iterator for PcmSource {
             return Some(self.underrun());
         };
         let sample = f32::from_bits(
-            self.shared.ring.slot(block.sequence).samples[block.offset].load(Ordering::Acquire),
+            self.shared.ring.samples(block.sequence)[block.offset].load(Ordering::Acquire),
         );
         if !self.valid(block.sequence) {
             self.current = None;
@@ -498,6 +551,45 @@ impl PcmSource {
             refill_blocks: initial_blocks,
             initial_blocks,
             stop_on_drop: true,
+            gain: 1.0,
+        }
+    }
+
+    fn clean_remaining(&self) -> Option<usize> {
+        let epoch = self.shared.epoch.load(Ordering::Acquire);
+        if self.epoch != epoch
+            || self.shared.clean_end_epoch.load(Ordering::Acquire) != epoch
+            || self.shared.terminal_epoch.load(Ordering::Acquire) != epoch
+            || self.shared.terminal_sequence.load(Ordering::Acquire)
+                != self.shared.ring.write.load(Ordering::Acquire)
+            || self.shared.stopped.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        usize::try_from(
+            self.shared
+                .terminal_samples
+                .load(Ordering::Acquire)
+                .checked_sub(self.consumed)?,
+        )
+        .ok()
+    }
+
+    fn effect_sample(&mut self, normalize: bool) -> Option<f32> {
+        // Update gain once per stereo frame. Disabled steady state is bit exact.
+        if self.phase == 0 {
+            let target = if normalize {
+                f32::from_bits(self.shared.rms_gain.load(Ordering::Acquire))
+            } else {
+                1.0
+            };
+            self.gain += (target - self.gain).clamp(-GAIN_SLEW, GAIN_SLEW);
+        }
+        let sample = self.next()?;
+        if normalize || self.gain != 1.0 {
+            Some((sample * self.gain).clamp(-1.0, 1.0))
+        } else {
+            Some(sample)
         }
     }
 
@@ -644,15 +736,117 @@ pub(crate) struct PcmSequence {
     current: PcmSource,
     slot: Arc<BoundarySlot>,
     ended: bool,
+    effects: Arc<AudioEffects>,
+    overlap: Option<Overlap>,
+}
+
+struct Overlap {
+    outgoing: PcmSource,
+    token: BoundaryToken,
+    incoming_epoch: u64,
+    total_frames: usize,
+    samples: usize,
 }
 
 impl PcmSequence {
+    #[cfg(test)]
     pub(crate) fn dynamic(current: PcmSource, slot: Arc<BoundarySlot>) -> Self {
+        Self::with_effects(current, slot, Arc::new(AudioEffects::default()))
+    }
+
+    pub(crate) fn with_effects(
+        current: PcmSource,
+        slot: Arc<BoundarySlot>,
+        effects: Arc<AudioEffects>,
+    ) -> Self {
         Self {
             current,
             slot,
             ended: false,
+            effects,
+            overlap: None,
         }
+    }
+
+    fn finish_overlap(&mut self) {
+        if let Some(overlap) = self.overlap.take() {
+            let token = overlap.token.clone();
+            drop(overlap);
+            token.switched.store(true, Ordering::Release);
+        }
+    }
+
+    fn try_overlap(&mut self, requested: usize) {
+        if requested < 2 || self.current.phase != 0 || self.overlap.is_some() {
+            return;
+        }
+        let Some(remaining) = self.current.clean_remaining() else {
+            return;
+        };
+        if remaining % CHANNELS as usize != 0 {
+            return;
+        }
+        let frames = remaining / CHANNELS as usize;
+        if frames < 2 || frames > requested {
+            return;
+        }
+        let Some(next) = self.slot.successor.get() else {
+            return;
+        };
+        if self.current.epoch != next.predecessor_epoch
+            || self.current.shared.epoch.load(Ordering::Acquire) != next.predecessor_epoch
+            || next.shared.stopped.load(Ordering::Acquire)
+            || next.shared.epoch.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        // The last ring block may be partial. Count only definitely published
+        // full blocks, or the exact clean terminal count for short tracks.
+        let blocks = next.shared.ring.len();
+        if next.shared.terminal_epoch.load(Ordering::Acquire) == 0
+            && next.shared.clean_end_epoch.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        let reserve = if next.shared.clean_end_epoch.load(Ordering::Acquire) == 0
+            && next.shared.terminal_sequence.load(Ordering::Acquire)
+                == next.shared.ring.write.load(Ordering::Acquire)
+        {
+            next.shared.terminal_samples.load(Ordering::Acquire) as usize
+        } else {
+            blocks.saturating_sub(1) * BLOCK_SAMPLES
+        };
+        // Keep at least one frame beyond the overlap; never swallow a short
+        // successor completely or deliberately introduce incoming starvation.
+        if reserve < remaining + CHANNELS as usize {
+            return;
+        }
+        if next
+            .token
+            .state
+            .compare_exchange(
+                BOUNDARY_PENDING,
+                BOUNDARY_ADOPTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return;
+        }
+        let token = next.token.clone();
+        let incoming = PcmSource::new(next.shared.clone(), next.initial_blocks);
+        let slot = next.next_slot.clone();
+        let outgoing = std::mem::replace(&mut self.current, incoming);
+        self.slot.closed.store(true, Ordering::Release);
+        self.slot = slot;
+        self.overlap = Some(Overlap {
+            outgoing,
+            token,
+            incoming_epoch: 0,
+            total_frames: frames,
+            samples: 0,
+        });
     }
 
     #[cfg(test)]
@@ -677,7 +871,36 @@ impl Iterator for PcmSequence {
         if self.ended {
             return None;
         }
-        if let Some(sample) = self.current.next() {
+        let (fade_frames, normalize) = self.effects.get();
+        if self.overlap.is_none() {
+            self.try_overlap(fade_frames);
+        }
+        if let Some(overlap) = &self.overlap {
+            if self.current.shared.stopped.load(Ordering::Acquire)
+                || self.current.shared.epoch.load(Ordering::Acquire) != overlap.incoming_epoch
+                || overlap.outgoing.shared.stopped.load(Ordering::Acquire)
+            {
+                self.finish_overlap();
+            }
+        }
+        if let Some(overlap) = &mut self.overlap {
+            let incoming = self.current.effect_sample(normalize);
+            let outgoing = overlap.outgoing.effect_sample(normalize).unwrap_or(0.0);
+            let frame = overlap.samples / CHANNELS as usize;
+            let alpha = frame as f32 / (overlap.total_frames - 1) as f32;
+            overlap.samples += 1;
+            let done =
+                overlap.samples == overlap.total_frames * CHANNELS as usize || incoming.is_none();
+            let sample =
+                incoming.map(|sample| (outgoing * (1.0 - alpha) + sample * alpha).clamp(-1.0, 1.0));
+            if done {
+                self.finish_overlap();
+            }
+            if sample.is_some() {
+                return sample;
+            }
+        }
+        if let Some(sample) = self.current.effect_sample(normalize) {
             return Some(sample);
         }
         self.ended = true;
@@ -724,13 +947,14 @@ impl Iterator for PcmSequence {
         // The owner retains the old controller and slot until this store,
         // so replacing these references cannot free their PCM on the mixer.
         token.switched.store(true, Ordering::Release);
-        self.current.next()
+        self.current.effect_sample(normalize)
     }
 }
 
 impl Drop for PcmSequence {
     fn drop(&mut self) {
         self.slot.close();
+        self.finish_overlap();
     }
 }
 
@@ -754,6 +978,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let mut decoder = None;
     let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
+    let mut produced = 0u64;
     loop {
         let (seek, cancel, epoch) = {
             let Ok(mut queue) = shared.queue.lock() else {
@@ -761,10 +986,13 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             };
             while !shared.stopped.load(Ordering::Acquire)
                 && queue.seek.is_none()
-                && (shared.ring.len() >= BLOCKS || queue.eof || queue.failure.is_some())
+                && (shared.ring.len() >= shared.reserve_blocks.load(Ordering::Acquire)
+                    || queue.eof
+                    || queue.failure.is_some())
             {
                 // Poll only on the producer. The mixer performs no OS wake
-                // operation when freeing a slot; eight blocks buffer 341 ms.
+                // operation when freeing a slot. The default eight blocks
+                // buffer 341 ms; an enabled fade increases the bounded target.
                 queue = match shared.wake.wait_timeout(queue, Duration::from_millis(5)) {
                     Ok((queue, _)) => queue,
                     Err(_) => return,
@@ -787,6 +1015,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             if let Some(position_ms) = seek {
                 failed.store(false, Ordering::Release);
                 lookahead = None;
+                produced = 0;
                 if position_ms != 0 && position_ms == shared.duration_ms {
                     decoder = None;
                     block.clear();
@@ -862,8 +1091,25 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
         if epoch != shared.epoch.load(Ordering::Acquire) || cancel.is_cancelled() {
             continue;
         }
+        if result.is_ok() {
+            // A fixed initial decoded window, not integrated LUFS. Never
+            // amplify near silence or allow nonfinite gain.
+            if produced == 0 && !block.is_empty() && epoch == 0 {
+                let power =
+                    block.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / block.len() as f64;
+                let rms = power.sqrt() as f32;
+                let gain = if rms.is_finite() && rms >= 0.005 {
+                    (RMS_TARGET / rms).clamp(0.25, 2.0)
+                } else {
+                    1.0
+                };
+                shared.rms_gain.store(gain.to_bits(), Ordering::Release);
+            }
+            produced = produced.saturating_add(block.len() as u64);
+        }
         match result {
             Ok(true) => {
+                shared.terminal_samples.store(produced, Ordering::Relaxed);
                 queue.eof = true;
                 // Publish the terminal cursor before the final block. The
                 // consumer cannot report EOF until that cursor is reached,
@@ -1050,6 +1296,413 @@ mod tests {
             assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 26);
         }
     }
+    fn effect_tone(
+        cache: &crate::CacheManager,
+        dir: &std::path::Path,
+        name: &str,
+        frames: usize,
+        sample: i16,
+    ) -> (PcmController, PcmSource) {
+        let mut bytes = wav(frames);
+        for data in bytes[44..].chunks_exact_mut(2) {
+            data.copy_from_slice(&sample.to_le_bytes());
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let lease = cache
+            .insert(
+                name.into(),
+                &path,
+                &hex::encode(Sha256::digest(&bytes)),
+                false,
+            )
+            .unwrap();
+        let (controller, source) = PcmController::start(PlaybackInput::Cached(lease), 0).unwrap();
+        let queue = controller.shared.queue.lock().unwrap();
+        let (queue, timeout) = controller
+            .shared
+            .wake
+            .wait_timeout_while(queue, Duration::from_secs(3), |q| {
+                !q.eof && q.failure.is_none()
+            })
+            .unwrap();
+        assert!(!timeout.timed_out() && queue.eof && queue.failure.is_none());
+        drop(queue);
+        (controller, source)
+    }
+
+    fn patterned_sample(frame: usize, channel: usize, sign: i16) -> i16 {
+        let value = 1024 + (frame % 8191) as i16;
+        if channel == 0 {
+            sign * value
+        } else {
+            -sign * (value / 2)
+        }
+    }
+
+    fn patterned_tone(
+        cache: &crate::CacheManager,
+        dir: &std::path::Path,
+        name: &str,
+        frames: usize,
+        sign: i16,
+    ) -> (PcmController, PcmSource) {
+        let mut bytes = wav(frames * 2);
+        bytes[22..24].copy_from_slice(&2u16.to_le_bytes());
+        bytes[28..32].copy_from_slice(&192_000u32.to_le_bytes());
+        bytes[32..34].copy_from_slice(&4u16.to_le_bytes());
+        for (i, sample) in bytes[44..].chunks_exact_mut(2).enumerate() {
+            sample.copy_from_slice(&patterned_sample(i / 2, i % 2, sign).to_le_bytes());
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let lease = cache
+            .insert(
+                name.into(),
+                &path,
+                &hex::encode(Sha256::digest(&bytes)),
+                false,
+            )
+            .unwrap();
+        PcmController::start(PlaybackInput::Cached(lease), 0).unwrap()
+    }
+
+    fn await_pcm(controller: &PcmController, condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert_eq!(controller.failure(), None);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "PCM reserve not published"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn await_terminal(controller: &PcmController) {
+        await_pcm(controller, || {
+            let shared = &controller.shared;
+            shared.clean_end_epoch.load(Ordering::Acquire) == shared.epoch.load(Ordering::Acquire)
+                && shared.terminal_epoch.load(Ordering::Acquire)
+                    == shared.epoch.load(Ordering::Acquire)
+                && shared.terminal_sequence.load(Ordering::Acquire)
+                    == shared.ring.write.load(Ordering::Acquire)
+        });
+    }
+
+    fn raw_pattern(frame: usize, channel: usize, sign: i16) -> f32 {
+        f32::from(patterned_sample(frame, channel, sign)) / 32768.0
+    }
+
+    #[test]
+    fn physical_ring_cursor_rollover_keeps_every_slot_distinct() {
+        let ring = PcmRing::new();
+        let start = usize::MAX - MAX_BLOCKS / 2;
+        ring.read.store(start, Ordering::Relaxed);
+        ring.write.store(start, Ordering::Relaxed);
+        for i in 0..MAX_BLOCKS {
+            ring.push(0, &[i as f32]);
+        }
+        assert_eq!(ring.len(), MAX_BLOCKS);
+        for i in 0..MAX_BLOCKS {
+            let seq = start.wrapping_add(i);
+            assert_eq!(
+                f32::from_bits(ring.samples(seq)[0].load(Ordering::Acquire)),
+                i as f32
+            );
+            assert!(ring.release(seq));
+        }
+        assert_eq!(ring.len(), 0);
+        assert_eq!(
+            ring.read.load(Ordering::Acquire),
+            ring.write.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn one_and_five_second_crossfades_are_exact_across_ring_wrap() {
+        for ms in [1000, 5000] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(dir.path().join("cache"), 8_000_000).unwrap();
+            let fade = ms as usize * RATE as usize / 1000;
+            let prefix = 12 * BLOCK_SAMPLES / 2;
+            let suffix = 1000;
+            let (first, source) = patterned_tone(&cache, dir.path(), "a.wav", prefix + fade, 1);
+            let (second, next) = patterned_tone(&cache, dir.path(), "b.wav", fade + suffix, -1);
+            // Both producers initially obey the old eight-block default.
+            for c in [&first, &second] {
+                await_pcm(c, || c.shared.ring.len() == BLOCKS);
+                assert_eq!(c.shared.reserve_blocks.load(Ordering::Acquire), BLOCKS);
+                c.set_fade_reserve(fade);
+            }
+            await_pcm(&first, || first.shared.ring.len() == reserve_blocks(fade));
+            await_terminal(&second);
+            let slot = Arc::new(BoundarySlot::default());
+            let token = BoundaryToken::new();
+            assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+            let effects = Arc::new(AudioEffects::default());
+            effects.set(ms, false);
+            let mut seq = PcmSequence::with_effects(source, slot, effects);
+            assert_eq!(cache.clear_unpinned().unwrap(), 0);
+            for frame in 0..prefix {
+                for channel in 0..2 {
+                    assert_eq!(seq.next(), Some(raw_pattern(frame, channel, 1)));
+                }
+            }
+            // Predecessor is longer than its ring. Wait for exact terminal
+            // publication after wrapping, without consuming the overlap.
+            await_terminal(&first);
+            assert!(first.shared.ring.write.load(Ordering::Acquire) > reserve_blocks(fade));
+            if ms == 5000 {
+                assert!(first.shared.ring.write.load(Ordering::Acquire) > MAX_BLOCKS);
+            }
+            assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_PENDING);
+            // Freeze producers, proving the complete overlap is already
+            // resident and the mixer never touches their mutexes.
+            let _a = first.shared.queue.lock().unwrap();
+            let _b = second.shared.queue.lock().unwrap();
+            for frame in 0..fade {
+                let alpha = frame as f32 / (fade - 1) as f32;
+                for channel in 0..2 {
+                    let expected = raw_pattern(prefix + frame, channel, 1) * (1.0 - alpha)
+                        + raw_pattern(frame, channel, -1) * alpha;
+                    assert_eq!(
+                        seq.next(),
+                        Some(expected),
+                        "{ms}ms frame {frame} channel {channel}"
+                    );
+                }
+                if frame == 0 {
+                    assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_ADOPTED);
+                    assert!(!token.switched.load(Ordering::Acquire));
+                    assert!(!token.cancel());
+                    assert_eq!(cache.clear_unpinned().unwrap(), 0);
+                }
+            }
+            assert!(token.switched.load(Ordering::Acquire));
+            for frame in fade..fade + suffix {
+                for channel in 0..2 {
+                    assert_eq!(seq.next(), Some(raw_pattern(frame, channel, -1)));
+                }
+            }
+            assert_eq!(seq.next(), None);
+            assert_eq!(
+                first.shared.listened_samples.load(Ordering::Relaxed),
+                ((prefix + fade) * 2) as u64
+            );
+            assert_eq!(
+                second.shared.listened_samples.load(Ordering::Relaxed),
+                ((fade + suffix) * 2) as u64
+            );
+            assert_eq!(first.underruns(), 0);
+            assert_eq!(second.underruns(), 0);
+        }
+    }
+
+    #[test]
+    fn long_fade_cancellation_and_predecessor_seek_never_consume_successor() {
+        for seek in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(dir.path().join("cache"), 8_000_000).unwrap();
+            let fade = MAX_FADE_FRAMES;
+            let frames = fade + 1000;
+            let (first, source) = patterned_tone(&cache, dir.path(), "a.wav", frames, 1);
+            let (second, next) = patterned_tone(&cache, dir.path(), "b.wav", frames, -1);
+            for c in [&first, &second] {
+                c.set_fade_reserve(fade);
+                await_terminal(c);
+            }
+            let slot = Arc::new(BoundarySlot::default());
+            let token = BoundaryToken::new();
+            assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+            let effects = Arc::new(AudioEffects::default());
+            effects.set(MAX_CROSSFADE_MS, false);
+            let mut seq = PcmSequence::with_effects(source, slot, effects);
+            let start = if seek {
+                first.seek(20).unwrap();
+                await_terminal(&first);
+                960
+            } else {
+                assert!(token.cancel());
+                0
+            };
+            for frame in start..frames {
+                for channel in 0..2 {
+                    assert_eq!(seq.next(), Some(raw_pattern(frame, channel, 1)));
+                }
+            }
+            assert_eq!(seq.next(), None);
+            assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_CANCELLED);
+            assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn seeking_successor_mid_five_second_overlap_stops_outgoing_pcm() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 8_000_000).unwrap();
+        let fade = MAX_FADE_FRAMES;
+        let prefix = 1000;
+        let (first, source) = patterned_tone(&cache, dir.path(), "a.wav", prefix + fade, 1);
+        let (second, next) = patterned_tone(&cache, dir.path(), "b.wav", prefix + fade, -1);
+        for c in [&first, &second] {
+            c.set_fade_reserve(fade);
+            await_terminal(c);
+        }
+        let slot = Arc::new(BoundarySlot::default());
+        let token = BoundaryToken::new();
+        assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+        let effects = Arc::new(AudioEffects::default());
+        effects.set(MAX_CROSSFADE_MS, false);
+        let mut seq = PcmSequence::with_effects(source, slot, effects);
+        // Consume one second of the full five-second overlap.
+        for _ in 0..(prefix + RATE as usize) * 2 {
+            seq.next().unwrap();
+        }
+        assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_ADOPTED);
+        assert!(!token.switched.load(Ordering::Acquire));
+        assert_eq!(cache.clear_unpinned().unwrap(), 0);
+        let outgoing = first.shared.listened_samples.load(Ordering::Acquire);
+        assert_eq!(outgoing, ((prefix + RATE as usize) * 2) as u64);
+        second.seek(2000).unwrap();
+        await_terminal(&second);
+        assert_eq!(seq.next(), Some(raw_pattern(2 * RATE as usize, 0, -1)));
+        assert_eq!(seq.next(), Some(raw_pattern(2 * RATE as usize, 1, -1)));
+        assert!(token.switched.load(Ordering::Acquire));
+        assert_eq!(
+            first.shared.listened_samples.load(Ordering::Acquire),
+            outgoing
+        );
+        assert_eq!(second.seek_revision(), 1);
+        for frame in 2 * RATE as usize + 1..prefix + fade {
+            for channel in 0..2 {
+                assert_eq!(seq.next(), Some(raw_pattern(frame, channel, -1)));
+            }
+        }
+        assert_eq!(seq.next(), None);
+    }
+
+    #[test]
+    fn reducing_reserve_does_not_discard_already_decoded_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 8_000_000).unwrap();
+        let frames = MAX_FADE_FRAMES + 1000;
+        let (first, source) = patterned_tone(&cache, dir.path(), "a.wav", frames, 1);
+        first.set_fade_reserve(MAX_FADE_FRAMES);
+        await_terminal(&first);
+        let buffered = first.shared.ring.len();
+        assert!(buffered > BLOCKS);
+        first.set_fade_reserve(0);
+        assert_eq!(first.shared.ring.len(), buffered);
+        assert_eq!(first.shared.reserve_blocks.load(Ordering::Acquire), BLOCKS);
+        let mut seq = PcmSequence::dynamic(source, Arc::new(BoundarySlot::default()));
+        for frame in 0..frames {
+            for channel in 0..2 {
+                assert_eq!(seq.next(), Some(raw_pattern(frame, channel, 1)));
+            }
+        }
+        assert_eq!(seq.next(), None);
+        assert_eq!(first.underruns(), 0);
+    }
+
+    #[test]
+    fn runtime_crossfade_mixes_exact_stereo_frames_and_preserves_counts() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+            let (first, source) = effect_tone(&cache, dir.path(), "a.wav", 960, 8192);
+            let (second, next) = effect_tone(&cache, dir.path(), "b.wav", 960, -8192);
+            let slot = Arc::new(BoundarySlot::default());
+            let token = BoundaryToken::new();
+            assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+            let effects = Arc::new(AudioEffects::default());
+            let mut seq = PcmSequence::with_effects(source, slot, effects.clone());
+            for _ in 0..960 {
+                assert_eq!(seq.next(), Some(0.25));
+            }
+            effects.set(10, false);
+            if cancel {
+                assert!(token.cancel());
+            }
+            let samples: Vec<_> = seq.collect();
+            if cancel {
+                assert_eq!(samples, vec![0.25; 960]);
+                assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(samples.len(), 1920);
+                for frame in 0..480 {
+                    let expected = 0.25 * (1.0 - 2.0 * frame as f32 / 479.0);
+                    assert!((samples[frame * 2] - expected).abs() < 1e-6);
+                    assert_eq!(samples[frame * 2], samples[frame * 2 + 1]);
+                }
+                assert!(samples[960..].iter().all(|sample| *sample == -0.25));
+                assert!(token.switched.load(Ordering::Acquire));
+                assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 1920);
+            }
+            assert_eq!(first.shared.listened_samples.load(Ordering::Relaxed), 1920);
+        }
+    }
+
+    #[test]
+    fn seek_during_overlap_drops_outgoing_and_keeps_successor_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+        let (first, source) = effect_tone(&cache, dir.path(), "a.wav", 960, 8192);
+        let (second, next) = effect_tone(&cache, dir.path(), "b.wav", 960, -8192);
+        let slot = Arc::new(BoundarySlot::default());
+        let token = BoundaryToken::new();
+        assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+        let effects = Arc::new(AudioEffects::default());
+        effects.set(10, false);
+        let mut seq = PcmSequence::with_effects(source, slot, effects);
+        for _ in 0..962 {
+            seq.next().unwrap();
+        }
+        assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_ADOPTED);
+        assert!(!token.switched.load(Ordering::Acquire));
+        let old_samples = first.shared.listened_samples.load(Ordering::Relaxed);
+        second.seek(0).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let sample = seq.next().unwrap();
+            assert!(sample <= 0.0, "outgoing PCM leaked after seek");
+            if sample == -0.25 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(token.switched.load(Ordering::Acquire));
+        assert_eq!(
+            first.shared.listened_samples.load(Ordering::Relaxed),
+            old_samples
+        );
+    }
+
+    #[test]
+    fn rms_gain_smoothly_reaches_target_without_amplifying_silence() {
+        for (sample, expected) in [(8192, 0.125), (2048, 0.125), (0, 0.0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+            let (_controller, source) = effect_tone(&cache, dir.path(), "tone.wav", 6000, sample);
+            let effects = Arc::new(AudioEffects::default());
+            let mut seq = PcmSequence::with_effects(
+                source,
+                Arc::new(BoundarySlot::default()),
+                effects.clone(),
+            );
+            let raw = f32::from(sample) / 32768.0;
+            assert_eq!(seq.next(), Some(raw));
+            assert_eq!(seq.next(), Some(raw));
+            effects.set(0, true);
+            let samples: Vec<_> = seq.collect();
+            assert_eq!(samples.len(), 11998);
+            assert!((samples[0] - raw).abs() <= 0.0001);
+            assert!(samples.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+            assert!((samples[samples.len() - 1] - expected).abs() < 1e-5);
+        }
+    }
+
     fn next_audio(controller: &PcmController, source: &mut PcmSource) -> f32 {
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         loop {

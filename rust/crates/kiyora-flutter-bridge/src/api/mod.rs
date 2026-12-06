@@ -293,6 +293,39 @@ pub async fn playback(session_id: String) -> Result<Playback, BridgeError> {
         .await?
         .into())
 }
+#[derive(Debug, Clone)]
+pub struct AudioEffects {
+    pub crossfade_ms: u32,
+    pub normalization: bool,
+}
+impl From<vault_core::AudioEffects> for AudioEffects {
+    fn from(effects: vault_core::AudioEffects) -> Self {
+        Self {
+            crossfade_ms: effects.crossfade_ms,
+            normalization: effects.normalization,
+        }
+    }
+}
+pub async fn audio_effects(session_id: String) -> Result<AudioEffects, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .audio_effects(id(&session_id)?)
+        .await?
+        .into())
+}
+pub async fn set_audio_effects(
+    session_id: String,
+    crossfade_ms: u32,
+    normalization: bool,
+) -> Result<AudioEffects, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .set_audio_effects(id(&session_id)?, crossfade_ms, normalization)
+        .await?
+        .into())
+}
 pub async fn control(session_id: String, action: Transport) -> Result<Playback, BridgeError> {
     use vault_core::PlaybackAction as A;
     let action = match action {

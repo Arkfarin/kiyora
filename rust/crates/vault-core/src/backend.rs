@@ -30,6 +30,13 @@ pub struct AccountInfo {
     pub user_id: vault_domain::UserId,
     pub display_name: String,
 }
+/// Per-profile playback effects. These are device-local presentation settings,
+/// not shared vault state. Zero crossfade preserves sample-exact gapless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioEffects {
+    pub crossfade_ms: u32,
+    pub normalization: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ProjectionSnapshot {
@@ -897,6 +904,8 @@ impl Backend {
                 .take()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
             engine.set_volume(session.playback_volume)?;
+            let (crossfade_ms, normalization) = session.queue.audio_effects();
+            engine.set_audio_effects(crossfade_ms, normalization)?;
             let listening = engine
                 .take_listening()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -1313,6 +1322,45 @@ impl Backend {
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
         Ok(session.playback_volume)
+    }
+    pub async fn audio_effects(&self, session_id: Uuid) -> Result<AudioEffects, ApiError> {
+        let guard = self.session.lock().await;
+        let session = guard
+            .as_ref()
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(session, session_id)?;
+        let (crossfade_ms, normalization) = session.queue.audio_effects();
+        Ok(AudioEffects {
+            crossfade_ms,
+            normalization,
+        })
+    }
+
+    pub async fn set_audio_effects(
+        &self,
+        session_id: Uuid,
+        crossfade_ms: u32,
+        normalization: bool,
+    ) -> Result<AudioEffects, ApiError> {
+        if crossfade_ms > 5000 {
+            return Err(ApiError::new(ErrorCode::InvalidInput));
+        }
+        let mut guard = self.session.lock().await;
+        let session = guard
+            .as_mut()
+            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        check_session(session, session_id)?;
+        // Do not change durable preferences if runtime admission rejects the
+        // command. Dispatch to the current engine without reopening the device.
+        if let Some(engine) = &session.playback {
+            engine.set_audio_effects(crossfade_ms, normalization)?;
+        }
+        session.queue.set_audio_effects(crossfade_ms, normalization);
+        session.queue.checkpoint(&session.lease);
+        Ok(AudioEffects {
+            crossfade_ms,
+            normalization,
+        })
     }
     pub async fn control_playback(
         &self,

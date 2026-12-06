@@ -1,8 +1,8 @@
 use crate::{
     CacheLease, MediaError, PlaybackInput,
     pcm::{
-        BOUNDARY_ADOPTED, BOUNDARY_CANCELLED, BoundarySlot, BoundaryToken, PcmController,
-        PcmSequence, PcmSource,
+        AudioEffects, BOUNDARY_ADOPTED, BOUNDARY_CANCELLED, BoundarySlot, BoundaryToken,
+        MAX_CROSSFADE_MS, PcmController, PcmSequence, PcmSource,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -410,6 +410,138 @@ mod prepared_tests {
     }
 
     #[test]
+    fn chained_crossfade_reconciles_retained_occurrences_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let mut second = prepare_tone(&cache, root.path(), -8192);
+        let mut third = prepare_tone(&cache, root.path(), 16384);
+        // Repeated track IDs must not confuse occurrence ownership.
+        second.metadata.track_id = first.metadata.track_id;
+        third.metadata.track_id = first.metadata.track_id;
+        for candidate in [&first, &second, &third] {
+            wait_ready(candidate);
+        }
+        let first_id = Uuid::new_v4();
+        let mut slot = Some(Arc::new(BoundarySlot::default()));
+        let effects = Arc::new(AudioEffects::default());
+        effects.set(4, false);
+        let mut seq =
+            PcmSequence::with_effects(first.source, slot.as_ref().unwrap().clone(), effects);
+        let mut active = Some((first.metadata.track_id, first.controller, 10, first_id));
+        let mut retired = None;
+        let mut platform = None;
+        let mut reporter = ListeningReporter {
+            sender: Arc::new(std::sync::OnceLock::new()),
+            reported: None,
+        };
+        let arm = |candidate: PreparedPlayback, slot: &Arc<BoundarySlot>| {
+            let transition = GaplessTransition {
+                playback_id: Uuid::new_v4(),
+                token: BoundaryToken::new(),
+            };
+            let next_slot = Arc::new(BoundarySlot::default());
+            assert!(slot.attach(
+                candidate.source,
+                0,
+                transition.token.clone(),
+                next_slot.clone()
+            ));
+            ArmedPlayback {
+                transition,
+                metadata: candidate.metadata,
+                controller: candidate.controller,
+                slot: next_slot,
+            }
+        };
+        let next = arm(second, slot.as_ref().unwrap());
+        let second_transition = next.transition.clone();
+        let mut armed = Some(next);
+        // 480 frames, with a 192-frame overlap starting at frame 288.
+        for _ in 0..(288 * 2) {
+            assert_eq!(seq.next(), Some(0.25));
+        }
+        assert_eq!(seq.next(), Some(0.25));
+        assert!(second_transition.is_adopted());
+        assert!(!second_transition.token.switched.load(Ordering::Acquire));
+        assert!(
+            reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert_eq!(active.as_ref().unwrap().3, second_transition.playback_id());
+        assert_eq!(retired.as_ref().unwrap()._active.3, first_id);
+        assert_eq!(cache.clear_unpinned().unwrap(), 0);
+        // Stage a third occurrence while the first outgoing lease is retained.
+        let next = arm(third, slot.as_ref().unwrap());
+        let third_transition = next.transition.clone();
+        armed = Some(next);
+        for i in 1..192 * 2 {
+            let alpha = (i / 2) as f32 / 191.0;
+            assert_eq!(seq.next(), Some(0.25 * (1.0 - alpha) - 0.25 * alpha));
+        }
+        assert!(second_transition.token.switched.load(Ordering::Acquire));
+        assert!(!third_transition.is_adopted());
+        assert_eq!(retired.as_ref().unwrap()._active.1.listened_ms(), 10);
+        for _ in 0..96 * 2 {
+            assert_eq!(seq.next(), Some(-0.25));
+        }
+        assert_eq!(seq.next(), Some(-0.25));
+        assert!(third_transition.is_adopted());
+        assert!(!third_transition.token.switched.load(Ordering::Acquire));
+        // Reconciliation may first observe both completion and the new CAS
+        // together. Only the second outgoing occurrence may remain retained.
+        assert!(
+            reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert_eq!(active.as_ref().unwrap().3, third_transition.playback_id());
+        assert_eq!(
+            retired.as_ref().unwrap()._active.3,
+            second_transition.playback_id()
+        );
+        for i in 1..192 * 2 {
+            let alpha = (i / 2) as f32 / 191.0;
+            assert_eq!(seq.next(), Some(-0.25 * (1.0 - alpha) + 0.5 * alpha));
+        }
+        assert!(third_transition.token.switched.load(Ordering::Acquire));
+        assert_eq!(retired.as_ref().unwrap()._active.1.listened_ms(), 10);
+        assert!(
+            !reconcile_boundary(
+                &mut active,
+                &mut slot,
+                &mut armed,
+                &mut retired,
+                &mut reporter,
+                &mut platform,
+                false
+            )
+            .unwrap()
+        );
+        assert!(retired.is_none());
+        for _ in 0..288 * 2 {
+            assert_eq!(seq.next(), Some(0.5));
+        }
+        assert_eq!(seq.next(), None);
+        assert_eq!(active.as_ref().unwrap().1.listened_ms(), 10);
+    }
+
+    #[test]
     fn required_native_handoff_never_reacquires_focus_and_propagates_denial() {
         struct Native {
             calls: Arc<Mutex<Vec<&'static str>>>,
@@ -781,7 +913,21 @@ struct ArmedPlayback {
 struct RetiredPlayback {
     _active: ActivePlayback,
     _slot: Arc<BoundarySlot>,
+    already_reported: bool,
     transition: GaplessTransition,
+}
+
+fn finish_retired(retired: &mut Option<RetiredPlayback>, reporter: &mut ListeningReporter) {
+    if let Some(old) = retired.take() {
+        let (track, controller, duration, id) = &old._active;
+        if !old.already_reported {
+            let mut outgoing = ListeningReporter {
+                sender: reporter.sender.clone(),
+                reported: None,
+            };
+            outgoing.report(*track, *id, *duration, controller.listened_ms());
+        }
+    }
 }
 
 fn cancel_armed(armed: &Option<ArmedPlayback>) {
@@ -803,7 +949,7 @@ fn reconcile_boundary(
         .as_ref()
         .is_some_and(|old| old.transition.token.switched.load(Ordering::Acquire))
     {
-        *retired = None;
+        finish_retired(retired, reporter);
     }
     if armed
         .as_ref()
@@ -817,16 +963,26 @@ fn reconcile_boundary(
     {
         return Ok(false);
     }
+    // A subsequent overlap can be armed while the previous tail is still
+    // playing. Adoption of that successor implies the prior overlap has
+    // finished, but the first switched check above may have raced the mixer.
+    if let Some(old) = retired.as_ref() {
+        if !old.transition.token.switched.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        finish_retired(retired, reporter);
+    }
     let Some(next) = armed.take() else {
         return Ok(false);
     };
     if let (Some(old), Some(old_slot)) = (active.take(), slot.take()) {
-        reporter.report(old.0, old.3, old.2, old.1.listened_ms());
+        let already_reported = reporter.reported == Some(old.3);
         // Keep the previous ring and slot alive until the mixer has swapped
         // its references. Decoder destruction remains on the worker/reaper.
         *retired = Some(RetiredPlayback {
             _active: old,
             _slot: old_slot,
+            already_reported,
             transition: next.transition.clone(),
         });
     }
@@ -943,6 +1099,10 @@ enum Command {
     Stop,
     Seek(u64),
     Volume(f32),
+    AudioEffects {
+        crossfade_ms: u32,
+        normalization: bool,
+    },
     Artwork {
         track_id: Uuid,
         playback_id: Option<Uuid>,
@@ -1061,6 +1221,7 @@ impl PlaybackEngine {
                 let mut retired: Option<RetiredPlayback> = None;
                 let mut paused = false;
                 let mut volume = 1.0f32;
+                let effects = Arc::new(AudioEffects::default());
                 let mut reported_underruns = 0u64;
                 let mut native_state: Option<PlaybackState> = None;
                 let mut native_updated = std::time::Instant::now();
@@ -1098,6 +1259,9 @@ impl PlaybackEngine {
                         cancel_armed(&armed);
                     }
                     reconcile!();
+                    if matches!(&command, Ok(Command::Stop | Command::Seek(_) | Command::Shutdown)) {
+                        if let Some(old) = &retired { old._active.1.stop(); }
+                    }
                     match command {
                         Ok(Command::Play { playback_id, request }) => {
                             let prepared = match *request {
@@ -1117,6 +1281,7 @@ impl PlaybackEngine {
                                 }
                             };
                             let PreparedPlayback { metadata, controller, source } = prepared;
+                            controller.set_fade_reserve(effects.get().0);
                             let track = metadata.track_id;
                             let duration_ms = metadata.duration_ms;
                             if controller.failure().is_some() {
@@ -1160,7 +1325,7 @@ impl PlaybackEngine {
                             next.pause();
                             next.set_volume(volume);
                             let slot = Arc::new(BoundarySlot::default());
-                            next.append(PcmSequence::dynamic(source, slot.clone()));
+                            next.append(PcmSequence::with_effects(source, slot.clone(), effects.clone()));
                             // Keep the current decoder audible until the new
                             // decoder, output and native transport all succeed.
                             // Rejecting a replacement must not consume its
@@ -1168,6 +1333,7 @@ impl PlaybackEngine {
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }
+                            if let Some(old) = &retired { old._active.1.stop(); }
                             listening_reporter.finish(&mut active);
                             progress_tx.send_replace(None);
                             native_state = None;
@@ -1179,8 +1345,9 @@ impl PlaybackEngine {
                             paused = false;
                         }
                         Ok(Command::Arm(mut request)) => {
-                            if retired.as_ref().is_some_and(|old| old.transition.token.switched.load(Ordering::Acquire)) { retired = None; }
-                            if !gapless_supported || armed.is_some() || retired.is_some()
+                            if retired.as_ref().is_some_and(|old| old.transition.token.switched.load(Ordering::Acquire)) { finish_retired(&mut retired, &mut listening_reporter); }
+                            if !gapless_supported || armed.is_some()
+                                || retired.as_ref().is_some_and(|old| old.transition.playback_id != request.predecessor)
                                 || sink.as_ref().is_none_or(|sink| sink.empty())
                                 || request.transition.is_cancelled()
                             {
@@ -1196,6 +1363,7 @@ impl PlaybackEngine {
                                 request.transition.cancel();
                                 continue;
                             }
+                            controller.set_fade_reserve(effects.get().0);
                             let next_slot = Arc::new(BoundarySlot::default());
                             if slot.attach(source, request.seek_revision, request.transition.token.clone(), next_slot.clone()) {
                                 armed = Some(ArmedPlayback { transition: request.transition.clone(), metadata, controller, slot: next_slot });
@@ -1260,6 +1428,12 @@ impl PlaybackEngine {
                                 // Artwork failure never interrupts audio.
                                 let _ = native.artwork(track_id, &bytes);
                             }
+                        }
+                        Ok(Command::AudioEffects { crossfade_ms, normalization }) => {
+                            effects.set(crossfade_ms, normalization);
+                            let frames = effects.get().0;
+                            if let Some((_, controller, ..)) = &active { controller.set_fade_reserve(frames); }
+                            if let Some(next) = &armed { next.controller.set_fade_reserve(frames); }
                         }
                         Ok(Command::Volume(value)) => {
                             volume = value;
@@ -1404,6 +1578,7 @@ impl PlaybackEngine {
                     sink.stop();
                 }
                 listening_reporter.finish(&mut active);
+                finish_retired(&mut retired, &mut listening_reporter);
                 if let Some(native) = &mut platform {
                     native.stop();
                 }
@@ -1605,6 +1780,23 @@ impl PlaybackEngine {
             return Err(PlaybackError::Seek);
         }
         self.send(Command::Volume(volume.clamp(0.0, 1.0)))
+    }
+    /// Runtime controls. Zero/false preserves the unprocessed gapless path.
+    /// Up to five seconds of overlap when both PCM reserves are ready.
+    /// Late staging, short tracks or slow decoding may shorten/skip the fade.
+    /// The default logical producer reserve remains eight blocks.
+    pub fn set_audio_effects(
+        &self,
+        crossfade_ms: u32,
+        normalization: bool,
+    ) -> Result<(), PlaybackError> {
+        if crossfade_ms > MAX_CROSSFADE_MS {
+            return Err(PlaybackError::Seek);
+        }
+        self.send(Command::AudioEffects {
+            crossfade_ms,
+            normalization,
+        })
     }
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);

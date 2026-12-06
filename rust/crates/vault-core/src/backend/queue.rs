@@ -60,6 +60,8 @@ pub(super) struct Queue {
     revision: u64,
     repeat: RepeatMode,
     shuffle: bool,
+    crossfade_ms: u32,
+    normalization: bool,
     persistence: Option<QueuePersistence>,
     resume_token: Uuid,
     progress: PlaybackProgress,
@@ -286,9 +288,12 @@ impl Queue {
     }
 }
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 struct PlaybackPreferences {
     repeat: RepeatMode,
     shuffle: bool,
+    crossfade_ms: u32,
+    normalization: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct QueueCheckpoint {
@@ -530,6 +535,8 @@ impl Queue {
             preferences: PlaybackPreferences {
                 repeat: self.repeat,
                 shuffle: self.shuffle,
+                crossfade_ms: self.crossfade_ms,
+                normalization: self.normalization,
             },
         };
         if let Some(writer) = &self.persistence {
@@ -544,6 +551,13 @@ impl Queue {
 
     pub(super) fn volume(&self) -> f32 {
         self.progress.volume
+    }
+    pub(super) fn audio_effects(&self) -> (u32, bool) {
+        (self.crossfade_ms, self.normalization)
+    }
+    pub(super) fn set_audio_effects(&mut self, crossfade_ms: u32, normalization: bool) {
+        self.crossfade_ms = crossfade_ms;
+        self.normalization = normalization;
     }
     pub(super) fn set_volume(&mut self, volume: f32) {
         self.progress.volume = volume;
@@ -606,6 +620,8 @@ impl Queue {
             id: Uuid::new_v4(),
             repeat: preferences.repeat,
             shuffle: preferences.shuffle,
+            crossfade_ms: preferences.crossfade_ms.min(5000),
+            normalization: preferences.normalization,
             ..Self::default()
         };
         let path = lease.directory().join("playback-queue.v1.json");
@@ -622,6 +638,8 @@ impl Queue {
                     if let Some(preferences) = saved.preferences {
                         queue.repeat = preferences.repeat;
                         queue.shuffle = preferences.shuffle;
+                        queue.crossfade_ms = preferences.crossfade_ms.min(5000);
+                        queue.normalization = preferences.normalization;
                     }
                     queue.tracks = Arc::new(saved.tracks);
                     queue.order = Arc::new(saved.order);
@@ -2019,6 +2037,81 @@ mod tests {
         assert!(!valid_occurrence_ranks(&ranks));
     }
 
+    #[tokio::test]
+    async fn audio_effect_preferences_survive_restart_and_legacy_json_defaults_to_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::at(temp.path()).unwrap();
+        let profile = store.create("Audio effects".into()).unwrap();
+        let lease = store.acquire(profile.profile_id).unwrap();
+        let mut queue = Queue::load_preferences(&lease);
+        assert_eq!(queue.audio_effects(), (0, false));
+        queue.set_audio_effects(3500, true);
+        queue.checkpoint(&lease);
+        queue.finish_checkpoint().await.unwrap();
+        let mut reopened = Queue::load_preferences(&lease);
+        assert_eq!(reopened.audio_effects(), (3500, true));
+        reopened.finish_checkpoint().await.unwrap();
+
+        let legacy = serde_json::json!({
+            "repeat": serde_json::to_value(RepeatMode::Off).unwrap(),
+            "shuffle": true,
+        });
+        let old: PlaybackPreferences = serde_json::from_value(legacy).unwrap();
+        assert_eq!((old.crossfade_ms, old.normalization), (0, false));
+        assert!(old.shuffle);
+    }
+
+    #[tokio::test]
+    async fn audio_effect_controls_are_session_fenced_and_do_not_start_a_device() {
+        let (_temp, backend, session_id, _) = playback_fixture().await;
+        assert_eq!(
+            backend.audio_effects(session_id).await.unwrap(),
+            AudioEffects {
+                crossfade_ms: 0,
+                normalization: false,
+            }
+        );
+        assert_eq!(
+            backend
+                .set_audio_effects(session_id, 2000, true)
+                .await
+                .unwrap(),
+            AudioEffects {
+                crossfade_ms: 2000,
+                normalization: true,
+            }
+        );
+        assert_eq!(
+            backend
+                .audio_effects(session_id)
+                .await
+                .unwrap()
+                .crossfade_ms,
+            2000
+        );
+        assert_eq!(
+            backend
+                .set_audio_effects(session_id, 5001, true)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            backend
+                .audio_effects(Uuid::new_v4())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        assert!(matches!(
+            backend.playback_state(session_id).await.unwrap(),
+            vault_media::PlaybackState::Idle
+        ));
+        backend.shutdown().await.unwrap();
+    }
+
     #[test]
     fn seeded_shuffle_preserves_duplicate_occurrences_and_is_reproducible() {
         let original: Vec<_> = (0..100_000).map(|i| Uuid::from_u128(i % 31)).collect();
@@ -2963,6 +3056,8 @@ mod tests {
         PlaybackPreferences {
             repeat: RepeatMode::Queue,
             shuffle: true,
+            crossfade_ms: 0,
+            normalization: false,
         }
         .save(&lease)
         .unwrap();

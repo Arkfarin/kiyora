@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/vault.dart' as vault;
@@ -34,6 +35,11 @@ class SettingsView extends StatefulWidget {
 
 class _SettingsViewState extends State<SettingsView> {
   offline.Cache? _cache;
+  api.AudioEffects? _audioEffects;
+  String? _audioSession;
+  int _audioRequest = 0;
+  bool _audioLoading = false;
+  bool _audioSaving = false;
   String? _cacheSession;
   (String?, bool)? _observedCacheContext;
   bool _cacheLoading = false;
@@ -65,6 +71,7 @@ class _SettingsViewState extends State<SettingsView> {
   @override
   void dispose() {
     _cacheRequest++;
+    _audioRequest++;
     b.removeListener(_observeCacheContext);
     super.dispose();
   }
@@ -74,13 +81,90 @@ class _SettingsViewState extends State<SettingsView> {
     if (_observedCacheContext == contextKey) return;
     _observedCacheContext = contextKey;
     _cacheRequest++;
+    _audioRequest++;
     setState(() {
       _cache = null;
       _cacheSession = null;
       _cacheLoading = false;
+      _audioEffects = null;
+      _audioSession = null;
+      _audioLoading = false;
+      _audioSaving = false;
     });
     if (contextKey.$1 != null && contextKey.$2) {
       unawaited(_loadCache());
+      unawaited(_loadAudioEffects());
+    }
+  }
+
+  Future<void> _loadAudioEffects() async {
+    final session = b.session?.sessionId;
+    if (session == null || !b.hasLibrary) return;
+    final version = ++_audioRequest;
+    setState(() => _audioLoading = true);
+    try {
+      final effects = await api.audioEffects(sessionId: session);
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _audioRequest) {
+        setState(() {
+          _audioEffects = effects;
+          _audioSession = session;
+        });
+      }
+    } catch (_) {
+      // Audio settings remain optional when a platform's native runtime is
+      // unavailable. Do not block playback or other settings on this read.
+    } finally {
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _audioRequest) {
+        setState(() => _audioLoading = false);
+      }
+    }
+  }
+
+  Future<void> _setAudioEffects({int? crossfadeMs, bool? normalization}) async {
+    final session = b.session?.sessionId;
+    final current = _audioEffects;
+    if (!mounted ||
+        session == null ||
+        _audioSession != session ||
+        current == null ||
+        _audioSaving ||
+        b.switchingProfile)
+      return;
+    final targetFade = crossfadeMs ?? current.crossfadeMs;
+    final targetNormalization = normalization ?? current.normalization;
+    if (targetFade == current.crossfadeMs &&
+        targetNormalization == current.normalization)
+      return;
+    final version = ++_audioRequest;
+    setState(() => _audioSaving = true);
+    try {
+      final updated = await api.setAudioEffects(
+        sessionId: session,
+        crossfadeMs: targetFade,
+        normalization: targetNormalization,
+      );
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _audioRequest) {
+        setState(() => _audioEffects = updated);
+      }
+    } catch (error) {
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _audioRequest) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(userErrorMessage(error))));
+      }
+    } finally {
+      if (mounted &&
+          b.session?.sessionId == session &&
+          version == _audioRequest) {
+        setState(() => _audioSaving = false);
+      }
     }
   }
 
@@ -300,6 +384,58 @@ class _SettingsViewState extends State<SettingsView> {
               onChanged: (value) {
                 if (value != null) widget.onThemeChanged(value);
               },
+            ),
+            const SizedBox(height: 28),
+            _title('Воспроизведение'),
+            DropdownButtonFormField<int>(
+              key: ValueKey((b.session?.sessionId, _audioEffects?.crossfadeMs)),
+              initialValue: _audioSession == b.session?.sessionId
+                  ? _audioEffects?.crossfadeMs
+                  : null,
+              decoration: const InputDecoration(
+                labelText: 'Crossfade между треками',
+              ),
+              items: const [
+                DropdownMenuItem(value: 0, child: Text('Выключен (Gapless)')),
+                DropdownMenuItem(value: 500, child: Text('0,5 секунды')),
+                DropdownMenuItem(value: 1000, child: Text('1 секунда')),
+                DropdownMenuItem(value: 2000, child: Text('2 секунды')),
+                DropdownMenuItem(value: 3000, child: Text('3 секунды')),
+                DropdownMenuItem(value: 5000, child: Text('5 секунд')),
+              ],
+              onChanged:
+                  _audioSaving ||
+                      _audioLoading ||
+                      _audioEffects == null ||
+                      b.switchingProfile
+                  ? null
+                  : (value) {
+                      if (value != null)
+                        unawaited(_setAudioEffects(crossfadeMs: value));
+                    },
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Нормализация громкости'),
+              subtitle: const Text(
+                'Мягкое выравнивание уровня между композициями',
+              ),
+              value: _audioEffects?.normalization ?? false,
+              onChanged:
+                  _audioSaving ||
+                      _audioLoading ||
+                      _audioEffects == null ||
+                      b.switchingProfile
+                  ? null
+                  : (value) =>
+                        unawaited(_setAudioEffects(normalization: value)),
+            ),
+            Text(
+              _audioLoading
+                  ? 'Загрузка аудионастроек…'
+                  : 'Crossfade работает, когда следующий трек подготовлен. '
+                        'Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
+              style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 28),
             _title('Хранилище и загрузки'),
