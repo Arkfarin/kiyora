@@ -301,6 +301,18 @@ fn downloaded_filter_and_sort_apply_before_pagination() {
             .collect::<Vec<_>>()
     };
     assert_eq!(list(None, None, TrackSort::Existing, 0, 5), ids);
+    assert_eq!(
+        list(Some("alp"), Some(&keys), TrackSort::Title, 0, 5),
+        [ids[1], ids[2], ids[3]]
+    );
+    assert_eq!(
+        db.library(Some("zu"), 0, 5)
+            .unwrap()
+            .into_iter()
+            .map(|track| track.track_id)
+            .collect::<Vec<_>>(),
+        [ids[0], ids[1]]
+    );
     assert_eq!(list(None, Some(&keys), TrackSort::Existing, 0, 1), [ids[1]]);
     assert_eq!(list(None, Some(&keys), TrackSort::Existing, 1, 1), [ids[2]]);
     assert_eq!(list(None, Some(&keys), TrackSort::Existing, 2, 1), [ids[3]]);
@@ -461,8 +473,9 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
     assert_eq!(detail.items[2].position, 2);
     assert_eq!(detail.items[2].move_up_after, Some(a));
     assert_eq!(detail.items[2].next_entry_id, None);
+    assert_eq!(db.playlists(Some("Play"), 0, 5).unwrap().len(), 1);
     let filtered = db
-        .playlist_search(playlist, "Singer", 1, 1)
+        .playlist_search(playlist, "Sing", 1, 1)
         .unwrap()
         .unwrap();
     assert_eq!(filtered.total, 3); // Duplicate occurrences are not collapsed.

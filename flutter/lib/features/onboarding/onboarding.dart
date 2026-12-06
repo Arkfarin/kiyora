@@ -267,12 +267,12 @@ class _OnboardingState extends State<Onboarding> {
           const Text('Проверяем ваш аккаунт Telegram')
         else if (noneFound)
           const Text('Создать новое хранилище для вашей музыки?')
-        else if (incomplete)
-          const Text(
-            'Не удалось проверить все хранилища. Повторите поиск или запустите расширенный поиск.',
-          )
         else if (found)
           const Text('Выберите хранилище, которое хотите подключить.')
+        else if (incomplete)
+          const Text(
+            'Поиск завершён не полностью. Попробуйте расширенный поиск.',
+          )
         else
           const Text('Продолжим с того места, где остановились.'),
         const SizedBox(height: 24),
@@ -290,8 +290,6 @@ class _OnboardingState extends State<Onboarding> {
                   }),
             child: const Text('Продолжить создание хранилища'),
           ),
-        if (pending && b.details?.creation == null)
-          const LinearProgressIndicator(),
         if (found && b.details?.creation == null)
           for (final candidate in _candidates!)
             Padding(
@@ -339,11 +337,11 @@ class _OnboardingState extends State<Onboarding> {
             child: const Text('Повторить поиск'),
           ),
         ],
-        if (b.details?.creation == null && incomplete) ...[
+        if (b.details?.creation == null && !pending && (incomplete || found)) ...[
           const SizedBox(height: 12),
           OutlinedButton(
             onPressed: b.busy ? null : () => _discover(extended: true),
-            child: const Text('Расширенный поиск'),
+            child: Text(found ? 'Найти другие хранилища' : 'Расширенный поиск'),
           ),
           if (_candidates?.isEmpty == true) ...[
             const SizedBox(height: 12),

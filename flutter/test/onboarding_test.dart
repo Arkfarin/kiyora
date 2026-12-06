@@ -214,6 +214,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Renamed Vault'), findsOneWidget);
       expect(find.text('Подключить хранилище'), findsOneWidget);
+      expect(find.text('Выберите хранилище, которое хотите подключить.'), findsOneWidget);
+      expect(find.textContaining('Поиск завершён не полностью'), findsNothing);
       expect(find.text('Или создать новое'), findsNothing);
       native.discoveryResult = const vault.DiscoveryResult(
         candidates: [
@@ -221,8 +223,8 @@ void main() {
         ],
         complete: true,
       );
-      await tester.ensureVisible(find.text('Расширенный поиск'));
-      await tester.tap(find.text('Расширенный поиск'));
+      await tester.ensureVisible(find.text('Найти другие хранилища'));
+      await tester.tap(find.text('Найти другие хранилища'));
       await tester.pumpAndSettle();
       expect(native.discoveryScopes, [false, false, true]);
       expect(find.text('Или создать новое'), findsOneWidget);

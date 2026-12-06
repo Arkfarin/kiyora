@@ -528,7 +528,7 @@ impl Database {
         limit: u32,
     ) -> Result<Vec<Track>, DbError> {
         let query = query.map(str::trim).filter(|s| !s.is_empty());
-        let literal = query.map(|q| format!("\"{}\"", q.replace('"', "\"\"")));
+        let literal = query.map(fts_prefix_query);
         let cached = cached_keys.map(serde_json::to_string).transpose()?;
         let source = if query.is_some() {
             "tracks t JOIN track_fts f ON f.vault_id=t.vault_id AND f.track_id=t.track_id"
@@ -617,7 +617,7 @@ impl Database {
         let limit = limit.clamp(1, 500);
         let mut rows = if let Some(q) = query {
             // Treat UI search as literal text, never as executable FTS query syntax.
-            let literal = format!("\"{}\"", q.replace('"', "\"\""));
+            let literal = fts_prefix_query(q);
             stmt.query(params![vault, limit, offset, literal])?
         } else {
             stmt.query(params![vault, limit, offset])?
@@ -784,4 +784,10 @@ pub struct Command {
     #[schemars(with = "Option<String>")]
     pub server_message_id: Option<MessageId>,
     pub outcome: Option<Outcome>,
+}
+
+/// Quoted FTS5 phrase with a prefix match on its final token. The star must
+/// be outside the quotes; user-provided operators remain literal text.
+pub(crate) fn fts_prefix_query(query: &str) -> String {
+    format!("\"{}\"*", query.replace('"', "\"\""))
 }

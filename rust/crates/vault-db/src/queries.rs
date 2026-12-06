@@ -225,7 +225,7 @@ impl Database {
         let filter = if query.is_empty() {
             ""
         } else {
-            values.push(Value::Text(format!("\"{}\"", query.replace('"', "\"\""))));
+            values.push(Value::Text(crate::fts_prefix_query(query)));
             " AND ordered.track_id IN (SELECT track_id FROM track_fts WHERE vault_id=?1 AND track_fts MATCH ?3)"
         };
         let count_sql = format!(
