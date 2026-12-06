@@ -1,12 +1,12 @@
-use crate::{CacheLease, CacheManager, DOWNLOAD_CHUNK_BYTES, MAX_IMPORT_BYTES, MediaError};
+use crate::{
+    CacheLease, CacheManager, DOWNLOAD_CHUNK_BYTES, MAX_IMPORT_BYTES, MediaError,
+    STREAM_CHUNK_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::io::{self, SeekFrom};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use vault_telegram::{RemoteFile, Telegram};
-
-const RANGE_BYTES: i64 = DOWNLOAD_CHUNK_BYTES as i64;
-const MAX_RETRIES: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -39,19 +39,10 @@ pub async fn download_to_cache<T: Telegram>(
     if cancel.is_cancelled() {
         return Err(vault_telegram::TelegramError::Cancelled.into());
     }
-    // Automatic cache fills use playback-sized ranges. TDLib serializes
-    // requests for the same file, so shorter ranges leave more opportunities
-    // for the decoder to acquire the file gate between background requests.
-    let range_bytes = if options.pinned {
-        RANGE_BYTES
-    } else {
-        crate::STREAM_CHUNK_BYTES as i64
-    };
-    let ranges = if options.pinned {
-        None
-    } else {
-        Some(cache.shared_ranges(&options.cache_key, file)?)
-    };
+    // Manual and automatic downloads must use the same aligned ranges as
+    // playback. Otherwise pinning a playing track bypasses the shared cache
+    // and holds TDLib's per-file gate for a larger, redundant request.
+    let ranges = cache.shared_ranges(&options.cache_key, file)?;
     let total = u64::try_from(file.size).map_err(|_| MediaError::Range)?;
     let partial = {
         let cache = cache.clone();
@@ -89,100 +80,29 @@ pub async fn download_to_cache<T: Telegram>(
         .open(staged_path)
         .await?;
     output.seek(SeekFrom::Start(resumed)).await?;
-    let mut offset = i64::try_from(resumed).map_err(|_| MediaError::Range)?;
+    let mut offset = resumed;
     progress(resumed, total);
-    while offset < file.size {
+    while offset < total {
         if cancel.is_cancelled() {
             return Err(MediaError::Telegram(
                 vault_telegram::TelegramError::Cancelled,
             ));
         }
-        let limit = (file.size - offset).min(range_bytes);
-        if let Some(ranges) = &ranges {
-            let bytes = ranges
-                .fetch(telegram, file, offset as u64, limit as usize, cancel)
-                .await?;
-            hasher.update(&bytes);
-            output.write_all(&bytes).await?;
-            offset = offset.checked_add(limit).ok_or(MediaError::Range)?;
-            output.sync_data().await?;
-            progress(u64::try_from(offset).map_err(|_| MediaError::Range)?, total);
-            tokio::task::yield_now().await;
-            continue;
-        }
-        let mut last_error = None;
-        let range = {
-            let mut downloaded = None;
-            for attempt in 0..MAX_RETRIES {
-                match telegram.download(file.clone(), offset, limit, cancel).await {
-                    Ok(value) => {
-                        downloaded = Some(value);
-                        break;
-                    }
-                    Err(error) => {
-                        let delay = match &error {
-                            vault_telegram::TelegramError::RateLimited {
-                                retry_after_seconds,
-                            } => std::time::Duration::from_secs(*retry_after_seconds),
-                            vault_telegram::TelegramError::Timeout
-                            | vault_telegram::TelegramError::Backpressure
-                            | vault_telegram::TelegramError::Request {
-                                code: 408 | 500..=599,
-                            } => std::time::Duration::from_millis(150 * (attempt as u64 + 1)),
-                            _ => return Err(MediaError::Telegram(error)),
-                        };
-                        last_error = Some(error);
-                        if attempt + 1 < MAX_RETRIES {
-                            tokio::select! {
-                                _ = cancel.cancelled() => return Err(MediaError::Telegram(vault_telegram::TelegramError::Cancelled)),
-                                _ = tokio::time::sleep(delay) => {}
-                            }
-                        }
-                    }
-                }
-            }
-            downloaded.ok_or_else(|| {
-                MediaError::Telegram(last_error.unwrap_or(vault_telegram::TelegramError::Timeout))
-            })?
-        };
-        let _lease = range.storage_lease;
-        if range.file_offset < 0
-            || range.file_offset > offset
-            || range.offset != offset
-            || range.available < limit
-        {
-            return Err(MediaError::Range);
-        }
-        let path_metadata = tokio::fs::symlink_metadata(&range.path).await?;
-        if !path_metadata.is_file() || path_metadata.file_type().is_symlink() {
-            return Err(MediaError::Range);
-        }
-        let local_end =
-            u64::try_from(offset - range.file_offset + limit).map_err(|_| MediaError::Range)?;
-        if path_metadata.len() < local_end {
-            return Err(MediaError::Range);
-        }
-        let mut input = tokio::fs::File::open(&range.path).await?;
-        input
-            .seek(SeekFrom::Start(
-                u64::try_from(offset - range.file_offset).map_err(|_| MediaError::Range)?,
-            ))
+        let limit = (total - offset).min(STREAM_CHUNK_BYTES as u64);
+        let bytes = ranges
+            .fetch(telegram, file, offset, limit as usize, cancel)
             .await?;
-        let mut remaining = usize::try_from(limit).map_err(|_| MediaError::Range)?;
-        let mut buffer = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let read_cap = remaining.min(buffer.len());
-            let read = input.read(&mut buffer[..read_cap]).await?;
-            if read == 0 {
-                return Err(MediaError::Range);
-            }
-            hasher.update(&buffer[..read]);
-            output.write_all(&buffer[..read]).await?;
-            remaining -= read;
-        }
+        hasher.update(&bytes);
+        output.write_all(&bytes).await?;
         offset = offset.checked_add(limit).ok_or(MediaError::Range)?;
-        output.sync_data().await?;
-        progress(u64::try_from(offset).map_err(|_| MediaError::Range)?, total);
+        // Keep the existing persistent-download fsync cadence and durable
+        // resume boundary; splitting network requests must not quadruple
+        // synchronous disk writes for pinned downloads.
+        if !options.pinned || offset % DOWNLOAD_CHUNK_BYTES == 0 || offset == total {
+            output.sync_data().await?;
+            progress(offset, total);
+        }
+        tokio::task::yield_now().await;
     }
     output.flush().await?;
     output.sync_all().await?;

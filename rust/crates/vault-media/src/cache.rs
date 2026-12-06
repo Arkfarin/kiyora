@@ -441,6 +441,14 @@ impl CacheManager {
         if owns_partial && lock.partial_leases.get(&partial_name) != Some(&size) {
             return Err(MediaError::Range);
         }
+        // A replacement/repair must not revoke the user's explicit offline
+        // pin. Only pin(key, false) or removal may do that.
+        let pinned = pinned
+            || lock
+                .index
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.pinned);
         if let Some(old) = lock.index.entries.get(&key).cloned() {
             let old_path = cache_path(&lock.root, old.file_id);
             if old.sha256 == expected_sha256
@@ -455,7 +463,10 @@ impl CacheManager {
                 entry.last_access_unix = now();
                 entry.pinned |= pinned;
                 let result = entry.clone();
-                persist(&lock)?;
+                if let Err(error) = persist(&lock) {
+                    lock.index.entries.insert(key.clone(), old);
+                    return Err(error);
+                }
                 cleanup_partial_files(&lock.root, &result.key)?;
                 lock.leases
                     .entry(result.file_id)

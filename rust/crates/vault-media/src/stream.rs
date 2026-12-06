@@ -184,10 +184,28 @@ impl RemoteReader {
         let cancel = self.source.lifetime.child_token();
         let limit = (self.source.size - offset).min(STREAM_CHUNK_BYTES as u64) as usize;
         let future = (self.source.fetch)(offset, limit, cancel.clone());
+        let reader_cancel = self.cancel.clone();
+        let request_cancel = cancel.clone();
+        // A reader can be cancelled while it is paused and not calling fill.
+        // Release its speculative request without waiting for another read or
+        // for the reader to be dropped. Keep polling the fetch so TDLib can
+        // finish its cancellation handshake and release its per-file gate.
+        let task = self.source.runtime.spawn(async move {
+            tokio::pin!(future);
+            tokio::select! {
+                biased;
+                _ = reader_cancel.cancelled() => {
+                    request_cancel.cancel();
+                    let _ = future.await;
+                    Err(TelegramError::Cancelled.into())
+                }
+                result = &mut future => result,
+            }
+        });
         Prefetch {
             offset,
             cancel,
-            task: self.source.runtime.spawn(future),
+            task,
         }
     }
     fn fill(&mut self) -> io::Result<()> {
@@ -390,6 +408,55 @@ async fn fetch_range<T: Telegram>(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn cancelling_idle_reader_releases_prefetch_without_another_read() {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let (cancelled, mut cancellations) = tokio::sync::mpsc::unbounded_channel();
+        let source = RemoteStream {
+            size: (STREAM_CHUNK_BYTES * 2) as u64,
+            runtime: tokio::runtime::Handle::current(),
+            lifetime: CancellationToken::new(),
+            fetch: Arc::new(move |offset, limit, cancel| {
+                let started = started.clone();
+                let cancelled = cancelled.clone();
+                Box::pin(async move {
+                    if offset == 0 {
+                        return Ok(vec![1; limit]);
+                    }
+                    started.send(offset).unwrap();
+                    cancel.cancelled().await;
+                    cancelled.send(offset).unwrap();
+                    Err(TelegramError::Cancelled.into())
+                })
+            }),
+        };
+        let cancel = CancellationToken::new();
+        let mut reader = source.reader(cancel.clone());
+        let reader = tokio::task::spawn_blocking(move || {
+            reader.read_exact(&mut [0]).unwrap();
+            reader
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), starts.recv())
+                .await
+                .unwrap(),
+            Some(STREAM_CHUNK_BYTES as u64)
+        );
+        cancel.cancel();
+        // Keep the reader alive and idle until the transport acknowledges
+        // cancellation, as happens when playback is paused.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), cancellations.recv())
+                .await
+                .unwrap(),
+            Some(STREAM_CHUNK_BYTES as u64)
+        );
+        drop(reader);
+        assert!(!source.lifetime.is_cancelled());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn dropping_prepared_track_cancels_inflight_remote_probe() {
