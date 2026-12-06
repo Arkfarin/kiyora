@@ -1,5 +1,39 @@
 use super::*;
 
+/// Deduplicate only the membership request, never the occurrence list.
+fn unique_track_ids(tracks: &[Uuid]) -> Vec<Uuid> {
+    let mut seen = std::collections::HashSet::new();
+    tracks
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect()
+}
+
+/// Seeded Fisher–Yates over paired occurrence ranks and IDs. One random
+/// seed per shuffle, rather than one OS-generated UUID per occurrence.
+fn shuffle_occurrences(tracks: &mut [Uuid], ranks: &mut [usize], mut seed: u64) {
+    debug_assert_eq!(tracks.len(), ranks.len());
+    for i in (1..tracks.len()).rev() {
+        let bound = (i + 1) as u64;
+        // Rejection avoids modulo bias. SplitMix64 is sufficient for a
+        // playback permutation; it is not used for security or identity.
+        let threshold = bound.wrapping_neg() % bound;
+        let j = loop {
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+            z ^= z >> 31;
+            if z >= threshold {
+                break (z % bound) as usize;
+            }
+        };
+        tracks.swap(i, j);
+        ranks.swap(i, j);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Queue {
     id: Uuid,
@@ -692,7 +726,7 @@ impl Backend {
             .into_iter()
             .map(|entry| entry.track_id)
             .collect::<Vec<_>>();
-        let existing = reader.existing_track_ids(tracks.clone()).await?;
+        let existing = reader.existing_track_ids(unique_track_ids(&tracks)).await?;
         tracks.retain(|track| existing.contains(track));
         self.queue_context_ids(session_id, tracks, selected, autoplay, expected)
             .await
@@ -765,12 +799,14 @@ impl Backend {
         {
             return Err(ApiError::new(ErrorCode::InvalidInput));
         }
+        let unique = unique_track_ids(&tracks);
+        let unique_count = unique.len();
         let existing = self
             .local_reader(session_id)
             .await?
-            .existing_track_ids(tracks.clone())
+            .existing_track_ids(unique)
             .await?;
-        if tracks.iter().any(|id| !existing.contains(id)) {
+        if existing.len() != unique_count {
             return Err(ApiError::new(ErrorCode::InvalidInput));
         }
         let (info, context, pending) = {
@@ -1362,19 +1398,26 @@ impl Queue {
             QueueAction::Shuffle { enabled } => {
                 let start = self.position.map_or(0, |p| p + 1);
                 if enabled != self.shuffle {
-                    let mut tail: Vec<_> = Arc::make_mut(&mut self.tracks)
-                        .drain(start..)
-                        .zip(Arc::make_mut(&mut self.order).drain(start..))
-                        .map(|(id, rank)| (Uuid::new_v4(), rank, id))
-                        .collect();
                     if enabled {
-                        tail.sort_unstable_by_key(|(random, _, _)| *random);
+                        let seed = Uuid::new_v4().as_u128() as u64;
+                        shuffle_occurrences(
+                            &mut Arc::make_mut(&mut self.tracks)[start..],
+                            &mut Arc::make_mut(&mut self.order)[start..],
+                            seed,
+                        );
                     } else {
-                        tail.sort_unstable_by_key(|(_, rank, _)| *rank);
-                    }
-                    for (_, rank, id) in tail {
-                        Arc::make_mut(&mut self.tracks).push(id);
-                        Arc::make_mut(&mut self.order).push(rank);
+                        let tracks = Arc::make_mut(&mut self.tracks);
+                        let order = Arc::make_mut(&mut self.order);
+                        let mut tail: Vec<_> = order[start..]
+                            .iter()
+                            .copied()
+                            .zip(tracks[start..].iter().copied())
+                            .collect();
+                        tail.sort_unstable_by_key(|(rank, _)| *rank);
+                        for (index, (rank, id)) in tail.into_iter().enumerate() {
+                            order[start + index] = rank;
+                            tracks[start + index] = id;
+                        }
                     }
                 }
                 self.shuffle = enabled;
@@ -1396,12 +1439,14 @@ impl Backend {
             if track_ids.len() > 100_000 {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
+            let unique = unique_track_ids(track_ids);
+            let unique_count = unique.len();
             let existing = self
                 .local_reader(session_id)
                 .await?
-                .existing_track_ids(track_ids.clone())
+                .existing_track_ids(unique)
                 .await?;
-            if track_ids.iter().any(|id| !existing.contains(id)) {
+            if existing.len() != unique_count {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
             }
         }
@@ -1718,6 +1763,138 @@ mod tests {
         let start = std::time::Instant::now();
         backend.shutdown().await.unwrap();
         eprintln!("100k queue shutdown: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn seeded_shuffle_preserves_duplicate_occurrences_and_is_reproducible() {
+        let original: Vec<_> = (0..100_000).map(|i| Uuid::from_u128(i % 31)).collect();
+        let mut tracks = original.clone();
+        let mut ranks: Vec<_> = (0..tracks.len()).collect();
+        let mut second = tracks.clone();
+        let mut second_ranks = ranks.clone();
+        shuffle_occurrences(&mut tracks[17..], &mut ranks[17..], 42);
+        shuffle_occurrences(&mut second[17..], &mut second_ranks[17..], 42);
+        assert_eq!(tracks, second);
+        assert_eq!(ranks, second_ranks);
+        assert!(ranks[..17].iter().copied().eq(0..17));
+        assert!(
+            tracks
+                .iter()
+                .zip(&ranks)
+                .all(|(id, rank)| *id == original[*rank])
+        );
+        assert_ne!(ranks[17], 17);
+        ranks.sort_unstable();
+        assert!(ranks.into_iter().eq(0..original.len()));
+        assert_eq!(unique_track_ids(&original).len(), 31);
+    }
+
+    #[tokio::test]
+    async fn dedup_membership_preserves_occurrences_and_rejects_missing_ids() {
+        let (_temp, backend, session_id, tracks) = playback_fixture_with_count(2).await;
+        let (a, b) = (tracks[0], tracks[1]);
+        let missing = Uuid::new_v4();
+        let initial = backend
+            .set_queue(session_id, vec![a, a, b], 0, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .set_queue(session_id, vec![a, a, missing, missing], 0, false)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        assert_eq!(
+            backend
+                .edit_queue(
+                    session_id,
+                    initial.queue_id,
+                    initial.revision,
+                    QueueAction::Append {
+                        track_ids: vec![b, missing, missing],
+                        next: false
+                    }
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidInput
+        );
+        let appended = backend
+            .edit_queue(
+                session_id,
+                initial.queue_id,
+                initial.revision,
+                QueueAction::Append {
+                    track_ids: vec![a, b, b],
+                    next: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(appended.total, 6);
+        assert_eq!(appended.revision, initial.revision + 1);
+        let (next, _) = backend
+            .reserve_advance_queue(session_id, true, None, None)
+            .await
+            .unwrap();
+        assert_eq!((next.position, next.current_track_id), (Some(1), Some(a)));
+        let (next, _) = backend
+            .reserve_advance_queue(session_id, true, None, None)
+            .await
+            .unwrap();
+        assert_eq!((next.position, next.current_track_id), (Some(2), Some(b)));
+        let (previous, _) = backend
+            .reserve_advance_queue(session_id, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (previous.position, previous.current_track_id),
+            (Some(1), Some(a))
+        );
+        {
+            let guard = backend.session.lock().await;
+            let queue = &guard.as_ref().unwrap().queue;
+            assert_eq!(queue.tracks.as_slice(), &[a, a, b, a, b, b]);
+            assert!(queue.order.iter().copied().eq(0..6));
+        }
+        backend.shutdown().await.unwrap();
+    }
+
+    #[test]
+    #[ignore = "manual 100k shuffle comparison"]
+    fn benchmark_large_queue_shuffle() {
+        let original: Vec<_> = (0..100_000).map(|i| Uuid::from_u128(i % 31)).collect();
+        for _ in 0..3 {
+            let mut tracks = original.clone();
+            let mut ranks: Vec<_> = (0..tracks.len()).collect();
+            let start = std::time::Instant::now();
+            let mut tail: Vec<_> = tracks
+                .drain(..)
+                .zip(ranks.drain(..))
+                .map(|(id, rank)| (Uuid::new_v4(), rank, id))
+                .collect();
+            tail.sort_unstable_by_key(|(random, _, _)| *random);
+            for (_, rank, id) in tail {
+                tracks.push(id);
+                ranks.push(rank);
+            }
+            let old = start.elapsed();
+            let mut tracks = original.clone();
+            let mut ranks: Vec<_> = (0..tracks.len()).collect();
+            let start = std::time::Instant::now();
+            shuffle_occurrences(&mut tracks, &mut ranks, 42);
+            let new = start.elapsed();
+            assert!(
+                tracks
+                    .iter()
+                    .zip(&ranks)
+                    .all(|(id, rank)| *id == original[*rank])
+            );
+            eprintln!("100k shuffle old: {old:?}; new: {new:?}");
+        }
     }
 
     #[tokio::test]
