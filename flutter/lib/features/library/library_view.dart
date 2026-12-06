@@ -529,33 +529,23 @@ class _LibraryViewState extends State<LibraryView> {
                     ),
                   if (!_detail) ...[
                     SizedBox(height: widget.externalSearch ? 0 : 16),
-                    if (widget.mobile)
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 4,
+                    // Filters always occupy one row. Wrapping them into two
+                    // or three lines made the track list jump on mobile each
+                    // time the sort menu appeared or a filter changed.
+                    SingleChildScrollView(
+                      key: const PageStorageKey('library-filters'),
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
                         children: [
-                          _filterChip(LibraryFilter.tracks),
-                          _filterChip(LibraryFilter.playlists),
+                          for (final filter in LibraryFilter.values)
+                            Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: _filterChip(filter),
+                            ),
                           if (_trackFilter) _sortMenu(),
-                          _filterChip(LibraryFilter.albums),
-                          _filterChip(LibraryFilter.artists),
-                          _filterChip(LibraryFilter.downloaded),
                         ],
-                      )
-                    else
-                      SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            for (final filter in LibraryFilter.values)
-                              Padding(
-                                padding: const EdgeInsets.only(right: 8),
-                                child: _filterChip(filter),
-                              ),
-                            if (_trackFilter) _sortMenu(),
-                          ],
-                        ),
                       ),
+                    ),
                   ],
                   if (_page.loading)
                     const Padding(

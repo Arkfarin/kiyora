@@ -117,11 +117,20 @@ void main() {
       await tester.pumpWidget(app());
       await tester.pumpAndSettle();
       expect(native.requests, isEmpty); // Existing order keeps legacy endpoint.
-      await tester.tap(find.widgetWithText(ChoiceChip, 'Скачанные'));
+      // Narrow Android screens keep filter controls on one horizontal row.
+      final tracksChip = find.widgetWithText(ChoiceChip, 'Композиции');
+      final downloadsChip = find.widgetWithText(ChoiceChip, 'Скачанные');
+      expect(
+        tester.getTopLeft(tracksChip).dy,
+        tester.getTopLeft(downloadsChip).dy,
+      );
+      await tester.ensureVisible(downloadsChip);
+      await tester.tap(downloadsChip);
       await tester.pumpAndSettle();
       expect(native.requests.last, ('', true, api.TrackSort.existing, 0, 80));
       expect(find.text('Song 83'), findsOneWidget);
       expect(find.text('Song 84'), findsNothing);
+      await tester.ensureVisible(find.byTooltip('Сортировка'));
       await tester.tap(find.byTooltip('Сортировка'));
       await tester.pumpAndSettle();
       await tester.tap(
