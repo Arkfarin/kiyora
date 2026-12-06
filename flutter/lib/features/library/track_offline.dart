@@ -10,12 +10,13 @@ import '../../core/state/backend_controller.dart';
 
 // Rust owns the actual downloads. Remember only their IDs so another opening
 // of the same track's dialog can attach to the active job.
-typedef _JobKey = (String, String, String);
+typedef _JobKey = (api.Session, String, String);
 
 class _Job {
   _Job(this.id);
   final String id;
   Future<offline.Download>? starting;
+  bool cancelRequested = false;
 }
 
 final _activeJobs = Expando<Map<_JobKey, _Job>>();
@@ -25,13 +26,13 @@ Future<void> showTrackOffline(
   BackendController backend,
   api.Track track,
 ) async {
-  final session = backend.session?.sessionId;
-  if (session == null) return;
+  final session = backend.session;
+  if (session == null || backend.switchingProfile) return;
   final jobs = _activeJobs[backend] ??= {};
   jobs.removeWhere((key, _) => key.$1 != session);
   Widget panel() => _TrackOfflinePanel(
     backend: backend,
-    sessionId: session,
+    session: session,
     track: track,
     jobs: jobs,
   );
@@ -54,13 +55,13 @@ Future<void> showTrackOffline(
 class _TrackOfflinePanel extends StatefulWidget {
   const _TrackOfflinePanel({
     required this.backend,
-    required this.sessionId,
+    required this.session,
     required this.track,
     required this.jobs,
   });
 
   final BackendController backend;
-  final String sessionId;
+  final api.Session session;
   final api.Track track;
   final Map<_JobKey, _Job> jobs;
 
@@ -72,17 +73,22 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   String? _source;
   offline.Download? _status;
   Object? _error;
+  String? _notice;
   bool _busy = true;
   bool _sessionChanged = false;
-  bool _cancelRequested = false;
   int _version = 0;
   Timer? _poll;
 
   bool get _valid =>
-      mounted &&
-      !_sessionChanged &&
-      widget.backend.session?.sessionId == widget.sessionId;
-  _JobKey get _key => (widget.sessionId, widget.track.id, _source!);
+      mounted && !_sessionChanged && widget.backend.session == widget.session;
+  _JobKey get _key => (widget.session, widget.track.id, _source!);
+  _Job? get _displayedJob {
+    if (_source == null) return null;
+    final job = widget.jobs[_key];
+    return job?.id == _status?.id ? job : null;
+  }
+
+  bool get _cancelRequested => _displayedJob?.cancelRequested ?? false;
   static bool _isActive(offline.Availability? state) =>
       state == offline.Availability.queued ||
       state == offline.Availability.downloading;
@@ -96,8 +102,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   }
 
   void _sessionChangedListener() {
-    if (_sessionChanged ||
-        widget.backend.session?.sessionId == widget.sessionId) {
+    if (_sessionChanged || widget.backend.session == widget.session) {
       return;
     }
     _poll?.cancel();
@@ -114,11 +119,15 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
 
   // Separate operations from BackendController.operate: downloads must not
   // hold its busy flag and prevent transport controls from working.
-  Future<T> _operation<T>(Future<T> Function(auth.Operation) call) async {
-    if (!_valid) throw StateError('Профиль изменился');
+  Future<T> _operation<T>(
+    Future<T> Function(auth.Operation) call, {
+    bool mutation = false,
+  }) async {
+    bool allowed() => _valid && (!mutation || !widget.backend.switchingProfile);
+    if (!allowed()) throw StateError('Профиль изменился');
     final op = await auth.Operation.newInstance();
     try {
-      if (!_valid) throw StateError('Профиль изменился');
+      if (!allowed()) throw StateError('Профиль изменился');
       return await call(op);
     } finally {
       await op.cancel();
@@ -131,22 +140,17 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     setState(() {
       _busy = true;
       _error = null;
+      _notice = null;
       _status = null;
       _source = null;
     });
     try {
       final detail = await content.track(
-        sessionId: widget.sessionId,
+        sessionId: widget.session.sessionId,
         trackId: widget.track.id,
       );
       if (!_valid || version != _version) return;
-      final preferred = detail?.preferredSourceId;
-      final sources = detail?.sources ?? const <content.Source>[];
-      // Match playback's preferred source; use a real alternative only if
-      // the preferred source is no longer registered.
-      _source = sources.any((source) => source.id == preferred)
-          ? preferred
-          : sources.firstOrNull?.id;
+      _source = _preferredSource(detail);
       if (_source != null) await _readStatus(version);
     } catch (error) {
       if (_valid && version == _version) setState(() => _error = error);
@@ -158,9 +162,36 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     }
   }
 
+  String? _preferredSource(content.TrackDetail? detail) {
+    final preferred = detail?.preferredSourceId;
+    final sources = detail?.sources ?? const <content.Source>[];
+    return sources.any((source) => source.id == preferred)
+        ? preferred
+        : sources.firstOrNull?.id;
+  }
+
+  Future<bool> _verifySource(_JobKey key, int version) async {
+    final detail = await content.track(
+      sessionId: key.$1.sessionId,
+      trackId: key.$2,
+    );
+    if (!_valid || version != _version) return false;
+    final source = _preferredSource(detail);
+    if (source == key.$3) return true;
+    // The action was offered for a different source. Refresh the panel and
+    // let the user decide what to do with the replacement source.
+    setState(() {
+      _source = source;
+      _status = null;
+      _notice = 'Источник аудио изменился. Проверьте новое состояние.';
+    });
+    if (source != null) await _readStatus(version);
+    return false;
+  }
+
   Future<offline.Download> _statusFor(String id, _JobKey key) => _operation(
     (op) => offline.status(
-      sessionId: key.$1,
+      sessionId: key.$1.sessionId,
       downloadId: id,
       trackId: key.$2,
       sourceId: key.$3,
@@ -182,28 +213,47 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     var status = await _statusFor(job?.id ?? await api.newOperationId(), key);
     if (!_valid || version != _version) return;
     if (job != null && !_isActive(status.state)) {
-      if (identical(widget.jobs[key], job)) widget.jobs.remove(key);
-      if (status.state == offline.Availability.fullyCached) {
-        // Completed job records contain the original pin bit. A new ID asks
-        // Rust for live cache state, including subsequent pin/unpin/eviction.
-        status = await _statusFor(await api.newOperationId(), key);
+      // A terminal receipt can hide a new active job for the same source.
+      // A fresh ID also reads the actual cache pin/eviction state.
+      final live = await _statusFor(await api.newOperationId(), key);
+      if (status.state == offline.Availability.fullyCached ||
+          _isActive(live.state) ||
+          live.state == offline.Availability.fullyCached) {
+        status = live;
       }
     }
     if (!_valid || version != _version) return;
-    if (_isActive(status.state) && widget.jobs[key]?.id != status.id) {
-      widget.jobs[key] = _Job(status.id);
+    final current = widget.jobs[key];
+    if (current != null &&
+        !identical(current, job) &&
+        current.id != status.id) {
+      // Another panel registered a newer job while this read was pending.
+      return;
+    }
+    if (_isActive(status.state)) {
+      if (current?.id != status.id) widget.jobs[key] = _Job(status.id);
+    } else if (identical(current, job)) {
+      widget.jobs.remove(key);
     }
     setState(() {
       _status = status;
       _error = null;
-      if (!_active) _cancelRequested = false;
     });
   }
 
   void _schedulePoll() {
     _poll?.cancel();
-    if (!_valid || !_active || _busy) return;
-    _poll = Timer(const Duration(milliseconds: 500), () async {
+    if (!_valid || _busy || _status == null) return;
+    // Keep a failed manual action visible until the user retries or refreshes.
+    if (!_active && _error != null) return;
+    // Download events are not forwarded through FRB. Poll uncached sources
+    // less often to discover automatic downloads started while the panel is
+    // open. Do not repeatedly hash/touch a complete cached file.
+    if (!_active &&
+        _status!.state != offline.Availability.remoteOnly &&
+        _status!.state != offline.Availability.partiallyCached)
+      return;
+    _poll = Timer(Duration(milliseconds: _active ? 500 : 2000), () async {
       final version = _version;
       try {
         await _readStatus(version);
@@ -216,13 +266,15 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   }
 
   Future<void> _run(Future<void> Function(_JobKey, int) command) async {
-    if (!_valid || _busy || _source == null) return;
+    if (!_valid || widget.backend.switchingProfile || _busy || _source == null)
+      return;
     _poll?.cancel();
     final version = ++_version;
     final key = _key;
     setState(() {
       _busy = true;
       _error = null;
+      _notice = null;
     });
     try {
       await command(key, version);
@@ -237,10 +289,17 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   }
 
   Future<void> _download() => _run((key, version) async {
-    if (widget.jobs.containsKey(key)) {
-      await _readStatus(version);
+    if (!await _verifySource(key, version)) return;
+    // The displayed state may predate automatic caching or another panel.
+    await _readStatus(version);
+    if (!_valid || version != _version || _active) return;
+    if (_status?.state == offline.Availability.fullyCached) {
+      if (!_status!.pinned) await _setPin(key, version, true);
       return;
     }
+    if (_status?.state == offline.Availability.unavailable ||
+        _status?.state == offline.Availability.failedPermanent)
+      return;
     final id = await api.newOperationId();
     if (!_valid || version != _version) return;
     if (widget.jobs.containsKey(key)) {
@@ -251,13 +310,14 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     widget.jobs[key] = job;
     final pending = _operation(
       (op) => offline.download(
-        sessionId: key.$1,
+        sessionId: key.$1.sessionId,
         downloadId: id,
         trackId: key.$2,
         sourceId: key.$3,
         pinned: true,
         operation: op,
       ),
+      mutation: true,
     );
     job.starting = pending;
     try {
@@ -281,40 +341,62 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   });
 
   Future<void> _pin(bool pinned) => _run((key, version) async {
-    await _operation(
-      (op) => offline.pin(
-        sessionId: key.$1,
-        trackId: key.$2,
-        sourceId: key.$3,
-        pinned: pinned,
-        operation: op,
-      ),
-    );
-    await _readStatus(version);
+    if (!await _verifySource(key, version)) return;
+    await _setPin(key, version, pinned);
   });
+
+  Future<void> _setPin(_JobKey key, int version, bool pinned) async {
+    try {
+      await _operation(
+        (op) => offline.pin(
+          sessionId: key.$1.sessionId,
+          trackId: key.$2,
+          sourceId: key.$3,
+          pinned: pinned,
+          operation: op,
+        ),
+        mutation: true,
+      );
+    } catch (_) {
+      // An unpinned file could have been evicted while this dialog was open.
+      // Reconcile availability so the next action is a download, not a pin.
+      if (_valid && version == _version) {
+        try {
+          await _readStatus(version);
+        } catch (_) {
+          // Keep the original mutation error.
+        }
+      }
+      rethrow;
+    }
+    await _readStatus(version);
+  }
 
   Future<void> _cancel() => _run((key, version) async {
     final job = widget.jobs[key];
-    if (job == null) return;
-    setState(() => _cancelRequested = true);
+    if (job == null || job.id != _status?.id || job.cancelRequested) return;
+    setState(() => job.cancelRequested = true);
     try {
       await _operation(
         (op) => offline.cancel(
-          sessionId: key.$1,
+          sessionId: key.$1.sessionId,
           downloadId: job.id,
           operation: op,
         ),
+        mutation: true,
       );
-      await _readStatus(version);
     } catch (_) {
+      job.cancelRequested = false;
       if (_valid && version == _version) {
-        setState(() => _cancelRequested = false);
         // Completion can win the race with cancellation. Read the actual
         // result instead of claiming the download was cancelled.
         await _readStatus(version);
         if (_active) rethrow;
       }
+      return;
     }
+    // A status read failure after an accepted cancel must not re-enable it.
+    await _readStatus(version);
   });
 
   String _description(offline.Download status) => switch (status.state) {
@@ -351,6 +433,13 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
             1.0,
           )
         : null;
+    final showTransfer =
+        status?.state == offline.Availability.downloading ||
+        status?.state == offline.Availability.partiallyCached;
+    final showTransferBar =
+        status?.state == offline.Availability.downloading ||
+        (showTransfer && progress != null);
+    final actionDisabled = _busy || widget.backend.switchingProfile;
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 24),
       child: Column(
@@ -371,10 +460,9 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
             if (_busy && status == null) const LinearProgressIndicator(),
             if (status != null) ...[
               Text(_description(status)),
-              if (status.state == offline.Availability.downloading ||
-                  status.state == offline.Availability.partiallyCached) ...[
+              if (showTransfer) ...[
                 const SizedBox(height: 12),
-                LinearProgressIndicator(value: progress),
+                if (showTransferBar) LinearProgressIndicator(value: progress),
                 const SizedBox(height: 8),
                 Text(
                   '${_bytes(status.bytesDownloaded)}${total == null ? '' : ' / ${_bytes(total)}'}',
@@ -384,18 +472,26 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
               if (_active) ...[
                 TextButton.icon(
                   onPressed:
-                      _busy ||
+                      actionDisabled ||
                           _cancelRequested ||
-                          !widget.jobs.containsKey(_key)
+                          _displayedJob == null
                       ? null
                       : _cancel,
                   icon: const Icon(Icons.close),
                   label: const Text('Отменить загрузку'),
                 ),
-                const Text('Можно закрыть окно: загрузка продолжится в фоне.'),
+                Text(
+                  _cancelRequested
+                      ? 'Можно закрыть окно: отмена продолжится в фоне.'
+                      : 'Можно закрыть окно: загрузка продолжится в фоне.',
+                ),
+                if (!status.pinned && !_cancelRequested)
+                  const Text(
+                    'Файл загружается в обычный кэш. После загрузки его можно сохранить для офлайн-доступа.',
+                  ),
               ] else if (status.state == offline.Availability.fullyCached) ...[
                 FilledButton.icon(
-                  onPressed: _busy ? null : () => _pin(!status.pinned),
+                  onPressed: actionDisabled ? null : () => _pin(!status.pinned),
                   icon: Icon(
                     status.pinned
                         ? Icons.download_done
@@ -414,7 +510,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
               ] else if (status.state != offline.Availability.unavailable &&
                   status.state != offline.Availability.failedPermanent)
                 FilledButton.icon(
-                  onPressed: _busy ? null : _download,
+                  onPressed: actionDisabled ? null : _download,
                   icon: const Icon(Icons.download),
                   label: Text(
                     status.state == offline.Availability.remoteOnly
@@ -424,15 +520,22 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
                 ),
             ] else if (!_busy && _error == null)
               const Text('Для этой композиции нет доступного источника аудио.'),
+            if (_notice != null) ...[const SizedBox(height: 8), Text(_notice!)],
             if (_error != null) ...[
               const SizedBox(height: 12),
               Text('Не удалось обновить офлайн-доступ: $_error'),
+            ],
+            if (_error != null ||
+                (!_busy &&
+                    (status == null ||
+                        status.state == offline.Availability.unavailable ||
+                        status.state == offline.Availability.failedPermanent)))
               TextButton(
-                onPressed: _busy ? null : _load,
+                onPressed: actionDisabled ? null : _load,
                 child: const Text('Обновить состояние'),
               ),
-            ],
-            if (_busy && status != null) const LinearProgressIndicator(),
+            if (_busy && status != null && !showTransferBar)
+              const LinearProgressIndicator(),
           ],
           const SizedBox(height: 12),
           TextButton(
