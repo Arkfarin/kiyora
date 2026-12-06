@@ -471,6 +471,9 @@ class _QueueViewState extends State<QueueView> {
                                   ? Icons.favorite
                                   : Icons.favorite_border,
                               size: KiyoraMetrics.iconNormal,
+                              color: _favoriteStates[id] == true
+                                  ? Theme.of(context).colorScheme.primary
+                                  : null,
                             ),
                           ),
                           PopupMenuButton<String>(

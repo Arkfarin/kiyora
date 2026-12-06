@@ -708,7 +708,12 @@ Future<void> showTrackActions(
               ListTile(title: Text(track.title), subtitle: Text(track.artist)),
               for (final (id, icon, title) in actions)
                 ListTile(
-                  leading: Icon(icon),
+                  leading: Icon(
+                    icon,
+                    color: id == 'favorite' && liked == true
+                        ? Theme.of(context).colorScheme.primary
+                        : null,
+                  ),
                   title: Text(title),
                   subtitle: !enabledAction(id) && sharedActions.contains(id)
                       ? const Text(sharedLibraryOfflineHint)
@@ -736,7 +741,13 @@ Future<void> showTrackActions(
             height: 56,
             child: Row(
               children: [
-                Icon(icon, size: 20),
+                Icon(
+                  icon,
+                  size: 20,
+                  color: id == 'favorite' && liked == true
+                      ? Theme.of(context).colorScheme.primary
+                      : null,
+                ),
                 const SizedBox(width: 12),
                 Flexible(
                   child: Text(

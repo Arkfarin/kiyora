@@ -13,6 +13,12 @@ Read `Theme.of(context).extension<KiyoraColors>()!` for semantic colours and
 `KiyoraMetrics` for geometry, spacing and motion. Do not add literal colours,
 ad-hoc delays or arbitrary padding in screen widgets if a token already exists.
 
+Typography is `KiyoraTypography`: 32/28/24 dp for three headline levels,
+22 dp title large, 16 dp title medium/body large, 14 dp body medium, 12 dp
+body small/label medium. Heading line height is 1.2; body line height is 1.4.
+Read these through `Theme.of(context).textTheme` so accessibility text
+scaling continues to work, rather than freezing font sizes inside layout code.
+
 | Role | Dark value | Use |
 | --- | --- | --- |
 | canvas | `#000000` | Window, Android system bars, background |

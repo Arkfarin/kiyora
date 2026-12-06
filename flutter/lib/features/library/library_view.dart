@@ -1922,6 +1922,9 @@ class TrackRow extends StatelessWidget {
                   icon: Icon(
                     favorite == true ? Icons.favorite : Icons.favorite_border,
                     size: 20,
+                    color: favorite == true
+                        ? Theme.of(context).colorScheme.primary
+                        : KiyoraColors.of(context).secondary,
                   ),
                   onPressed:
                       favorite != null &&
