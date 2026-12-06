@@ -326,6 +326,31 @@ void main() {
     expect(native.sent, isEmpty);
   });
 
+  testWidgets('cover removal is actionable offline without opening a picker', (
+    tester,
+  ) async {
+    final native = _Native();
+    final picker = _Picker();
+    final backend = await _mount(tester, native, picker);
+    backend.runtime = const vault.Status(
+      session: _session,
+      mode: vault.Mode.reconnecting,
+    );
+    backend.notifyListeners();
+    await tester.pumpAndSettle();
+    await _menu(tester, 'Убрать обложку');
+    expect(find.text('Убрать'), findsOneWidget);
+    await tester.tap(find.text('Убрать'));
+    await tester.pumpAndSettle();
+    expect(native.sent, hasLength(1));
+    expect(native.sent.single.clear, isTrue);
+    expect(native.sent.single.bytes, isNull);
+    expect(native.sent.single.revision, '10');
+    expect(picker.opens, 0);
+    expect(backend.busy, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'invalid revision omits artwork actions but keeps rename/delete',
     (tester) async {

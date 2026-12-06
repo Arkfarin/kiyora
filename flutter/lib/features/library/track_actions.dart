@@ -321,7 +321,9 @@ Future<void> changePlaylistArtwork(
       session != null &&
       backend.session == session &&
       !backend.switchingProfile &&
-      canWriteSharedLibrary(backend);
+      (clearArtwork
+          ? canEditLocalVersioned(backend)
+          : canWriteSharedLibrary(backend));
   if (!current() || !validPlaylistRevision(revision)) return;
   Uint8List? bytes;
   if (!clearArtwork) {

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/auth.dart' as auth;
+import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
@@ -58,6 +59,20 @@ class LibraryView extends StatefulWidget {
   State<LibraryView> createState() => _LibraryViewState();
 }
 
+// A retry is a continuation of the original user action, not a new batch.
+class _DownloadBatch {
+  _DownloadBatch(this.backend, this.session, Iterable<String> ids)
+    : remaining = ids.toSet();
+  final BackendController backend;
+  final api.Session session;
+  final Set<String> remaining;
+  String? id;
+  int accepted = 0;
+  int rejected = 0;
+  int terminal = 0;
+  auth.Operation? operation;
+}
+
 class _LibraryViewState extends State<LibraryView> {
   static const double _rowExtent = 76;
   late LibraryFilter _filter;
@@ -83,6 +98,8 @@ class _LibraryViewState extends State<LibraryView> {
   api.Session? _owner;
   bool _selecting = false;
   bool _bulkBusy = false;
+  _DownloadBatch? _downloadBatch;
+  String? _downloadNotice;
   String? _bulkNotice;
   String? _selectionAnchor;
   int _selectionEpoch = 0;
@@ -113,8 +130,12 @@ class _LibraryViewState extends State<LibraryView> {
   void _observeProfile() {
     if (_owner != b.session) {
       _refresh(preserveItems: false);
-    } else if (b.switchingProfile && _selecting) {
-      setState(_clearSelection);
+    } else if (b.switchingProfile &&
+        (_selecting || _downloadBatch != null || _downloadNotice != null)) {
+      setState(() {
+        _invalidateDownloadBatch();
+        _clearSelection();
+      });
     }
   }
 
@@ -270,6 +291,183 @@ class _LibraryViewState extends State<LibraryView> {
     }
   }
 
+  void _invalidateDownloadBatch() {
+    final batch = _downloadBatch;
+    _downloadBatch = null;
+    _downloadNotice = null;
+    final operation = batch?.operation;
+    if (operation != null) {
+      unawaited(operation.cancel().catchError((Object _) {}));
+    }
+  }
+
+  bool _batchCurrent(_DownloadBatch batch) =>
+      mounted &&
+      identical(_downloadBatch, batch) &&
+      identical(b, batch.backend) &&
+      b.session == batch.session &&
+      !b.switchingProfile;
+
+  Future<void> _downloadSelection() async {
+    final session = _owner;
+    if (session == null ||
+        !_selectionAvailable ||
+        _selected.isEmpty ||
+        !b.hasLibrary ||
+        _downloadBatch != null)
+      return;
+    final sorted = _selected.values.toList()
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+    final batch = _DownloadBatch(b, session, sorted.map((e) => e.$2));
+    setState(() {
+      _clearSelection();
+      _downloadBatch = batch;
+    });
+    await _submitDownloadBatch(batch);
+  }
+
+  static bool _retryableAdmission(String? code) => !const {
+    'MissingTrack',
+    'NoSource',
+    'AmbiguousSource',
+    'PreferredSourceMissing',
+    'EmptySource',
+    'InvalidInput',
+    'Conflict',
+    'Integrity',
+    'MediaSourceMissing',
+    'MediaUnavailable',
+    'NoProfile',
+    'NoVault',
+  }.contains(code);
+
+  Future<void> _submitDownloadBatch(_DownloadBatch batch) async {
+    if (!_batchCurrent(batch) || _bulkBusy || batch.remaining.isEmpty) return;
+    setState(() {
+      _bulkBusy = true;
+      _downloadNotice = null;
+    });
+    String? reason;
+    try {
+      // Retain the ID across ambiguous responses and backpressure, even if a
+      // projection refresh clears selection. Accepted rows are never retried.
+      batch.id ??= await api.newOperationId();
+      if (!_batchCurrent(batch)) return;
+      final operation = await auth.Operation.newInstance();
+      batch.operation = operation;
+      try {
+        if (!_batchCurrent(batch)) return;
+        final snapshot = batch.remaining.toList(growable: false);
+        for (var offset = 0; offset < snapshot.length; offset += 64) {
+          if (!_batchCurrent(batch)) return;
+          final slice = snapshot.skip(offset).take(64).toList();
+          final result = await offline.downloadMany(
+            sessionId: batch.session.sessionId,
+            batchId: batch.id!,
+            trackIds: slice,
+            operation: operation,
+          );
+          if (!_batchCurrent(batch)) return;
+          // Validate a reply before consuming any of its rows. Cancellation
+          // can return a prefix; unreported rows remain pending, not accepted.
+          final requested = slice.toSet();
+          final seen = <String>{};
+          if (result.rows.any(
+                (row) =>
+                    !requested.contains(row.trackId) ||
+                    !seen.add(row.trackId) ||
+                    (row.download == null) == (row.errorCode == null) ||
+                    (row.download != null &&
+                        row.download!.trackId != row.trackId),
+              ) ||
+              result.accepted !=
+                  result.rows.where((row) => row.download != null).length) {
+            throw StateError('Invalid batch admission response');
+          }
+          for (final row in result.rows) {
+            final download = row.download;
+            if (download != null) {
+              batch.remaining.remove(row.trackId);
+              if (const {
+                offline.Availability.cancelled,
+                offline.Availability.failedPermanent,
+                offline.Availability.failedRetryable,
+              }.contains(download.state)) {
+                batch.terminal++;
+              } else {
+                batch.accepted++;
+              }
+            } else if (!_retryableAdmission(row.errorCode)) {
+              batch.remaining.remove(row.trackId);
+              batch.rejected++;
+            } else {
+              reason = row.errorCode == 'Backpressure'
+                  ? 'Очередь заполнена.'
+                  : reason ?? 'Часть загрузок не подтверждена.';
+            }
+          }
+          if (seen.length != slice.length)
+            reason ??= 'Ответ получен не для всех композиций.';
+          // Stop on any retryable outcome; don't keep hammering a full queue.
+          if (reason != null) break;
+        }
+      } finally {
+        batch.operation = null;
+        await operation.cancel();
+      }
+    } catch (error) {
+      reason = 'Не удалось подтвердить загрузки: ${userErrorMessage(error)}.';
+    } finally {
+      if (mounted) {
+        setState(() {
+          _bulkBusy = false;
+          if (_batchCurrent(batch)) {
+            final remaining = batch.remaining.length;
+            _downloadNotice =
+                'Принято: ${batch.accepted}. Не добавлено: ${batch.rejected}. '
+                'Завершённые с ошибкой или отменённые: ${batch.terminal}. '
+                'Ожидают подтверждения: $remaining. ${reason ?? ''} '
+                'Прогресс — в Загрузках.';
+            if (remaining == 0) _downloadBatch = null;
+          }
+        });
+      }
+    }
+  }
+
+  Widget _downloadBatchBar() {
+    final batch = _downloadBatch;
+    return Padding(
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_bulkBusy && batch != null) const LinearProgressIndicator(),
+          if (_downloadNotice != null) Text(_downloadNotice!),
+          if (batch != null && !_bulkBusy)
+            Wrap(
+              children: [
+                TextButton(
+                  onPressed: _batchCurrent(batch)
+                      ? () => _submitDownloadBatch(batch)
+                      : null,
+                  child: const Text('Повторить оставшиеся загрузки'),
+                ),
+                TextButton(
+                  onPressed: () => setState(() {
+                    _invalidateDownloadBatch();
+                    _downloadNotice =
+                        'Повтор остановлен. Уже принятые загрузки не отменены.';
+                  }),
+                  child: const Text('Не повторять'),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _selectionBar() => Material(
     color: Theme.of(context).colorScheme.surfaceContainerHighest,
     child: Padding(
@@ -320,6 +518,18 @@ class _LibraryViewState extends State<LibraryView> {
                   ],
                 ),
               ),
+              IconButton(
+                tooltip: 'Скачать выбранные',
+                onPressed:
+                    _selectionAvailable &&
+                        _selected.isNotEmpty &&
+                        b.hasLibrary &&
+                        _downloadBatch == null &&
+                        !b.switchingProfile
+                    ? _downloadSelection
+                    : null,
+                icon: const Icon(Icons.download_for_offline_outlined),
+              ),
             ],
           ),
           if (_bulkBusy) const LinearProgressIndicator(),
@@ -346,6 +556,7 @@ class _LibraryViewState extends State<LibraryView> {
   void didUpdateWidget(LibraryView old) {
     super.didUpdateWidget(old);
     if (old.backend != b) {
+      _invalidateDownloadBatch();
       old.backend.removeListener(_observeProfile);
       old.backend.libraryRevision.removeListener(_refresh);
       old.backend.favoriteRevision.removeListener(_refreshFavoriteCollection);
@@ -436,6 +647,7 @@ class _LibraryViewState extends State<LibraryView> {
 
   @override
   void dispose() {
+    _invalidateDownloadBatch();
     _debounce?.cancel();
     _mobileScroll.removeListener(_prefetchOnScroll);
     _mobileScroll.dispose();
@@ -459,6 +671,7 @@ class _LibraryViewState extends State<LibraryView> {
     _lastSession = session;
     _owner = b.session;
     if (!sameSession) {
+      _invalidateDownloadBatch();
       _favoriteStates.clear();
       _favoritePending.clear();
     }
@@ -1029,6 +1242,8 @@ class _LibraryViewState extends State<LibraryView> {
       return Column(
         children: [
           Expanded(child: body),
+          if (_downloadBatch != null || _downloadNotice != null)
+            _downloadBatchBar(),
           if (_selecting)
             _selectionBar()
           else if (_bulkNotice != null)

@@ -9,8 +9,8 @@ import 'auth.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `download_request`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These functions are ignored because they are not marked as `pub`: `bulk_download_id`, `download_request`, `select_download_source`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// All active transfers plus a bounded recent history. Completed records are
 /// transfer receipts, not a guarantee that the underlying cache still exists.
@@ -30,6 +30,18 @@ Future<Download> download({
   trackId: trackId,
   sourceId: sourceId,
   pinned: pinned,
+  operation: operation,
+);
+
+Future<BatchDownloadResult> downloadMany({
+  required String sessionId,
+  required String batchId,
+  required List<String> trackIds,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiOfflineDownloadMany(
+  sessionId: sessionId,
+  batchId: batchId,
+  trackIds: trackIds,
   operation: operation,
 );
 
@@ -126,6 +138,52 @@ enum Availability {
   failedRetryable,
   failedPermanent,
   cancelled,
+}
+
+class BatchDownloadResult {
+  final List<BatchDownloadRow> rows;
+  final int accepted;
+
+  const BatchDownloadResult({required this.rows, required this.accepted});
+
+  @override
+  int get hashCode => rows.hashCode ^ accepted.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BatchDownloadResult &&
+          runtimeType == other.runtimeType &&
+          rows == other.rows &&
+          accepted == other.accepted;
+}
+
+/// One bridge call for a bounded batch of distinct library tracks. Every
+/// source comes from the local verified projection, never a client-supplied
+/// Telegram message ID. Each row reports its own admission result: a full
+/// queue must not turn earlier accepted jobs into a misleading batch failure.
+class BatchDownloadRow {
+  final String trackId;
+  final Download? download;
+  final String? errorCode;
+
+  const BatchDownloadRow({
+    required this.trackId,
+    this.download,
+    this.errorCode,
+  });
+
+  @override
+  int get hashCode => trackId.hashCode ^ download.hashCode ^ errorCode.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BatchDownloadRow &&
+          runtimeType == other.runtimeType &&
+          trackId == other.trackId &&
+          download == other.download &&
+          errorCode == other.errorCode;
 }
 
 class Cache {

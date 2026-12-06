@@ -1,4 +1,6 @@
 use super::{BridgeError, auth::Operation, id, runtime};
+use std::collections::BTreeSet;
+use uuid::Uuid;
 use vault_core::{ApiError, ErrorCode, VaultRequest, VaultResponse};
 
 #[derive(Debug, Clone)]
@@ -140,6 +142,190 @@ pub async fn download(
         operation,
     )
     .await
+}
+
+/// One bridge call for a bounded batch of distinct library tracks. Every
+/// source comes from the local verified projection, never a client-supplied
+/// Telegram message ID. Each row reports its own admission result: a full
+/// queue must not turn earlier accepted jobs into a misleading batch failure.
+#[derive(Debug, Clone)]
+pub struct BatchDownloadRow {
+    pub track_id: String,
+    pub download: Option<Download>,
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BatchDownloadResult {
+    pub rows: Vec<BatchDownloadRow>,
+    pub accepted: u32,
+}
+
+fn select_download_source(track: &vault_domain::Track) -> Result<Uuid, &'static str> {
+    let id = match track.preferred_source_id {
+        Some(id) => id,
+        None if track.sources.len() == 1 => *track.sources.keys().next().ok_or("NoSource")?,
+        None if track.sources.is_empty() => return Err("NoSource"),
+        None => return Err("AmbiguousSource"),
+    };
+    let source = track.sources.get(&id).ok_or("PreferredSourceMissing")?;
+    if source.size_bytes == Some(0) {
+        return Err("EmptySource");
+    }
+    Ok(source.source_id)
+}
+
+fn bulk_download_id(batch: Uuid, track_id: Uuid) -> Uuid {
+    // Stable across retry/relaunch, unique within a batch and distinct from
+    // a user-initiated single-track operation. The core deduplicates active
+    // transfers and retains the original durable receipt on replay.
+    Uuid::new_v5(&batch, track_id.as_bytes())
+}
+
+pub async fn download_many(
+    session_id: String,
+    batch_id: String,
+    track_ids: Vec<String>,
+    operation: &Operation,
+) -> Result<BatchDownloadResult, BridgeError> {
+    if track_ids.is_empty() || track_ids.len() > 64 {
+        return Err(ApiError::new(ErrorCode::InvalidInput).into());
+    }
+    let session = id(&session_id)?;
+    let batch_id = id(&batch_id)?;
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    // Check all IDs before any work is committed. Duplicate occurrences of
+    // one track require only one media download.
+    for text in track_ids {
+        let track = id(&text)?;
+        if seen.insert(track) {
+            ids.push(track);
+        }
+    }
+    let runtime = runtime().await?;
+    let tracks = runtime
+        .backend
+        .local_reader(session)
+        .await?
+        .tracks_by_ids(ids.clone())
+        .await
+        .map_err(ApiError::from)?;
+    if tracks.len() != ids.len() {
+        return Err(ApiError::new(ErrorCode::Internal).into());
+    }
+    let mut rows = Vec::with_capacity(ids.len());
+    let mut accepted = 0;
+    for (track_id, track) in ids.into_iter().zip(tracks) {
+        let result = match track {
+            None => Err("MissingTrack".to_string()),
+            Some(track) => match select_download_source(&track) {
+                Err(code) => Err(code.to_string()),
+                Ok(source_id) => {
+                    let download_id = bulk_download_id(batch_id, track_id);
+                    match runtime
+                        .backend
+                        .service_request(
+                            session,
+                            VaultRequest::DownloadForOffline {
+                                download_id,
+                                track_id,
+                                source_id,
+                                pinned: true,
+                            },
+                            &operation.token,
+                        )
+                        .await
+                    {
+                        Ok(VaultResponse::Download(info)) => Ok(Download::from(info)),
+                        Ok(_) => Err("Internal".to_string()),
+                        Err(error) => Err(format!("{:?}", error.code)),
+                    }
+                }
+            },
+        };
+        let (download, error_code) = match result {
+            Ok(info) => {
+                accepted += 1;
+                (Some(info), None)
+            }
+            Err(code) => (None, Some(code)),
+        };
+        rows.push(BatchDownloadRow {
+            track_id: track_id.to_string(),
+            download,
+            error_code,
+        });
+        if operation.token.is_cancelled() {
+            // Accepted tasks remain durable; do not submit further work after
+            // a cancelled caller while attempting to mimic all-or-nothing.
+            break;
+        }
+    }
+    Ok(BatchDownloadResult { rows, accepted })
+}
+
+#[cfg(test)]
+mod bulk_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use vault_domain::{ChatId, MessageId, Metadata, Source, Track};
+
+    fn track(preferred: Option<Uuid>, count: usize) -> Track {
+        let mut sources = BTreeMap::new();
+        for i in 0..count {
+            let id = Uuid::new_v4();
+            sources.insert(
+                id,
+                Source {
+                    source_id: id,
+                    chat_id: ChatId::new(-100).unwrap(),
+                    message_id: MessageId::new((i + 1) as i64).unwrap(),
+                    sha256: None,
+                    size_bytes: Some(1024),
+                },
+            );
+        }
+        Track {
+            track_id: Uuid::new_v4(),
+            metadata: Metadata::default(),
+            sources,
+            preferred_source_id: preferred,
+            updated_order: MessageId::new(1).unwrap(),
+        }
+    }
+
+    #[test]
+    fn bulk_source_requires_unambiguous_local_projection() {
+        assert_eq!(select_download_source(&track(None, 0)), Err("NoSource"));
+        assert_eq!(
+            select_download_source(&track(None, 2)),
+            Err("AmbiguousSource")
+        );
+        let single = track(None, 1);
+        assert_eq!(
+            select_download_source(&single),
+            Ok(*single.sources.keys().next().unwrap())
+        );
+        let preferred = *single.sources.keys().next().unwrap();
+        assert_eq!(
+            select_download_source(&track(Some(preferred), 1)),
+            Err("PreferredSourceMissing")
+        );
+    }
+
+    #[test]
+    fn batch_operation_ids_are_stable_and_distinct_per_track() {
+        let batch = Uuid::new_v4();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        assert_eq!(bulk_download_id(batch, a), bulk_download_id(batch, a));
+        assert_ne!(bulk_download_id(batch, a), bulk_download_id(batch, b));
+        assert_ne!(
+            bulk_download_id(batch, a),
+            bulk_download_id(Uuid::new_v4(), a)
+        );
+    }
 }
 pub async fn status(
     session_id: String,
