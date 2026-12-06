@@ -98,6 +98,10 @@ flutter {
     source = "../.."
 }
 
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}
+
 val buildRustBackend = tasks.register<Exec>("buildRustBackend") {
     workingDir(file("../../.."))
     commandLine("python3", "flutter/tool/build_android_native.py", "--abis", nativeAbis.joinToString(","))

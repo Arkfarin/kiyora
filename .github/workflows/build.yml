@@ -210,6 +210,10 @@ jobs:
           KIYORA_ANDROID_ABIS=x86_64 bash flutter/tool/package_android.sh --profile
           mkdir -p dist
           cp flutter/build/app/outputs/flutter-apk/app-profile.apk "dist/kiyora-$APP_VERSION-android-x86_64-ci-profile.apk"
+      - name: Android playback lifecycle unit tests
+        if: matrix.platform == 'android-arm64'
+        working-directory: flutter/android
+        run: ./gradlew :app:testDebugUnitTest --console=plain
       - name: Build and verify Linux
         if: matrix.platform == 'linux-x64'
         env:

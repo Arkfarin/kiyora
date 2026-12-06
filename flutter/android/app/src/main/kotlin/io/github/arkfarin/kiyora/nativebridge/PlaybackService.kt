@@ -25,6 +25,53 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 
+/** Main-thread policy; a focus callback alone cannot authorize PCM playback. */
+internal class PlaybackFocusState {
+    var granted = false
+        private set
+    var allowed = false
+        private set
+    var resumePending = false
+        private set
+    private var resumeDispatched = false
+
+    fun acquired(success: Boolean) {
+        granted = success
+        allowed = success
+        resumePending = false
+        resumeDispatched = false
+    }
+
+    fun lost(transient: Boolean, wasPlaying: Boolean) {
+        resumePending = transient && (resumePending || (allowed && wasPlaying))
+        granted = false
+        allowed = false
+        resumeDispatched = false
+    }
+
+    fun gained(): Boolean {
+        granted = true
+        if (!resumePending || resumeDispatched) return false
+        resumeDispatched = true
+        return true
+    }
+
+    fun paused() { allowed = false }
+
+    fun cancelResume() {
+        resumePending = false
+        resumeDispatched = false
+    }
+
+    fun released() { acquired(false) }
+
+    fun publishedKind(kind: String): String =
+        if (!allowed && (kind == "playing" || kind == "buffering")) "paused" else kind
+
+    fun preservePausedRegistration(foreground: Boolean, beginPending: Boolean, lastPublished: String?): Boolean =
+        !foreground && !allowed && !beginPending && lastPublished == "paused"
+}
+
 /** OS integration for the Rust PCM engine. No WebView audio and no second decoder. */
 class PlaybackService : Service() {
     companion object {
@@ -40,8 +87,7 @@ class PlaybackService : Service() {
         private set
     private var focusRequest: AudioFocusRequest? = null
     private var focusEpoch = Any()
-    private var focused = false
-    private var resumeOnFocusGain = false
+    private val focus = PlaybackFocusState()
     private var artwork: Bitmap? = null
     private var artworkTrack: String? = null
     private val transportActions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
@@ -58,7 +104,7 @@ class PlaybackService : Service() {
             // A paused session belongs to the Rust player. Android may
             // reclaim this service, but elapsed pause time must never erase
             // its queue, position or ability to resume.
-            if (player != null && focused && now - player.lastUpdateMs > 30_000) {
+            if (player != null && focus.allowed && now - player.lastUpdateMs > 30_000) {
                 NativePlayback.control(player, "stop")
                 stopPlayback()
                 return
@@ -69,7 +115,7 @@ class PlaybackService : Service() {
     private val noisy = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val registration = active ?: return
-            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && NativePlayback.owns(registration, this@PlaybackService)) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && NativePlayback.owns(registration, this@PlaybackService) && (focus.allowed || focus.resumePending)) {
                 cancelFocusResume()
                 NativePlayback.control(registration, "pause")
                 pausePlayback()
@@ -95,6 +141,7 @@ class PlaybackService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val owner = intent?.getStringExtra(NativePlayback.OWNER)
         try {
+            if (intent?.action == NativePlayback.STOP && active?.owner == owner) cancelFocusResume()
             if (owner == null || !NativePlayback.started(this, owner, intent.action)) stopSelfResult(startId)
         } catch (_: Exception) {
             active?.let { NativePlayback.control(it, "stop") }
@@ -107,6 +154,8 @@ class PlaybackService : Service() {
     internal fun attach(registration: NativePlayback.Registration) {
         if (active != null && active !== registration) {
             releaseFocus()
+            if (wake.isHeld) wake.release()
+            lastPublishedState = null
             session?.release()
             session = null
             pendingIntents.forEach { it.cancel() }
@@ -118,8 +167,7 @@ class PlaybackService : Service() {
                 setCallback(object : MediaSession.Callback() {
                     override fun onPlay() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
-                        promote()
-                        NativePlayback.control(registration, "resume")
+                        promoteAndControl(registration, "resume")
                     }
                     override fun onPause() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
@@ -127,14 +175,15 @@ class PlaybackService : Service() {
                     }
                     override fun onSkipToNext() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
-                        cancelFocusResume(); promote(); NativePlayback.control(registration, "next")
+                        cancelFocusResume(); promoteAndControl(registration, "next")
                     }
                     override fun onSkipToPrevious() {
                         if (!NativePlayback.owns(registration, this@PlaybackService)) return
-                        cancelFocusResume(); promote(); NativePlayback.control(registration, "previous")
+                        cancelFocusResume(); promoteAndControl(registration, "previous")
                     }
                     override fun onStop() {
-                        if (NativePlayback.owns(registration, this@PlaybackService)) NativePlayback.control(registration, "stop")
+                        if (!NativePlayback.owns(registration, this@PlaybackService)) return
+                        cancelFocusResume(); NativePlayback.control(registration, "stop")
                     }
                     override fun onSeekTo(pos: Long) {
                         if (pos >= 0 && NativePlayback.owns(registration, this@PlaybackService)) NativePlayback.control(registration, "seek", pos)
@@ -180,9 +229,24 @@ class PlaybackService : Service() {
         foreground = true
     }
 
+    private fun promoteAndControl(registration: NativePlayback.Registration, action: String) {
+        try {
+            promote()
+            NativePlayback.control(registration, action)
+        } catch (error: IllegalStateException) {
+            // Android can reject a background foreground-service promotion.
+            // Keep a paused registration resumable from the foreground app.
+            android.util.Log.w("KiyoraPlayback", "Foreground promotion rejected", error)
+            cancelFocusResume()
+        } catch (error: SecurityException) {
+            android.util.Log.w("KiyoraPlayback", "Foreground promotion not permitted", error)
+            cancelFocusResume()
+        }
+    }
+
     internal fun acquirePlaybackFocus(): Boolean {
         promote()
-        if (!focused) {
+        if (!focus.granted) {
             // Explicit playback while focus is still interrupted supersedes the
             // previous request. Do not leave an abandoned listener in the stack.
             releaseFocus()
@@ -195,20 +259,17 @@ class PlaybackService : Service() {
                 if (active === registration && focusEpoch === epoch && NativePlayback.owns(registration, this)) {
                     when (change) {
                         AudioManager.AUDIOFOCUS_GAIN -> {
-                            focused = true
-                            if (resumeOnFocusGain) {
+                            if (focus.gained()) {
                                 // The queued pause may still be reaching Rust.
                                 // Clear this flag only once resume acquires focus.
-                                promote()
-                                NativePlayback.control(registration, "resume")
+                                promoteAndControl(registration, "resume")
                             }
                         }
                         AudioManager.AUDIOFOCUS_LOSS,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                            resumeOnFocusGain = change != AudioManager.AUDIOFOCUS_LOSS &&
-                                (resumeOnFocusGain || registration.state.optString("state") in listOf("playing", "buffering"))
-                            focused = false
+                            focus.lost(change != AudioManager.AUDIOFOCUS_LOSS,
+                                registration.state.optString("state") in listOf("playing", "buffering"))
                             NativePlayback.control(registration, "pause")
                             pausePlayback()
                         }
@@ -220,15 +281,21 @@ class PlaybackService : Service() {
                 .setWillPauseWhenDucked(true).setOnAudioFocusChangeListener(listener, main)
                 .build().also { focusRequest = it }
             val result = audio.requestAudioFocus(request)
-            focused = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            focus.acquired(result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         }
-        if (focused) { resumeOnFocusGain = false; renewWakeLock(); session?.isActive = true }
-        return focused
+        if (focus.granted) {
+            focus.acquired(true)
+            lastPublishedState = null
+            renewWakeLock()
+            session?.isActive = true
+        }
+        return focus.allowed
     }
 
     internal fun updatePlayback(publishNotification: Boolean = true) {
         val state = active?.state ?: return
-        val kind = state.optString("state", "idle")
+        val reportedKind = state.optString("state", "idle")
+        val kind = focus.publishedKind(reportedKind)
         val code = when (kind) {
             "playing" -> PlaybackState.STATE_PLAYING
             "buffering" -> PlaybackState.STATE_BUFFERING
@@ -242,18 +309,22 @@ class PlaybackService : Service() {
         // Attaching for a notification command must not repeat pause/stop side
         // effects before that command has even reached the Rust player.
         if (!publishNotification) return
-        val stateChanged = lastPublishedState != kind
+        // Ignore late playing/buffering updates while focus is suspended.
+        // They may have been queued before the Rust pause command arrived.
+        if (kind != reportedKind) return
+        val previousKind = lastPublishedState
+        val stateChanged = previousKind != kind
         lastPublishedState = kind
         when (kind) {
             "playing", "buffering" -> {
-                if (focused) renewWakeLock()
+                renewWakeLock()
                 // MediaSession already receives the new playback position above.
                 // Reposting an identical foreground notification every second
                 // forces ActivityManager/NotificationManager work on the main
                 // thread while the user is scrolling through the library.
                 // prepare(), resume(), focus regain and artwork changes publish
                 // a fresh notification when its visible content changes.
-                if (!foreground) promote()
+                if (!foreground || (stateChanged && previousKind !in listOf("playing", "buffering"))) promote()
             }
             "paused" -> if (stateChanged) pausePlayback()
             "idle", "failed" -> if (stateChanged) stopPlayback()
@@ -262,7 +333,8 @@ class PlaybackService : Service() {
 
     internal fun pausePlayback() {
         lastPublishedState = "paused"
-        if (!resumeOnFocusGain) releaseFocus()
+        focus.paused()
+        if (!focus.resumePending) releaseFocus()
         if (wake.isHeld) wake.release()
         active?.state?.put("state", "paused")
         session?.setPlaybackState(PlaybackState.Builder()
@@ -276,7 +348,7 @@ class PlaybackService : Service() {
             promote()
             // Retain foreground eligibility during transient focus loss. On
             // Android 15 the focus-gain callback may arrive in the background.
-            if (!resumeOnFocusGain) {
+            if (!focus.resumePending) {
                 stopForeground(STOP_FOREGROUND_DETACH)
                 foreground = false
             }
@@ -299,14 +371,17 @@ class PlaybackService : Service() {
         stopSelf()
     }
 
-    internal fun cancelFocusResume() { resumeOnFocusGain = false }
+    internal fun cancelFocusResume() {
+        val interrupted = focus.resumePending
+        focus.cancelResume()
+        if (interrupted && !focus.allowed) pausePlayback()
+    }
 
     private fun releaseFocus() {
-        resumeOnFocusGain = false
         focusEpoch = Any()
         focusRequest?.let { audio.abandonAudioFocusRequest(it) }
         focusRequest = null
-        focused = false
+        focus.released()
     }
 
     private fun renewWakeLock() {
@@ -335,7 +410,7 @@ class PlaybackService : Service() {
     @Suppress("DEPRECATION")
     private fun notification(): Notification {
         val registration = checkNotNull(active)
-        val playing = registration.state.optString("state") in listOf("playing", "buffering")
+        val playing = focus.publishedKind(registration.state.optString("state")) in listOf("playing", "buffering")
         val builder = Notification.Builder(this, CHANNEL)
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         builder.setSmallIcon(android.R.drawable.ic_media_play)
@@ -358,6 +433,15 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        // Reclaiming a detached, paused service must not stop the live Rust
+        // registration. A later resume will start and attach a new service.
+        active?.let { player ->
+            if (focus.preservePausedRegistration(foreground, player.ready != null, lastPublishedState) &&
+                NativePlayback.owns(player, this)) {
+                player.state.put("state", "paused")
+                NativePlayback.retiring(this)
+            }
+        }
         main.removeCallbacks(watchdog)
         releaseFocus()
         if (wake.isHeld) wake.release()
