@@ -102,26 +102,55 @@ impl Backend {
     }
     /// Rehydrate transfers after a WebView reload without starting any downloads.
     pub async fn downloads(&self, session_id: Uuid) -> Result<Vec<DownloadInfo>, ApiError> {
-        let guard = self.session.lock().await;
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-        check_session(session, session_id)?;
-        session
-            .service
-            .as_ref()
-            .map_or(Ok(Vec::new()), VaultService::downloads)
+        self.read_storage_snapshot(
+            session_id,
+            |session| session.service.clone(),
+            |service| service.downloads(),
+        )
+        .await
     }
     pub async fn cached_media(
         &self,
         session_id: Uuid,
     ) -> Result<Vec<vault_media::CacheEntry>, ApiError> {
+        self.read_storage_snapshot(
+            session_id,
+            |session| Some(session.cache.clone()),
+            |cache| Ok(cache.entries()?),
+        )
+        .await
+    }
+
+    /// Clone only the profile-owned handle under the session lock. The cache
+    /// and download indexes have synchronous locks of their own; waiting for
+    /// them or cloning their contents must not block playback or a profile switch.
+    async fn read_storage_snapshot<H: Send + 'static, T: Send + 'static>(
+        &self,
+        session_id: Uuid,
+        select: impl FnOnce(&Session) -> Option<H>,
+        read: impl FnOnce(H) -> Result<Vec<T>, ApiError> + Send + 'static,
+    ) -> Result<Vec<T>, ApiError> {
+        let handle = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            select(session)
+        };
+        // A profile without a service has no transfers; avoid scheduling work.
+        let Some(handle) = handle else {
+            return Ok(Vec::new());
+        };
+        let result = tokio::task::spawn_blocking(move || read(handle))
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
         let guard = self.session.lock().await;
         let session = guard
             .as_ref()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(session, session_id)?;
-        Ok(session.cache.entries()?)
+        result
     }
     pub async fn storage_usage(
         &self,
@@ -221,6 +250,163 @@ impl Backend {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn storage_reads_leave_session_available_while_blocking_worker_is_busy() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let backend = Backend::new(ProfileStore::at(root.path()).unwrap(), "missing-tdjson.so");
+            let profile = backend.create_profile("Cache".into()).unwrap();
+            let session_id = backend
+                .switch_profile(profile.profile_id)
+                .await
+                .unwrap()
+                .context
+                .session_id;
+            let source = root.path().join("audio");
+            std::fs::write(&source, b"abc").unwrap();
+            let cache = backend.session.lock().await.as_ref().unwrap().cache.clone();
+            let entry = cache
+                .insert(
+                    "track/source".into(),
+                    &source,
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    true,
+                )
+                .unwrap()
+                .entry
+                .clone();
+            let binding = Binding {
+                vault_id: Uuid::new_v4(),
+                owner_id: vault_domain::UserId::new(42).unwrap(),
+                chat_id: vault_domain::ChatId::new(-100).unwrap(),
+            };
+            let server = vault_testkit::FakeServer::new(binding.chat_id, binding.owner_id);
+            let context = backend.context().await.unwrap();
+            let service = VaultService::start(
+                SyncEngine::new(
+                    server.client().unwrap(),
+                    Database::memory(binding).unwrap(),
+                    "fixture".into(),
+                ),
+                context,
+                EventBus::default(),
+            );
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            started_rx.await.unwrap();
+            let mut cached = Box::pin(backend.cached_media(session_id));
+            tokio::select! {
+                biased;
+                _ = &mut cached => panic!("cache scan ran on async executor"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(backend.downloads(session_id).await.unwrap().is_empty());
+            backend.session.lock().await.as_mut().unwrap().service = Some(service);
+            let mut downloads = Box::pin(backend.downloads(session_id));
+            tokio::select! {
+                biased;
+                _ = &mut downloads => panic!("download snapshot ran on async executor"),
+                _ = std::future::ready(()) => {}
+            }
+            let state =
+                tokio::time::timeout(Duration::from_secs(3), backend.playback_state(session_id))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(state, vault_media::PlaybackState::Idle));
+            release_tx.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(cached.await.unwrap(), vec![entry]);
+            assert!(downloads.await.unwrap().is_empty());
+            backend.shutdown().await.unwrap();
+        });
+    }
+
+    #[tokio::test]
+    async fn blocked_storage_snapshot_allows_playback_and_rejects_detached_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = Backend::new(ProfileStore::at(root.path()).unwrap(), "missing-tdjson.so");
+        let first = backend.create_profile("First".into()).unwrap();
+        let second = backend.create_profile("Second".into()).unwrap();
+        let session_id = backend
+            .switch_profile(first.profile_id)
+            .await
+            .unwrap()
+            .context
+            .session_id;
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = backend.clone();
+        let snapshot = tokio::spawn(async move {
+            worker
+                .read_storage_snapshot(
+                    session_id,
+                    |session| Some(session.cache.clone()),
+                    move |cache| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Ok(cache.entries()?)
+                    },
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), started_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let state =
+            tokio::time::timeout(Duration::from_secs(3), backend.playback_state(session_id))
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(state, vault_media::PlaybackState::Idle));
+        assert!(!snapshot.is_finished());
+        let next = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.switch_profile(second.profile_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(next.context.session_id, session_id);
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            snapshot.await.unwrap().unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert!(
+            backend
+                .cached_media(next.context.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backend
+                .downloads(next.context.session_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            backend.downloads(session_id).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        backend.shutdown().await.unwrap();
+    }
+
     #[test]
     fn accounting_includes_nested_files_but_never_follows_links()
     -> Result<(), Box<dyn std::error::Error>> {
