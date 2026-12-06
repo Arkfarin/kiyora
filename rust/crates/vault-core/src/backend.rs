@@ -1008,9 +1008,15 @@ impl Backend {
                         let state = changes.borrow_and_update().clone();
                         match state {
                             vault_media::PlaybackState::Playing { track_id: id, .. }
-                                if id == track_id => return true,
-                            vault_media::PlaybackState::Failed { track_id: Some(id), .. }
-                                if id == track_id => return false,
+                                if id == track_id =>
+                            {
+                                return true;
+                            }
+                            vault_media::PlaybackState::Failed {
+                                track_id: Some(id), ..
+                            } if id == track_id => {
+                                return false;
+                            }
                             _ => {}
                         }
                         if changes.changed().await.is_err() {

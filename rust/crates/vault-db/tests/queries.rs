@@ -474,10 +474,7 @@ fn local_queries_preserve_forest_order_and_page_catalogues() {
     assert_eq!(detail.items[2].move_up_after, Some(a));
     assert_eq!(detail.items[2].next_entry_id, None);
     assert_eq!(db.playlists(Some("Play"), 0, 5).unwrap().len(), 1);
-    let filtered = db
-        .playlist_search(playlist, "Sing", 1, 1)
-        .unwrap()
-        .unwrap();
+    let filtered = db.playlist_search(playlist, "Sing", 1, 1).unwrap().unwrap();
     assert_eq!(filtered.total, 3); // Duplicate occurrences are not collapsed.
     assert_eq!(filtered.items[0].entry.entry_id, c);
     assert_eq!(filtered.items[0].position, 1);
