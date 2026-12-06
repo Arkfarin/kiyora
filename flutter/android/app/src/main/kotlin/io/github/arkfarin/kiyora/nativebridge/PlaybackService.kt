@@ -34,26 +34,39 @@ internal class PlaybackFocusState {
     var resumePending = false
         private set
     private var resumeDispatched = false
+    private var resumeInvalidated = false
+    // A resume sent to Rust cannot be removed from its command queue. If
+    // headphones disconnect or the user cancels in the meantime, reject its
+    // next focus acquisition rather than restarting sound on the speaker.
+    private var rejectQueuedResume = false
 
     fun acquired(success: Boolean) {
         granted = success
         allowed = success
         resumePending = false
         resumeDispatched = false
+        resumeInvalidated = false
     }
 
     // Focus acquisition authorizes playback before Rust publishes its next
     // state update. In particular, a resume may still report "paused".
     fun lost(transient: Boolean, wasPlaying: Boolean = allowed) {
+        if (!transient) cancelResume()
+        else if (resumeDispatched) resumeInvalidated = true
         resumePending = transient && (resumePending || (allowed && wasPlaying))
         granted = false
         allowed = false
-        resumeDispatched = false
+        // Keep an already queued resume fenced across another transient loss.
+        // A second gain must not queue a duplicate before the first is handled.
     }
 
     fun gained(): Boolean {
         granted = true
-        if (!resumePending || resumeDispatched) return false
+        return dispatchPendingResume()
+    }
+
+    fun dispatchPendingResume(): Boolean {
+        if (!granted || !resumePending || resumeDispatched) return false
         resumeDispatched = true
         return true
     }
@@ -61,17 +74,47 @@ internal class PlaybackFocusState {
     fun paused() { allowed = false }
 
     fun cancelResume() {
+        if (resumeDispatched) rejectQueuedResume = true
         resumePending = false
         resumeDispatched = false
+        resumeInvalidated = false
     }
 
-    fun released() { acquired(false) }
+    fun resumeNotSent() {
+        resumeDispatched = false
+        resumeInvalidated = false
+    }
+
+    fun mayAcquire(): Boolean {
+        if (rejectQueuedResume) {
+            rejectQueuedResume = false
+            return false
+        }
+        if (resumeDispatched && (!granted || resumeInvalidated)) {
+            // A second loss has queued a newer pause, so the first resume
+            // must not authorize PCM even if focus has already returned.
+            resumeNotSent()
+            return false
+        }
+        return true
+    }
+
+    fun released() {
+        cancelResume()
+        granted = false
+        allowed = false
+    }
 
     fun publishedKind(kind: String): String =
         if (!allowed && (kind == "playing" || kind == "buffering")) "paused" else kind
 
     fun preservePausedRegistration(foreground: Boolean, beginPending: Boolean, lastPublished: String?): Boolean =
         !foreground && !allowed && !beginPending && lastPublished == "paused"
+
+    fun preserveAfterRejectedPromotion(action: String?, beginPending: Boolean, reportedKind: String): Boolean =
+        action in listOf(NativePlayback.RESUME, NativePlayback.NEXT, NativePlayback.PREVIOUS) &&
+            preservePausedRegistration(false, beginPending, reportedKind)
+
 }
 
 /** OS integration for the Rust PCM engine. No WebView audio and no second decoder. */
@@ -79,6 +122,12 @@ class PlaybackService : Service() {
     companion object {
         private const val CHANNEL = "kiyora.playback"
         private const val NOTIFICATION = 48151
+        // The detached paused service can be reclaimed before an already
+        // queued native resume arrives. Keep its revocation with the Rust
+        // registration, not with the Android Service instance. Weak keys
+        // release closed registrations without retaining their Context.
+        // Like NativePlayback, all accesses are on the main looper.
+        private val focusStates = java.util.WeakHashMap<NativePlayback.Registration, PlaybackFocusState>()
     }
     private val main = Handler(Looper.getMainLooper())
     private lateinit var audio: AudioManager
@@ -89,7 +138,7 @@ class PlaybackService : Service() {
         private set
     private var focusRequest: AudioFocusRequest? = null
     private var focusEpoch = Any()
-    private val focus = PlaybackFocusState()
+    private var focus = PlaybackFocusState()
     private var artwork: Bitmap? = null
     private var artworkTrack: String? = null
     private val transportActions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_STOP or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS
@@ -145,8 +194,18 @@ class PlaybackService : Service() {
         try {
             if (intent?.action == NativePlayback.STOP && active?.owner == owner) cancelFocusResume()
             if (owner == null || !NativePlayback.started(this, owner, intent.action)) stopSelfResult(startId)
-        } catch (_: Exception) {
-            active?.let { NativePlayback.control(it, "stop") }
+        } catch (error: Exception) {
+            val player = active
+            val preserve = (error is IllegalStateException || error is SecurityException) &&
+                player != null && NativePlayback.owns(player, this) &&
+                focus.preserveAfterRejectedPromotion(intent?.action, player.ready != null, player.state.optString("state"))
+            if (preserve) {
+                android.util.Log.w("KiyoraPlayback", "Paused foreground promotion rejected", error)
+            } else {
+                player?.let { NativePlayback.control(it, "stop") }
+            }
+            // Retiring a detached paused registration leaves Rust's queue and
+            // position intact; a later foreground app resume can reattach.
             stopPlayback()
         }
         // Android must not recreate an empty service without its Rust player.
@@ -158,10 +217,15 @@ class PlaybackService : Service() {
             releaseFocus()
             if (wake.isHeld) wake.release()
             lastPublishedState = null
+            artwork = null
+            artworkTrack = null
             session?.release()
             session = null
             pendingIntents.forEach { it.cancel() }
             pendingIntents.clear()
+        }
+        if (active !== registration) {
+            focus = focusStates.getOrPut(registration) { PlaybackFocusState() }
         }
         active = registration
         if (session == null) {
@@ -231,7 +295,7 @@ class PlaybackService : Service() {
         foreground = true
     }
 
-    private fun promoteAndControl(registration: NativePlayback.Registration, action: String) {
+    private fun promoteAndControl(registration: NativePlayback.Registration, action: String, automaticResume: Boolean = false) {
         try {
             promote()
             NativePlayback.control(registration, action)
@@ -239,15 +303,41 @@ class PlaybackService : Service() {
             // Android can reject a background foreground-service promotion.
             // Keep a paused registration resumable from the foreground app.
             android.util.Log.w("KiyoraPlayback", "Foreground promotion rejected", error)
+            if (automaticResume) focus.resumeNotSent()
             cancelFocusResume()
         } catch (error: SecurityException) {
             android.util.Log.w("KiyoraPlayback", "Foreground promotion not permitted", error)
+            if (automaticResume) focus.resumeNotSent()
             cancelFocusResume()
         }
     }
 
     internal fun acquirePlaybackFocus(): Boolean {
-        promote()
+        // A startForegroundService launch must be acknowledged even when
+        // the queued resume is rejected; completeBegin will pause/detach it.
+        try {
+            promote()
+        } catch (error: IllegalStateException) {
+            android.util.Log.w("KiyoraPlayback", "Playback foreground promotion rejected", error)
+            // completeBegin catches failures and pauses, but a newly started
+            // foreground service that cannot promote must also stop itself
+            // before Android's startForeground deadline. Do not stop Rust's
+            // paused registration just because background launch was denied.
+            if (!foreground) stopPlayback()
+            return false
+        } catch (error: SecurityException) {
+            android.util.Log.w("KiyoraPlayback", "Playback foreground promotion not permitted", error)
+            if (!foreground) stopPlayback()
+            return false
+        }
+        if (!focus.mayAcquire()) {
+            if (focus.dispatchPendingResume()) {
+                // Focus returned before the stale resume reached Rust.
+                // Append a new resume behind the already queued newer pause.
+                active?.let { promoteAndControl(it, "resume", automaticResume = true) }
+            }
+            return false
+        }
         if (!focus.granted) {
             // Explicit playback while focus is still interrupted supersedes the
             // previous request. Do not leave an abandoned listener in the stack.
@@ -264,7 +354,7 @@ class PlaybackService : Service() {
                             if (focus.gained()) {
                                 // The queued pause may still be reaching Rust.
                                 // Clear this flag only once resume acquires focus.
-                                promoteAndControl(registration, "resume")
+                                promoteAndControl(registration, "resume", automaticResume = true)
                             }
                         }
                         AudioManager.AUDIOFOCUS_LOSS,
@@ -350,7 +440,15 @@ class PlaybackService : Service() {
             // Publish the paused content through the same ordered path before
             // detaching; a direct notify() could be overwritten by an older
             // in-flight foreground notification carrying a Pause action.
-            promote()
+            try {
+                promote()
+            } catch (error: IllegalStateException) {
+                android.util.Log.w("KiyoraPlayback", "Paused foreground update rejected", error)
+                releaseFocus()
+            } catch (error: SecurityException) {
+                android.util.Log.w("KiyoraPlayback", "Paused foreground update not permitted", error)
+                releaseFocus()
+            }
             // Retain foreground eligibility during transient focus loss. On
             // Android 15 the focus-gain callback may arrive in the background.
             if (!focus.resumePending) {
