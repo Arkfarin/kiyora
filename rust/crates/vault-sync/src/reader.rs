@@ -209,6 +209,26 @@ impl ProjectionReader {
         .await
         .map_err(|_| SyncError::Worker)?
     }
+    pub async fn enqueue_local_edit(
+        &self,
+        op_id: Uuid,
+        entity_id: Uuid,
+        action: vault_domain::Action,
+        device_id: String,
+    ) -> Result<Command, SyncError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            db.lock()
+                .map_err(|_| SyncError::Worker)?
+                .enqueue_local_edit(op_id, entity_id, action, device_id)
+                .map_err(SyncError::Database)
+        })
+        .await
+        .map_err(|_| SyncError::Worker)?
+    }
+    pub async fn pending_local_edits(&self) -> Result<Vec<Command>, SyncError> {
+        self.read(Database::pending_local_edits).await
+    }
     pub async fn has_applied_operation(&self, op: Uuid) -> Result<bool, SyncError> {
         self.read(move |db| db.has_applied_operation(op)).await
     }

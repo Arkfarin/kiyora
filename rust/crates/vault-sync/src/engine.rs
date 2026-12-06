@@ -1014,7 +1014,32 @@ impl<T: Telegram> SyncEngine<T> {
         self.send_created_command(event, cancel).await
     }
 
-    /// Drain only locally queued favorites. Never retry an ambiguous send;
+    /// Explicit offline admission for a fully formed edit; callers must show
+    /// CREATED as pending, not as an applied metadata change.
+    pub async fn queue_local_edit(
+        &mut self,
+        op_id: Uuid,
+        entity_id: Uuid,
+        action: Action,
+        cancel: &CancellationToken,
+    ) -> Result<Command, SyncError> {
+        if cancel.is_cancelled() {
+            return Err(TelegramError::Cancelled.into());
+        }
+        let command = self
+            .reader()
+            .enqueue_local_edit(op_id, entity_id, action, self.device_id.clone())
+            .await?;
+        if let Err(error) = self.flush_local_favorites(cancel).await {
+            if matches!(error, SyncError::Database(_) | SyncError::Worker) {
+                return Err(error);
+            }
+            self.fail(&error);
+        }
+        Ok(self.command(op_id).await?.unwrap_or(command))
+    }
+
+    /// Drain locally queued favorites and edits. Never retry an ambiguous send;
     /// catch-up resolves it from the authoritative receipt if accepted.
     pub async fn flush_local_favorites(
         &mut self,
@@ -1028,7 +1053,13 @@ impl<T: Telegram> SyncEngine<T> {
             if !matches!(self.mode, RuntimeMode::OnlineReady | RuntimeMode::Syncing) {
                 return Ok(());
             }
-            let Some(command) = self.database(|db| db.next_local_favorite()).await? else {
+            let Some(command) = self
+                .database(|db| match db.next_local_favorite()? {
+                    Some(command) => Ok(Some(command)),
+                    None => db.next_local_edit(),
+                })
+                .await?
+            else {
                 return Ok(());
             };
             self.require_online(cancel).await?;

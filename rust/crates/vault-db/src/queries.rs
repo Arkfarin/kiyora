@@ -668,4 +668,27 @@ impl Database {
         }
         Ok(result)
     }
+    /// Explicit pending intent view. The authoritative track/playlist queries
+    /// continue to expose only real server revisions.
+    pub fn pending_local_edits(&self) -> Result<Vec<crate::Command>, DbError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let mut statement = tx.prepare(
+            "SELECT op_id FROM pending_edit_intents WHERE vault_id=?1 ORDER BY sequence",
+        )?;
+        let ids = statement
+            .query_map([self.binding.vault_id.to_string()], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        let mut commands = Vec::with_capacity(ids.len());
+        for id in ids {
+            commands.push(
+                self.command(Uuid::parse_str(&id).map_err(|_| DbError::Corrupt)?)?
+                    .ok_or(DbError::Corrupt)?,
+            );
+        }
+        tx.commit()?;
+        Ok(commands)
+    }
 }
