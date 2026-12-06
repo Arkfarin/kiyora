@@ -491,7 +491,7 @@ pub(crate) fn cached_download_status(
 ) -> Result<DownloadInfo, ApiError> {
     let key = media_cache_key(track_id, source_id);
     if let Some(cache) = cache
-        && let Some(lease) = cache.acquire(&key).map_err(ApiError::from)?
+        && let Some(lease) = cache.acquire_for_playback(&key).map_err(ApiError::from)?
     {
         return Ok(DownloadInfo {
             download_id: id,
@@ -1409,7 +1409,10 @@ async fn handle<T: Telegram + Clone + 'static>(
             }
             let cache = cache.ok_or_else(|| ApiError::new(ErrorCode::Storage))?;
             let key = media_cache_key(track_id, source_id);
-            if let Some(lease) = cache.acquire(&key).map_err(ApiError::from)? {
+            // Invalid cached media is a miss, not a fatal download error.
+            // Keep the old index entry until verified publication: the cache
+            // manager preserves its pin and refuses to replace leased files.
+            if let Some(lease) = cache.acquire_for_playback(&key).map_err(ApiError::from)? {
                 let info = DownloadInfo {
                     download_id,
                     track_id,
@@ -1430,6 +1433,16 @@ async fn handle<T: Telegram + Clone + 'static>(
                 if file.size < 0 || u64::try_from(file.size).ok() != Some(total) {
                     return Err(ApiError::new(ErrorCode::Integrity));
                 }
+                // Legacy sources may not carry a remote digest. A previously
+                // verified cache entry still supplies a checksum for repair.
+                let expected_sha = match expected_sha {
+                    Some(digest) => Some(digest),
+                    None => cache
+                        .entries()?
+                        .into_iter()
+                        .find(|entry| entry.key == key)
+                        .map(|entry| entry.sha256),
+                };
                 if let Ok(mut jobs) = downloads.lock()
                     && let Some(job) = jobs.get_mut(&download_id)
                 {
