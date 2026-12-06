@@ -71,6 +71,29 @@ Future<void> createPlaylist(
   });
 }
 
+Future<void> setTrackFavorite(
+  BackendController b,
+  String trackId,
+  bool value,
+) async {
+  if (!canWriteSharedLibrary(b)) return;
+  final session = b.sessionId;
+  await b.operate((op) async {
+    final operationId = await api.newOperationId();
+    if (b.session?.sessionId != session) return;
+    final result = await edits.edit(
+      sessionId: session,
+      operationId: operationId,
+      entityId: trackId,
+      edit: edits.LibraryEdit.favorite(setName: 'liked', value: value),
+      operation: op,
+    );
+    if (b.session?.sessionId != session) return;
+    b.commandResults.value = result;
+    if (result.state == edits.CommandState.applied) b.libraryRevision.value++;
+  });
+}
+
 Future<void> showTrackActions(
   BuildContext context,
   BackendController b,
@@ -81,14 +104,27 @@ Future<void> showTrackActions(
   String? entryId,
 }) async {
   final sessionId = b.session?.sessionId;
+  bool? liked;
+  if (sessionId != null && b.hasLibrary) {
+    try {
+      liked = (await b.likedTracks()).contains(track.id);
+    } catch (_) {
+      // Keep the other actions available if the local membership read fails.
+    }
+  }
+  if (!context.mounted || b.session?.sessionId != sessionId) return;
   final online = canWriteSharedLibrary(b);
-  const sharedActions = {'like', 'unlike', 'playlist', 'remove', 'edit'};
+  const sharedActions = {'favorite', 'playlist', 'remove', 'edit'};
   final actions = <(String, IconData, String)>[
     ('next', Icons.playlist_play, 'Воспроизвести следующим'),
     ('queue', Icons.queue_music, 'Добавить в очередь'),
     ('offline', Icons.download_outlined, 'Офлайн-доступ'),
-    ('like', Icons.favorite_border, 'Добавить в любимые'),
-    ('unlike', Icons.heart_broken_outlined, 'Убрать из любимых'),
+    if (liked != null)
+      (
+        'favorite',
+        liked ? Icons.favorite : Icons.favorite_border,
+        liked ? 'Убрать из любимых' : 'Добавить в любимые',
+      ),
     ('playlist', Icons.playlist_add, 'Добавить в плейлист'),
     if (playlistId != null && entryId != null)
       ('remove', Icons.playlist_remove, 'Убрать из плейлиста'),
@@ -170,20 +206,12 @@ Future<void> showTrackActions(
       await b.editQueue(
         api.QueueEdit.append(trackIds: [track.id], next: action == 'next'),
       );
-    case 'like':
-    case 'unlike':
-      await b.operate((op) async {
-        b.commandResults.value = await edits.edit(
-          sessionId: b.sessionId,
-          operationId: await api.newOperationId(),
-          entityId: track.id,
-          edit: edits.LibraryEdit.favorite(
-            setName: 'liked',
-            value: action == 'like',
-          ),
-          operation: op,
-        );
-      });
+    case 'favorite':
+      // Re-read after the menu was open; another device may have changed it.
+      final current = (await b.likedTracks()).contains(track.id);
+      if (b.session?.sessionId == sessionId) {
+        await setTrackFavorite(b, track.id, !current);
+      }
     case 'remove':
       await b.operate((op) async {
         b.commandResults.value = await edits.edit(

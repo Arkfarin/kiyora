@@ -6,9 +6,9 @@ import 'package:flutter/services.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/content.dart' as content;
-import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/widgets/selected_builder.dart';
 import '../library/track_actions.dart';
@@ -593,16 +593,6 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
     }
   }
 
-  Future<void> _favorite(content.TrackDetail detail) => b.operate((op) async {
-    b.commandResults.value = await edits.edit(
-      sessionId: b.sessionId,
-      operationId: await api.newOperationId(),
-      entityId: detail.id,
-      edit: const edits.LibraryEdit.favorite(setName: 'liked', value: true),
-      operation: op,
-    );
-  });
-
   Widget _header() => GestureDetector(
     behavior: HitTestBehavior.opaque,
     onVerticalDragUpdate: (details) => setState(() {
@@ -735,13 +725,26 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
               ),
             ),
             ListenableBuilder(
-              listenable: b,
-              builder: (context, _) => IconButton(
-                tooltip: 'Добавить в любимые',
-                onPressed: track == null || b.busy
-                    ? null
-                    : () => _favorite(track),
-                icon: const Icon(Icons.favorite_border, size: 28),
+              listenable: Listenable.merge([b, b.libraryRevision]),
+              builder: (context, _) => FutureBuilder<Set<String>>(
+                future: track == null || !b.hasLibrary ? null : b.likedTracks(),
+                builder: (context, snapshot) {
+                  final ready = snapshot.connectionState == ConnectionState.done &&
+                      snapshot.hasData &&
+                      track != null;
+                  final liked = ready && snapshot.data!.contains(track.id);
+                  return IconButton(
+                    tooltip: liked ? 'Убрать из любимых' : 'Добавить в любимые',
+                    onPressed: !ready || !canWriteSharedLibrary(b)
+                        ? null
+                        : () => setTrackFavorite(b, track.id, !liked),
+                    icon: Icon(
+                      liked ? Icons.favorite : Icons.favorite_border,
+                      size: 28,
+                      color: liked ? theme.colorScheme.primary : null,
+                    ),
+                  );
+                },
               ),
             ),
           ],

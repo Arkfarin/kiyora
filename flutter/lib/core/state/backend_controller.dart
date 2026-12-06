@@ -34,6 +34,8 @@ class BackendController extends ChangeNotifier {
   auth.Operation? _operation;
   int _epoch = 0;
   int _trackRequest = 0;
+  (String, int)? _likedKey;
+  Future<Set<String>>? _likedTracks;
   int _authRequest = 0;
   bool _closing = false;
   Future<void>? _starting;
@@ -158,6 +160,8 @@ class BackendController extends ChangeNotifier {
     playback.value = const api.Playback.idle();
     queue.value = null;
     currentTrack.value = null;
+    _likedKey = null;
+    _likedTracks = null;
     syncRunning.value = false;
     commandResults.value = null;
     notifyListeners();
@@ -388,6 +392,42 @@ class BackendController extends ChangeNotifier {
         notifyListeners();
       }
     }
+  }
+
+  /// A single paged local read per library revision, shared by the player
+  /// and track menus. Never request membership separately for every row.
+  Future<Set<String>> likedTracks() {
+    final key = (sessionId, libraryRevision.value);
+    if (_likedKey == key && _likedTracks != null) return _likedTracks!;
+    _likedKey = key;
+    final pending = _readLikedTracks(key);
+    _likedTracks = pending;
+    return pending;
+  }
+
+  Future<Set<String>> _readLikedTracks((String, int) key) async {
+    final ids = <String>{};
+    var offset = 0;
+    while (!_closing &&
+        session?.sessionId == key.$1 &&
+        libraryRevision.value == key.$2) {
+      final page = await edits.favorites(
+        sessionId: key.$1,
+        setName: 'liked',
+        offset: offset,
+        limit: 500,
+      );
+      ids.addAll(page.tracks.map((track) => track.id));
+      offset += page.tracks.length;
+      if (page.tracks.isEmpty || BigInt.from(offset) >= page.total) {
+        if (session?.sessionId == key.$1 &&
+            libraryRevision.value == key.$2) {
+          return ids;
+        }
+        break;
+      }
+    }
+    throw StateError('Library changed while reading favorites');
   }
 
   /// User commands aren't automatically replayed after timeout.
