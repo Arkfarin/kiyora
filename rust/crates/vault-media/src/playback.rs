@@ -1,6 +1,6 @@
 use crate::{
     CacheLease, MediaError, PlaybackInput,
-    pcm::{PcmController, PcmSource},
+    pcm::{PcmController, PcmSequence, PcmSource},
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -173,12 +173,125 @@ mod prepared_tests {
         wait_ready(&next);
         assert_eq!(first.controller.position_ms(), 0);
         assert_eq!(next.controller.position_ms(), 0);
-        let samples: Vec<_> = first.source.chain(next.source).collect();
+        let fence = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::pcm::BOUNDARY_PENDING,
+        ));
+        let samples: Vec<_> =
+            PcmSequence::new(first.source, Some((next.source, fence.clone()))).collect();
         assert_eq!(samples.len(), 1920);
         assert!(samples[..960].iter().all(|s| *s == 0.25));
         assert!(samples[960..].iter().all(|s| *s == -0.25));
         assert_eq!(first.controller.underruns(), 0);
         assert_eq!(next.controller.underruns(), 0);
+        assert_eq!(fence.load(Ordering::Acquire), crate::pcm::BOUNDARY_ADOPTED);
+        assert_eq!(first.controller.listened_ms(), 10);
+        assert_eq!(next.controller.listened_ms(), 10);
+    }
+
+    #[test]
+    fn cancelled_boundary_does_not_consume_duplicate_occurrence() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let mut next = prepare_tone(&cache, root.path(), -8192);
+        next.metadata.track_id = first.metadata.track_id;
+        wait_ready(&first);
+        wait_ready(&next);
+        let fence = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::pcm::BOUNDARY_PENDING,
+        ));
+        let mut sequence = PcmSequence::new(first.source, Some((next.source, fence.clone())));
+        assert_eq!(sequence.next(), Some(0.25));
+        assert!(
+            fence
+                .compare_exchange(
+                    crate::pcm::BOUNDARY_PENDING,
+                    crate::pcm::BOUNDARY_CANCELLED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok()
+        );
+        let tail: Vec<_> = sequence.collect();
+        assert_eq!(tail.len(), 959);
+        assert!(tail.iter().all(|s| *s == 0.25));
+        assert_eq!(next.controller.listened_ms(), 0);
+        assert_eq!(next.controller.position_ms(), 0);
+    }
+
+    #[test]
+    fn seek_invalidates_armed_boundary_even_if_successor_is_ready() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let first = prepare_tone(&cache, root.path(), 8192);
+        let next = prepare_tone(&cache, root.path(), -8192);
+        wait_ready(&first);
+        wait_ready(&next);
+        let fence = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::pcm::BOUNDARY_PENDING,
+        ));
+        let sequence = PcmSequence::new(first.source, Some((next.source, fence.clone())));
+        first.controller.seek(5).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !first.controller.ready() {
+            assert_eq!(first.controller.failure(), None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let samples: Vec<_> = sequence.take(1921).collect();
+        assert!(!samples.is_empty());
+        assert!(samples.len() <= 960);
+        assert!(samples.iter().all(|s| *s == 0.25));
+        assert_eq!(
+            fence.load(Ordering::Acquire),
+            crate::pcm::BOUNDARY_CANCELLED
+        );
+        assert_eq!(next.controller.listened_ms(), 0);
+    }
+
+    #[test]
+    fn decoder_error_does_not_authorize_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        let path = root.path().join("invalid.bin");
+        let bytes = b"not an audio stream";
+        std::fs::write(&path, bytes).unwrap();
+        let lease = cache
+            .insert(
+                "invalid".into(),
+                &path,
+                &hex::encode(Sha256::digest(bytes)),
+                false,
+            )
+            .unwrap();
+        let first = PreparedPlayback::start(
+            PlaybackMetadata {
+                track_id: Uuid::new_v4(),
+                title: String::new(),
+                performer: String::new(),
+                duration_ms: 1000,
+            },
+            PlaybackInput::Cached(lease),
+            0,
+        )
+        .unwrap();
+        let next = prepare_tone(&cache, root.path(), -8192);
+        wait_ready(&next);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while first.failure().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let fence = Arc::new(std::sync::atomic::AtomicU8::new(
+            crate::pcm::BOUNDARY_PENDING,
+        ));
+        let mut sequence = PcmSequence::new(first.source, Some((next.source, fence.clone())));
+        assert_eq!(sequence.next(), None);
+        assert_eq!(
+            fence.load(Ordering::Acquire),
+            crate::pcm::BOUNDARY_CANCELLED
+        );
+        assert_eq!(next.controller.listened_ms(), 0);
     }
 
     #[test]
@@ -631,8 +744,9 @@ impl PlaybackEngine {
                                 break;
                             }
                             let next = rodio::Sink::connect_new(output.mixer());
+                            next.pause();
                             next.set_volume(volume);
-                            next.append(source);
+                            next.append(PcmSequence::new(source, None));
                             // Keep the current decoder audible until the new
                             // decoder, output and native transport all succeed.
                             // Rejecting a replacement must not consume its

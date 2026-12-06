@@ -7,7 +7,7 @@ use std::{
     io::{self, BufReader, Read, Seek, SeekFrom},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -159,6 +159,7 @@ struct Shared {
     stopped: AtomicBool,
     epoch: AtomicU64,
     terminal_epoch: AtomicU64,
+    clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
     listened_samples: AtomicU64,
@@ -238,6 +239,7 @@ impl PcmController {
             stopped: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             terminal_epoch: AtomicU64::new(u64::MAX),
+            clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
             listened_samples: AtomicU64::new(0),
@@ -529,6 +531,118 @@ impl Drop for PcmSource {
     }
 }
 
+/// One-shot authorization shared with the queue owner. Cancellation and
+/// boundary adoption compete for the same atomic transition. Once adoption
+/// wins, transport commands must target the successor or stop the sink.
+pub(crate) const BOUNDARY_PENDING: u8 = 0;
+pub(crate) const BOUNDARY_ADOPTED: u8 = 1;
+pub(crate) const BOUNDARY_CANCELLED: u8 = 2;
+
+/// Retain both sources across the boundary; the mixer neither allocates nor
+/// destroys a decoder while switching between their identical PCM formats.
+/// The owner must retain both controllers and reconcile the adoption before
+/// allowing navigation or publishing progress for the successor.
+pub(crate) struct PcmSequence {
+    first: PcmSource,
+    next: Option<(PcmSource, Arc<AtomicU8>)>,
+    adopted: bool,
+    first_epoch: u64,
+}
+
+impl PcmSequence {
+    pub(crate) fn new(first: PcmSource, next: Option<(PcmSource, Arc<AtomicU8>)>) -> Self {
+        let first_epoch = first.shared.epoch.load(Ordering::Acquire);
+        Self {
+            first,
+            next,
+            adopted: false,
+            first_epoch,
+        }
+    }
+
+    fn cancel(fence: &AtomicU8) {
+        let _ = fence.compare_exchange(
+            BOUNDARY_PENDING,
+            BOUNDARY_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
+impl Iterator for PcmSequence {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.adopted {
+            return self.next.as_mut()?.0.next();
+        }
+        if let Some(sample) = self.first.next() {
+            return Some(sample);
+        }
+        let (next, fence) = self.next.as_mut()?;
+        let shared = &self.first.shared;
+        let next_available = next.shared.ring.len();
+        let next_terminal = next.shared.terminal_epoch.load(Ordering::Acquire) == 0;
+        let next_clean = next.shared.clean_end_epoch.load(Ordering::Acquire) == 0;
+        // Failure, cancellation, seek and partial frames cannot authorize a
+        // handoff. No queue mutex or native media API belongs in this path.
+        if shared.stopped.load(Ordering::Acquire)
+            || shared.epoch.load(Ordering::Acquire) != self.first_epoch
+            || shared.clean_end_epoch.load(Ordering::Acquire) != self.first_epoch
+            || self.first.phase != 0
+            || next.shared.stopped.load(Ordering::Acquire)
+            || next.shared.epoch.load(Ordering::Acquire) != 0
+            || (next_terminal && !next_clean)
+            || next_available == 0
+            || (next_available < 2 && !next_terminal)
+        {
+            Self::cancel(fence);
+            return None;
+        }
+        if fence
+            .compare_exchange(
+                BOUNDARY_PENDING,
+                BOUNDARY_ADOPTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        self.adopted = true;
+        next.next()
+    }
+}
+
+impl Drop for PcmSequence {
+    fn drop(&mut self) {
+        if let Some((_, fence)) = &self.next {
+            Self::cancel(fence);
+        }
+    }
+}
+
+impl Source for PcmSequence {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        CHANNELS
+    }
+    fn sample_rate(&self) -> u32 {
+        RATE
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        if self.next.is_some() {
+            None
+        } else {
+            self.first.total_duration()
+        }
+    }
+}
+
 fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let failed = Arc::new(AtomicBool::new(false));
     let mut decoder = None;
@@ -635,6 +749,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
         match result {
             Ok(()) if block.is_empty() => {
                 queue.eof = true;
+                shared.clean_end_epoch.store(epoch, Ordering::Release);
                 shared.terminal_epoch.store(epoch, Ordering::Release);
             }
             Ok(()) => shared.ring.push(epoch, &block),
