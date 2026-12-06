@@ -28,6 +28,17 @@ class HomeView extends StatefulWidget {
 enum _HomeTracksContext { library, favorites, listeningHistory }
 
 class _HomeViewState extends State<HomeView> {
+  api.Session? _session;
+  int _generation = 0;
+
+  // Sliver children may subscribe after a request has already failed.
+  // Attach an error handler immediately; FutureBuilder still sees the error.
+  Future<T> _request<T>(Future<T> Function() load) {
+    final future = Future<T>.sync(load);
+    future.ignore();
+    return future;
+  }
+
   late Future<List<api.Track>> _tracksFuture;
   late Future<List<content.Playlist>> _playlistsFuture;
   late Future<List<api.Track>> _recentFuture;
@@ -38,114 +49,133 @@ class _HomeViewState extends State<HomeView> {
   void initState() {
     super.initState();
     _refresh();
-    widget.backend.libraryRevision.addListener(_refresh);
-    widget.backend.favoriteRevision.addListener(_retryLiked);
+    _subscribe(widget.backend);
   }
 
   @override
   void dispose() {
-    widget.backend.libraryRevision.removeListener(_refresh);
-    widget.backend.favoriteRevision.removeListener(_retryLiked);
+    _unsubscribe(widget.backend);
     super.dispose();
   }
 
-  void _refresh() {
-    final b = widget.backend;
-    final id = b.sessionId;
-    // Each section owns its own request and error state. A slow Telegram
-    // projection (or one broken catalogue) cannot blank the whole home page.
-    final tracks = api.library_(
-      sessionId: id,
-      query: null,
-      offset: 0,
-      limit: 12,
-    );
-    final playlists = content.playlists(
-      sessionId: id,
-      query: null,
-      offset: 0,
-      limit: 6,
-    );
-    final recent = content.recentlyPlayed(sessionId: id, limit: 12);
-    final liked = edits
-        .favorites(sessionId: id, setName: 'liked', offset: 0, limit: 12)
-        .then((page) => page.tracks);
-    final albums = content.albums(
-      sessionId: id,
-      query: '',
-      offset: 0,
-      limit: 12,
-    );
-    final artists = content.artists(
-      sessionId: id,
-      query: '',
-      offset: 0,
-      limit: 12,
-    );
-    void update() {
-      _tracksFuture = tracks;
-      _playlistsFuture = playlists;
-      _recentFuture = recent;
-      _likedFuture = liked;
-      _albumsFuture = albums;
-      _artistsFuture = artists;
-    }
+  void _subscribe(BackendController backend) {
+    backend.addListener(_sessionChanged);
+    backend.libraryRevision.addListener(_refresh);
+    backend.favoriteRevision.addListener(_favoriteChanged);
+  }
 
-    if (mounted) {
-      setState(update);
+  void _unsubscribe(BackendController backend) {
+    backend.removeListener(_sessionChanged);
+    backend.libraryRevision.removeListener(_refresh);
+    backend.favoriteRevision.removeListener(_favoriteChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant HomeView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != widget.backend) {
+      _unsubscribe(oldWidget.backend);
+      _subscribe(widget.backend);
+      _session = null;
+      _generation++;
+      _refresh();
     } else {
-      update();
+      _sessionChanged();
     }
   }
 
-  void _retryTracks() => setState(() {
-    _tracksFuture = api.library_(
-      sessionId: widget.backend.sessionId,
-      query: null,
-      offset: 0,
-      limit: 12,
+  void _sessionChanged() {
+    if (_session != widget.backend.session) _refresh();
+  }
+
+  void _favoriteChanged() {
+    if (_session != widget.backend.session) {
+      _refresh();
+    } else if (_session != null) {
+      _retryLiked();
+    }
+  }
+
+  void _refresh() {
+    setState(() {
+      final session = widget.backend.session;
+      if (_session != session) {
+        _session = session;
+        _generation++;
+      }
+      if (session == null) return;
+      _loadTracks();
+      _loadPlaylists();
+      _loadRecent();
+      _loadLiked();
+      _loadAlbums();
+      _loadArtists();
+    });
+  }
+
+  String get _id => _session!.sessionId;
+
+  void _loadTracks() {
+    final id = _id;
+    _tracksFuture = _request(
+      () => api.library_(sessionId: id, query: null, offset: 0, limit: 12),
     );
-  });
-  void _retryPlaylists() => setState(() {
-    _playlistsFuture = content.playlists(
-      sessionId: widget.backend.sessionId,
-      query: null,
-      offset: 0,
-      limit: 6,
+  }
+
+  void _loadPlaylists() {
+    final id = _id;
+    _playlistsFuture = _request(
+      () => content.playlists(sessionId: id, query: null, offset: 0, limit: 6),
     );
-  });
-  void _retryRecent() => setState(() {
-    _recentFuture = content.recentlyPlayed(
-      sessionId: widget.backend.sessionId,
-      limit: 12,
+  }
+
+  void _loadRecent() {
+    final id = _id;
+    _recentFuture = _request(
+      () => content.recentlyPlayed(sessionId: id, limit: 12),
     );
-  });
-  void _retryLiked() => setState(() {
-    _likedFuture = edits
-        .favorites(
-          sessionId: widget.backend.sessionId,
-          setName: 'liked',
-          offset: 0,
-          limit: 12,
-        )
-        .then((page) => page.tracks);
-  });
-  void _retryAlbums() => setState(() {
-    _albumsFuture = content.albums(
-      sessionId: widget.backend.sessionId,
-      query: '',
-      offset: 0,
-      limit: 12,
+  }
+
+  void _loadLiked() {
+    final id = _id;
+    _likedFuture = _request(
+      () async => (await edits.favorites(
+        sessionId: id,
+        setName: 'liked',
+        offset: 0,
+        limit: 12,
+      )).tracks,
     );
-  });
-  void _retryArtists() => setState(() {
-    _artistsFuture = content.artists(
-      sessionId: widget.backend.sessionId,
-      query: '',
-      offset: 0,
-      limit: 12,
+  }
+
+  void _loadAlbums() {
+    final id = _id;
+    _albumsFuture = _request(
+      () => content.albums(sessionId: id, query: '', offset: 0, limit: 12),
     );
-  });
+  }
+
+  void _loadArtists() {
+    final id = _id;
+    _artistsFuture = _request(
+      () => content.artists(sessionId: id, query: '', offset: 0, limit: 12),
+    );
+  }
+
+  void _retry(void Function() load) {
+    if (_session != widget.backend.session) {
+      _refresh();
+    } else if (_session != null) {
+      setState(load);
+    }
+  }
+
+  void _retryTracks() => _retry(_loadTracks);
+  void _retryPlaylists() => _retry(_loadPlaylists);
+  void _retryRecent() => _retry(_loadRecent);
+  void _retryLiked() => _retry(_loadLiked);
+  void _retryAlbums() => _retry(_loadAlbums);
+  void _retryArtists() => _retry(_loadArtists);
 
   Widget _loadingSection(String title) => SliverToBoxAdapter(
     child: Padding(
@@ -185,7 +215,8 @@ class _HomeViewState extends State<HomeView> {
   }) => FutureBuilder<List<T>>(
     future: future,
     builder: (context, snapshot) {
-      if (snapshot.hasError) {
+      if (snapshot.connectionState == ConnectionState.done &&
+          snapshot.hasError) {
         return _failedSection(title, snapshot.error, retry);
       }
       final items = snapshot.data;
@@ -198,6 +229,7 @@ class _HomeViewState extends State<HomeView> {
 
   @override
   Widget build(BuildContext context) {
+    if (_session == null) return const SizedBox.shrink();
     final nav = widget.navigation;
     final hour = DateTime.now().hour;
     final greeting = hour < 6
@@ -208,7 +240,7 @@ class _HomeViewState extends State<HomeView> {
         ? 'Добрый день'
         : 'Добрый вечер';
     final scroll = CustomScrollView(
-      key: const PageStorageKey('home'),
+      key: PageStorageKey(('home', _session!.profileId, _session!.sessionId)),
       physics: widget.mobile ? const AlwaysScrollableScrollPhysics() : null,
       slivers: [
         SliverPadding(
@@ -309,7 +341,8 @@ class _HomeViewState extends State<HomeView> {
         FutureBuilder<List<api.Track>>(
           future: _tracksFuture,
           builder: (context, snapshot) {
-            if (snapshot.hasError) {
+            if (snapshot.connectionState == ConnectionState.done &&
+                snapshot.hasError) {
               return _failedSection(
                 'Моя медиатека',
                 snapshot.error,
@@ -382,22 +415,26 @@ class _HomeViewState extends State<HomeView> {
         const SliverToBoxAdapter(child: SizedBox(height: 24)),
       ],
     );
-    return widget.mobile
-        ? RefreshIndicator(
-            onRefresh: () async {
-              // The independent sections continue loading after the gesture.
-              _refresh();
-            },
-            child: scroll,
-          )
-        : scroll;
+    return KeyedSubtree(
+      key: ValueKey(_generation),
+      child: widget.mobile
+          ? RefreshIndicator(
+              onRefresh: () async {
+                // The independent sections continue loading after the gesture.
+                _refresh();
+              },
+              child: scroll,
+            )
+          : scroll,
+    );
   }
 
   Widget _playlistTiles(MusicNavigation nav) =>
       FutureBuilder<List<content.Playlist>>(
         future: _playlistsFuture,
         builder: (context, snapshot) {
-          if (snapshot.hasError) {
+          if (snapshot.connectionState == ConnectionState.done &&
+              snapshot.hasError) {
             return Row(
               children: [
                 Expanded(child: Text(userErrorMessage(snapshot.error))),
@@ -557,17 +594,34 @@ class _HomeViewState extends State<HomeView> {
     List<api.Track> tracks, {
     VoidCallback? open,
     _HomeTracksContext playbackContext = _HomeTracksContext.library,
-  }) => _collection(title, [
-    for (final track in tracks)
-      _TrackCard(
-        backend: widget.backend,
-        track: track,
-        mobile: widget.mobile,
-        onTap: () => _playFromContext(playbackContext, track),
-        onMenu: () =>
-            showTrackActions(context, widget.backend, widget.navigation, track),
-      ),
-  ], open: open);
+  }) {
+    final backend = widget.backend;
+    final session = _session!;
+    final generation = _generation;
+    bool isCurrent() =>
+        mounted &&
+        identical(widget.backend, backend) &&
+        backend.session == session &&
+        _generation == generation;
+    return _collection(title, [
+      for (final track in tracks)
+        _TrackCard(
+          key: ValueKey(track.id),
+          sessionId: session.sessionId,
+          track: track,
+          mobile: widget.mobile,
+          onTap: () {
+            if (isCurrent()) _playFromContext(playbackContext, track);
+          },
+          onMenu: () {
+            if (isCurrent()) {
+              showTrackActions(context, backend, widget.navigation, track);
+            }
+          },
+        ),
+    ], open: open);
+  }
+
   Widget _collection(String title, List<Widget> cards, {VoidCallback? open}) =>
       SliverToBoxAdapter(
         child: Padding(
@@ -601,7 +655,11 @@ class _HomeViewState extends State<HomeView> {
                     ? 164 + MediaQuery.textScalerOf(context).scale(38)
                     : 236,
                 child: ListView.separated(
-                  key: PageStorageKey('home-collection:$title'),
+                  key: PageStorageKey((
+                    'home-collection',
+                    _session!.sessionId,
+                    title,
+                  )),
                   primary: false,
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   scrollDirection: Axis.horizontal,
@@ -665,13 +723,14 @@ class _QuickLink extends StatelessWidget {
 
 class _TrackCard extends StatefulWidget {
   const _TrackCard({
-    required this.backend,
+    super.key,
+    required this.sessionId,
     required this.track,
     required this.onTap,
     required this.onMenu,
     required this.mobile,
   });
-  final BackendController backend;
+  final String sessionId;
   final api.Track track;
   final VoidCallback onTap, onMenu;
   final bool mobile;
@@ -704,7 +763,7 @@ class _TrackCardState extends State<_TrackCard> {
                 Stack(
                   children: [
                     MusicArtwork(
-                      sessionId: widget.backend.sessionId,
+                      sessionId: widget.sessionId,
                       trackId: widget.track.id,
                       digest: widget.track.artworkDigest,
                       size: widget.mobile ? 128 : 160,
