@@ -266,6 +266,17 @@ impl VaultService {
             {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
+            // Best-effort automatic downloads must never create an unbounded
+            // backlog when the listener rapidly switches compositions.
+            if !info.pinned
+                && jobs
+                    .values()
+                    .filter(|job| !job.info.pinned && job.info.state == DownloadState::Downloading)
+                    .count()
+                    >= 2
+            {
+                return Err(ApiError::new(ErrorCode::Backpressure));
+            }
             prune_downloads(&mut jobs);
             jobs.insert(
                 *id,
@@ -358,10 +369,22 @@ impl VaultService {
         track_id: Uuid,
         source_id: Uuid,
     ) -> Result<DownloadInfo, ApiError> {
-        if let Ok(jobs) = self.downloads.lock()
-            && let Some(job) = jobs.get(&id)
-        {
-            return Ok(job.info.clone());
+        if let Ok(jobs) = self.downloads.lock() {
+            if let Some(job) = jobs
+                .get(&id)
+                .filter(|job| job.info.track_id == track_id && job.source_id == source_id)
+            {
+                return Ok(job.info.clone());
+            }
+            // The offline panel can attach to an automatically started
+            // download even when it does not yet know the job UUID.
+            if let Some(job) = jobs.values().find(|job| {
+                job.info.track_id == track_id
+                    && job.source_id == source_id
+                    && job.info.state == DownloadState::Downloading
+            }) {
+                return Ok(job.info.clone());
+            }
         }
         cached_download_status(self.cache.as_ref(), id, track_id, source_id)
     }
@@ -514,6 +537,7 @@ async fn run<T: Telegram + Clone + 'static>(
                     VaultRequest::SetMaintenanceConfig { config } => Some(config.clone()),
                     _ => None,
                 };
+                let background_download = matches!(&job.request, VaultRequest::DownloadForOffline { pinned: false, .. });
                 let download_id = match &job.request {
                     VaultRequest::DownloadForOffline { download_id, .. } => Some(*download_id),
                     _ => None,
@@ -523,7 +547,7 @@ async fn run<T: Telegram + Clone + 'static>(
                 if let (Some(id), Err(error)) = (download_id, &result) {
                     finish_download_error(id, error, &downloads, &context, &events);
                 }
-                if let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
+                if !background_download && let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
                 if result.is_ok() && let Some(config) = new_maintenance {
                     maintenance = config;
                     next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
@@ -1235,6 +1259,7 @@ async fn handle<T: Telegram + Clone + 'static>(
                     .map(|job| job.cancel.clone())
                     .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
                 let transport = engine.transport_clone();
+                let reader = engine.reader();
                 let cache = cache.clone();
                 let task_downloads = downloads.clone();
                 let task_events = events.clone();
@@ -1279,6 +1304,16 @@ async fn handle<T: Telegram + Clone + 'static>(
                             };
                             update_download(&task_downloads, info.clone());
                             task_events.emit(&task_context, EventData::Download(info));
+                            // Refresh the downloaded library filter once, after
+                            // verification, rather than on every range update.
+                            if let Ok(cursor) = reader.cursor().await {
+                                task_events.emit(
+                                    &task_context,
+                                    EventData::Library {
+                                        cursor: cursor.to_string(),
+                                    },
+                                );
+                            }
                         }
                         Err(error) => {
                             let error = ApiError::from(error);
@@ -1289,7 +1324,9 @@ async fn handle<T: Telegram + Clone + 'static>(
                                 &task_context,
                                 &task_events,
                             );
-                            task_events.emit(&task_context, EventData::Warning(error));
+                            if pinned {
+                                task_events.emit(&task_context, EventData::Warning(error));
+                            }
                         }
                     }
                 });

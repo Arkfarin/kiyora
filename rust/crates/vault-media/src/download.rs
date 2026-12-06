@@ -39,6 +39,14 @@ pub async fn download_to_cache<T: Telegram>(
     if cancel.is_cancelled() {
         return Err(vault_telegram::TelegramError::Cancelled.into());
     }
+    // Automatic cache fills use playback-sized ranges. TDLib serializes
+    // requests for the same file, so shorter ranges leave more opportunities
+    // for the decoder to acquire the file gate between background requests.
+    let range_bytes = if options.pinned {
+        RANGE_BYTES
+    } else {
+        crate::STREAM_CHUNK_BYTES as i64
+    };
     let total = u64::try_from(file.size).map_err(|_| MediaError::Range)?;
     let partial = cache.prepare_partial_download(
         &options.cache_key,
@@ -79,7 +87,7 @@ pub async fn download_to_cache<T: Telegram>(
                 vault_telegram::TelegramError::Cancelled,
             ));
         }
-        let limit = (file.size - offset).min(RANGE_BYTES);
+        let limit = (file.size - offset).min(range_bytes);
         let mut last_error = None;
         let range = {
             let mut downloaded = None;

@@ -487,7 +487,19 @@ impl EventFeed {
         tokio::select! {
             _ = self.closed.cancelled() => None,
             _ = self.runtime_closed.cancelled() => None,
-            item = async { self.subscription.lock().await.recv().await } => {
+            item = async {
+                let mut subscription = self.subscription.lock().await;
+                loop {
+                    let item = subscription.recv().await;
+                    // Offline panels poll progress directly. Forwarding each
+                    // range as Change::Refresh would rebuild the event feed.
+                    if !matches!(&item, Some(vault_core::EventDelivery::Event(event))
+                        if matches!(&event.data, vault_core::EventData::Download(_)))
+                    {
+                        break item;
+                    }
+                }
+            } => {
                 item.map(|item| match item {
                     vault_core::EventDelivery::ResyncRequired(lost) => Notification {
                         session: None, sequence: lost.after_sequence,

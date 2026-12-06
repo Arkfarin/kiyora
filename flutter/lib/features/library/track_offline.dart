@@ -187,6 +187,10 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
       }
     }
     if (!_valid || version != _version) return;
+    if (status.state == offline.Availability.downloading &&
+        widget.jobs[key]?.id != status.id) {
+      widget.jobs[key] = _Job(status.id);
+    }
     setState(() {
       _status = status;
       _error = null;

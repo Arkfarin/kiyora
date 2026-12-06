@@ -768,10 +768,12 @@ impl Backend {
         let lease = tokio::task::spawn_blocking(move || cache.acquire(&key))
             .await
             .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+        let needs_cache = lease.is_none();
         let input = match lease {
             Some(lease) => vault_media::PlaybackInput::Cached(lease),
             None => {
                 service
+                    .as_ref()
                     .ok_or_else(|| ApiError::new(ErrorCode::MediaUnavailable))?
                     .playback_input(track_id, source_id, cancel)
                     .await?
@@ -994,6 +996,30 @@ impl Backend {
                 .map_err(ApiError::from)?,
         );
         drop(guard);
+        if needs_cache && let Some(service) = service {
+            let playback_cancel = cancel.clone();
+            // Start only after playback has had a head start. Rapidly skipped
+            // tracks do not start downloads; once started, the service owns the
+            // job and cancels it when the profile is closed.
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = playback_cancel.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                }
+                let _ = service
+                    .request(
+                        VaultRequest::DownloadForOffline {
+                            download_id: Uuid::new_v4(),
+                            track_id,
+                            source_id,
+                            pinned: false,
+                        },
+                        &CancellationToken::new(),
+                    )
+                    .await;
+            });
+        }
         if self.playback_platform.is_some() && track.metadata.artwork.is_some() {
             let backend = self.clone();
             let cancel = cancel.clone();

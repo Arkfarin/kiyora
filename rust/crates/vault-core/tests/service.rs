@@ -1491,6 +1491,11 @@ async fn offline_download_uses_verified_cache_progress_status_and_pin() {
     })
     .await
     .unwrap();
+    let discovered = service
+        .download_status(Uuid::new_v4(), track_id, source_id)
+        .unwrap();
+    assert_eq!(discovered.download_id, cancelled_id);
+    assert_eq!(discovered.state, DownloadState::Downloading);
     assert!(matches!(
         service
             .request(

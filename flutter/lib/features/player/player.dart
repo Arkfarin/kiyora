@@ -729,15 +729,17 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
               builder: (context, _) => FutureBuilder<Set<String>>(
                 future: track == null || !b.hasLibrary ? null : b.likedTracks(),
                 builder: (context, snapshot) {
-                  final ready = snapshot.connectionState == ConnectionState.done &&
-                      snapshot.hasData &&
-                      track != null;
-                  final liked = ready && snapshot.data!.contains(track.id);
+                  final id = track?.id;
+                  final ready =
+                      snapshot.connectionState == ConnectionState.done &&
+                      snapshot.hasData;
+                  final liked =
+                      id != null && ready && snapshot.data!.contains(id);
                   return IconButton(
                     tooltip: liked ? 'Убрать из любимых' : 'Добавить в любимые',
-                    onPressed: !ready || !canWriteSharedLibrary(b)
+                    onPressed: id == null || !ready || !canWriteSharedLibrary(b)
                         ? null
-                        : () => setTrackFavorite(b, track.id, !liked),
+                        : () => setTrackFavorite(b, id, !liked),
                     icon: Icon(
                       liked ? Icons.favorite : Icons.favorite_border,
                       size: 28,
