@@ -333,7 +333,7 @@ void main() {
     expect(find.text('Убрать из любимых'), findsOneWidget);
     await _tap(tester, 'Убрать из любимых');
     expect(native.favoriteWrites, [true, false]);
-    expect(native.favoriteReads, 2);
+    expect(native.favoriteReads, 1, reason: 'confirmed heart updates are cached');
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

@@ -78,22 +78,25 @@ Future<void> setTrackFavorite(
 ) async {
   if (!canEditLocalFavorite(b)) return;
   final session = b.sessionId;
-  await b.localMutation((op) async {
-    final operationId = await api.newOperationId();
-    if (b.session?.sessionId != session) return;
-    final result = await edits.edit(
-      sessionId: session,
-      operationId: operationId,
-      entityId: trackId,
-      edit: edits.LibraryEdit.favorite(setName: 'liked', value: value),
-      operation: op,
-    );
-    if (b.session?.sessionId != session) return;
-    b.commandResults.value = result;
-    if (result.state == edits.CommandState.applied ||
-        result.state == edits.CommandState.created) {
-      b.favoriteRevision.value++;
-    }
+  await b.updateFavoriteOptimistically(trackId, value, () async {
+    var committed = false;
+    await b.localMutation((op) async {
+      final operationId = await api.newOperationId();
+      if (b.session?.sessionId != session) return;
+      final result = await edits.edit(
+        sessionId: session,
+        operationId: operationId,
+        entityId: trackId,
+        edit: edits.LibraryEdit.favorite(setName: 'liked', value: value),
+        operation: op,
+      );
+      if (b.session?.sessionId != session) return;
+      b.commandResults.value = result;
+      committed =
+          result.state == edits.CommandState.applied ||
+          result.state == edits.CommandState.created;
+    });
+    return committed;
   });
 }
 

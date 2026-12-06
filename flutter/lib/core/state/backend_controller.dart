@@ -30,6 +30,7 @@ class BackendController extends ChangeNotifier {
   final currentTrack = ValueNotifier<content.TrackDetail?>(null);
   final syncRunning = ValueNotifier<bool>(false);
   final libraryRevision = ValueNotifier<int>(0);
+
   /// Heart/membership changes only invalidate favorite-related surfaces.
   /// A local favorite toggle must not request every home/library section again.
   final favoriteRevision = ValueNotifier<int>(0);
@@ -41,6 +42,9 @@ class BackendController extends ChangeNotifier {
   int _trackRequest = 0;
   (String, int, int)? _favoriteKey;
   final _favoriteLookups = <String, Future<bool>>{};
+  final _favoriteOverrides = <String, (String, int, bool)>{};
+  final _favoriteEditTails = <String, Future<void>>{};
+  int _favoriteEditToken = 0;
   int _authRequest = 0;
   bool _closing = false;
   Future<void>? _starting;
@@ -170,6 +174,8 @@ class BackendController extends ChangeNotifier {
     currentTrack.value = null;
     _favoriteKey = null;
     _favoriteLookups.clear();
+    _favoriteOverrides.clear();
+    _favoriteEditTails.clear();
     syncRunning.value = false;
     commandResults.value = null;
     notifyListeners();
@@ -406,6 +412,10 @@ class BackendController extends ChangeNotifier {
   /// A single indexed membership lookup is reused by the player and menus.
   /// Reading a heart never materializes an entire favorites list.
   Future<bool> isFavorite(String trackId) {
+    final pending = _favoriteOverrides[trackId];
+    if (pending != null && pending.$1 == sessionId) {
+      return Future.value(pending.$3);
+    }
     final key = (sessionId, libraryRevision.value, favoriteRevision.value);
     if (_favoriteKey != key) {
       _favoriteKey = key;
@@ -429,6 +439,57 @@ class BackendController extends ChangeNotifier {
       } catch (_) {
         if (_favoriteKey == key) _favoriteLookups.remove(trackId);
         rethrow;
+      }
+    });
+  }
+
+  /// Publish the user's desired heart immediately. Writes for the same track
+  /// remain ordered even if the native bridge or SQLite is temporarily busy.
+  /// A failed write restores the indexed membership read; a committed local
+  /// write keeps its value in the small cache until the next library revision.
+  Future<void> updateFavoriteOptimistically(
+    String trackId,
+    bool value,
+    Future<bool> Function() persist,
+  ) {
+    final profile = session?.sessionId;
+    if (_closing || profile == null || switchingProfile) return Future.value();
+    final epoch = _epoch;
+    final token = ++_favoriteEditToken;
+    _favoriteOverrides[trackId] = (profile, token, value);
+    favoriteRevision.value++;
+
+    Future<void> submit() async {
+      if (_closing || epoch != _epoch || session?.sessionId != profile) return;
+      var committed = false;
+      try {
+        committed = await persist();
+      } catch (exception) {
+        if (!_closing && epoch == _epoch) {
+          error = exception;
+          notifyListeners();
+        }
+      } finally {
+        if (_closing ||
+            epoch != _epoch ||
+            session?.sessionId != profile ||
+            _favoriteOverrides[trackId]?.$2 != token) {
+          return;
+        }
+        _favoriteOverrides.remove(trackId);
+        favoriteRevision.value++;
+        _favoriteKey = (profile, libraryRevision.value, favoriteRevision.value);
+        _favoriteLookups.clear();
+        if (committed) _favoriteLookups[trackId] = Future.value(value);
+      }
+    }
+
+    final previous = _favoriteEditTails[trackId];
+    final next = previous == null ? submit() : previous.then((_) => submit());
+    _favoriteEditTails[trackId] = next;
+    return next.whenComplete(() {
+      if (identical(_favoriteEditTails[trackId], next)) {
+        _favoriteEditTails.remove(trackId);
       }
     });
   }
