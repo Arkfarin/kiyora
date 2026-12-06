@@ -14,6 +14,7 @@ import 'backend_controller_test.dart' show TestApi;
 
 class _MetadataApi extends TestApi {
   int attempts = 0;
+  bool queueLocally = false;
   final revisions = <String>[];
 
   @override
@@ -31,7 +32,9 @@ class _MetadataApi extends TestApi {
     return edits.Command(
       operationId: operationId,
       entityId: trackId,
-      state: revisions.length == 1
+      state: queueLocally
+          ? edits.CommandState.created
+          : revisions.length == 1
           ? edits.CommandState.rejected
           : edits.CommandState.applied,
     );
@@ -135,6 +138,83 @@ void main() {
     await tester.pumpAndSettle();
     expect(native.revisions, ['rev-1', 'rev-2']);
     expect(find.text('Изменения сохранены'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('offline metadata edit commits locally without ONLINE_READY', (
+    tester,
+  ) async {
+    final native = _MetadataApi()..queueLocally = true;
+    RustLib.initMock(api: native);
+    const session = api.Session(
+      profileId: 'profile',
+      sessionId: 'offline-session',
+      vaultId: 'vault',
+    );
+    final backend = BackendController()
+      ..session = session
+      ..runtime = const vault.Status(
+        session: session,
+        mode: vault.Mode.reconnecting,
+      );
+    final navigation = MusicNavigation();
+    addTearDown(() async {
+      await backend.close();
+      navigation.dispose();
+      RustLib.dispose();
+    });
+    final track = api.Track(
+      id: 'track-id',
+      revision: '12',
+      title: 'Original',
+      artist: 'Original artist',
+      album: 'Original album',
+      durationMs: BigInt.zero,
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Builder(
+            builder: (context) => TextButton(
+              onPressed: () => showTrackActions(
+                context,
+                backend,
+                navigation,
+                track,
+                anchor: const Offset(100, 100),
+              ),
+              child: const Text('Actions'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Actions'));
+    await tester.pumpAndSettle();
+    final edit = find.text('Редактировать данные');
+    expect(
+      tester
+          .widget<PopupMenuItem<String>>(
+            find.ancestor(
+              of: edit,
+              matching: find.byType(PopupMenuItem<String>),
+            ),
+          )
+          .enabled,
+      isTrue,
+    );
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).first, 'Updated offline');
+    await tester.tap(find.text('Сохранить'));
+    await tester.pumpAndSettle();
+    expect(native.revisions, ['12']);
+    expect(native.attempts, 1);
+    expect(
+      find.text('Изменение сохранено локально. Ожидает синхронизации.'),
+      findsOneWidget,
+    );
+    expect(backend.busy, isFalse);
     expect(tester.takeException(), isNull);
   });
 }

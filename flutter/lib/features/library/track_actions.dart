@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
+import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
@@ -175,8 +176,8 @@ Future<void> createPlaylist(
   });
 }
 
-/// Playlist titles are a shared Telegram edit. Update navigation only after
-/// the current profile has received a confirmed projection change.
+/// A title change is committed to the local durable outbox with the current
+/// projected revision. Navigation changes after the remote projection agrees.
 Future<void> renamePlaylist(
   BuildContext context,
   BackendController b,
@@ -184,8 +185,8 @@ Future<void> renamePlaylist(
   required String playlistId,
   required String currentTitle,
 }) async {
-  if (!canWriteSharedLibrary(b)) return;
-  final session = b.session?.sessionId;
+  if (!canEditLocalVersioned(b)) return;
+  final session = b.session;
   if (session == null) return;
   final title = await askName(
     context,
@@ -195,21 +196,35 @@ Future<void> renamePlaylist(
   if (title == null ||
       title == currentTitle ||
       !context.mounted ||
-      b.session?.sessionId != session ||
-      !canWriteSharedLibrary(b)) {
+      b.session != session ||
+      !canEditLocalVersioned(b)) {
     return;
   }
-  await b.operate((op) async {
+  await b.localMutation((op) async {
+    final current = await edits.playlist(
+      sessionId: session.sessionId,
+      playlistId: playlistId,
+      query: '',
+      offset: 0,
+      limit: 1,
+    );
+    if (current == null || !validPlaylistRevision(current.revision)) {
+      throw StateError('Плейлист больше не доступен для изменения');
+    }
+    if (b.session != session || !canEditLocalVersioned(b)) return;
     final operationId = await api.newOperationId();
-    if (b.session?.sessionId != session) return;
-    final result = await edits.edit(
-      sessionId: session,
+    if (b.session != session) return;
+    final result = await edits.editPlaylist(
+      sessionId: session.sessionId,
       operationId: operationId,
-      entityId: playlistId,
-      edit: edits.LibraryEdit.renamePlaylist(title: title),
+      playlistId: playlistId,
+      title: title,
+      artwork: null,
+      clearArtwork: false,
+      expectedRevision: current.revision,
       operation: op,
     );
-    if (b.session?.sessionId != session) return;
+    if (b.session != session) return;
     b.commandResults.value = result;
     if (result.state == edits.CommandState.applied) {
       b.libraryRevision.value++;
@@ -219,6 +234,9 @@ Future<void> renamePlaylist(
           MusicLocation(Destination.playlist, id: playlistId, title: title),
         );
       }
+    } else if (result.state == edits.CommandState.created && context.mounted) {
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(commandMessage(result))));
     }
   });
 }
@@ -396,12 +414,16 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
       mounted &&
       _backend.session == widget.session &&
       !_backend.switchingProfile;
-  bool get _canWrite => _current && canWriteSharedLibrary(_backend);
+  bool get _canWrite =>
+      _current &&
+      (widget.clearArtwork
+          ? canEditLocalVersioned(_backend)
+          : canWriteSharedLibrary(_backend));
 
   Future<void> _submit() async {
     if (!_canWrite || _saving || _reloadRequired) return;
     setState(() => _saving = true);
-    await _backend.operate((operation) async {
+    Future<void> send(auth.Operation operation) async {
       if (!_current) return;
       try {
         final existing = _operationId;
@@ -449,7 +471,13 @@ class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
           _message = userErrorMessage(error);
         }
       }
-    });
+    }
+
+    if (widget.clearArtwork) {
+      await _backend.localMutation(send);
+    } else {
+      await _backend.operate(send);
+    }
     if (mounted)
       setState(() {
         _saving = false;
@@ -591,10 +619,14 @@ Future<void> showTrackActions(
   }
   if (!context.mounted || b.session?.sessionId != sessionId) return;
   final online = canWriteSharedLibrary(b);
+  final localEdit = canEditLocalVersioned(b);
   final favoriteEnabled = canEditLocalFavorite(b);
   const sharedActions = {'favorite', 'playlist', 'remove', 'edit'};
+  const localActions = {'playlist', 'remove', 'edit'};
   bool enabledAction(String id) => id == 'favorite'
       ? favoriteEnabled
+      : localActions.contains(id)
+      ? localEdit
       : online || !sharedActions.contains(id);
   final actions = <(String, IconData, String)>[
     ('next', Icons.playlist_play, 'Воспроизвести следующим'),
@@ -680,6 +712,8 @@ Future<void> showTrackActions(
   }
   if (action == 'favorite') {
     if (!canEditLocalFavorite(b)) return;
+  } else if (localActions.contains(action)) {
+    if (!canEditLocalVersioned(b)) return;
   } else if (sharedActions.contains(action) && !canWriteSharedLibrary(b)) {
     return;
   }
@@ -702,7 +736,7 @@ Future<void> showTrackActions(
         // A changed profile or projection invalidates the old menu action.
       }
     case 'remove':
-      await b.operate((op) async {
+      await b.localMutation((op) async {
         b.commandResults.value = await edits.edit(
           sessionId: b.sessionId,
           operationId: await api.newOperationId(),
@@ -740,7 +774,7 @@ Future<void> showTrackActions(
         builder: (_) => _PlaylistPicker(backend: b),
       );
       if (playlist == null) return;
-      await b.operate((op) async {
+      await b.localMutation((op) async {
         b.commandResults.value = await edits.edit(
           sessionId: b.sessionId,
           operationId: await api.newOperationId(),
@@ -935,7 +969,7 @@ class _MetadataEditorState extends State<_MetadataEditor> {
       ),
       FilledButton(
         onPressed:
-            _saving || _rejected || !canWriteSharedLibrary(widget.backend)
+            _saving || _rejected || !canEditLocalVersioned(widget.backend)
             ? null
             : _save,
         child: Text(_attempt == null ? 'Сохранить' : 'Проверить результат'),
@@ -943,10 +977,10 @@ class _MetadataEditorState extends State<_MetadataEditor> {
     ],
   );
   Future<void> _save() async {
-    if (_saving || _rejected || !canWriteSharedLibrary(widget.backend)) return;
+    if (_saving || _rejected || !canEditLocalVersioned(widget.backend)) return;
     setState(() => _saving = true);
     final b = widget.backend;
-    await b.operate((op) async {
+    await b.localMutation((op) async {
       if (_attempt != null) {
         final result = await edits.commandStatus(
           sessionId: b.sessionId,
@@ -1035,6 +1069,8 @@ class _MetadataEditorState extends State<_MetadataEditor> {
 
 String commandMessage(edits.Command command) => switch (command.state) {
   edits.CommandState.applied => 'Изменения сохранены',
+  edits.CommandState.created =>
+    'Изменение сохранено локально. Ожидает синхронизации.',
   edits.CommandState.rejected =>
     'Изменение отклонено. Обновите данные и повторите действие.',
   edits.CommandState.telegramError => 'Telegram не подтвердил изменение.',

@@ -333,12 +333,16 @@ void main() {
     expect(find.text('Убрать из любимых'), findsOneWidget);
     await _tap(tester, 'Убрать из любимых');
     expect(native.favoriteWrites, [true, false]);
-    expect(native.favoriteReads, 1, reason: 'confirmed heart updates are cached');
+    expect(
+      native.favoriteReads,
+      1,
+      reason: 'confirmed heart updates are cached',
+    );
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
   testWidgets(
-    'favorites stay actionable offline while shared edits remain guarded',
+    'favorites and durable playlist membership stay actionable offline',
     (tester) async {
       final native = _OfflineApi()..queueFavoriteLocally = true;
       final backend = await _mount(tester, native, menu: true);
@@ -371,7 +375,7 @@ void main() {
               ),
             )
             .enabled,
-        isFalse,
+        isTrue,
       );
       await _tap(tester, 'Добавить в любимые');
       expect(native.favoriteWrites, [true]);
@@ -383,34 +387,35 @@ void main() {
     },
   );
 
-  testWidgets('favorites remain responsive during an unrelated busy operation', (
-    tester,
-  ) async {
-    final native = _OfflineApi()..queueFavoriteLocally = true;
-    final backend = await _mount(tester, native, menu: true);
-    backend.session = const api.Session(
-      profileId: 'profile',
-      sessionId: 'session',
-      vaultId: 'vault',
-    );
-    backend.runtime = vault.Status(
-      session: backend.session!,
-      mode: vault.Mode.onlineReady,
-    );
-    backend.busy = true; // A separate import or Telegram sync is in progress.
-    await _open(tester);
-    final favorite = tester.widget<ListTile>(
-      find.ancestor(
-        of: find.text('Добавить в любимые'),
-        matching: find.byType(ListTile),
-      ),
-    );
-    expect(favorite.enabled, isTrue);
-    await _tap(tester, 'Добавить в любимые');
-    expect(native.favoriteWrites, [true]);
-    expect(backend.busy, isTrue);
-    await tester.pumpWidget(const SizedBox.shrink());
-  });
+  testWidgets(
+    'favorites remain responsive during an unrelated busy operation',
+    (tester) async {
+      final native = _OfflineApi()..queueFavoriteLocally = true;
+      final backend = await _mount(tester, native, menu: true);
+      backend.session = const api.Session(
+        profileId: 'profile',
+        sessionId: 'session',
+        vaultId: 'vault',
+      );
+      backend.runtime = vault.Status(
+        session: backend.session!,
+        mode: vault.Mode.onlineReady,
+      );
+      backend.busy = true; // A separate import or Telegram sync is in progress.
+      await _open(tester);
+      final favorite = tester.widget<ListTile>(
+        find.ancestor(
+          of: find.text('Добавить в любимые'),
+          matching: find.byType(ListTile),
+        ),
+      );
+      expect(favorite.enabled, isTrue);
+      await _tap(tester, 'Добавить в любимые');
+      expect(native.favoriteWrites, [true]);
+      expect(backend.busy, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('offline panel adopts an existing automatic download', (
     tester,

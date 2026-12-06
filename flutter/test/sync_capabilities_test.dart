@@ -21,6 +21,7 @@ void main() {
     ]) {
       backend.runtime = vault.Status(session: session, mode: mode);
       expect(canWriteSharedLibrary(backend), isFalse, reason: '$mode');
+      expect(canEditLocalVersioned(backend), isTrue, reason: '$mode');
       expect(backend.session?.profileId, session.profileId);
     }
     backend.runtime = const vault.Status(
@@ -30,5 +31,8 @@ void main() {
     expect(canWriteSharedLibrary(backend), isTrue);
     backend.busy = true;
     expect(canWriteSharedLibrary(backend), isFalse);
+    expect(canEditLocalVersioned(backend), isTrue);
+    backend.session = null;
+    expect(canEditLocalVersioned(backend), isFalse);
   });
 }

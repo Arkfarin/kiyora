@@ -207,6 +207,142 @@ async fn offline_favorite_replays_when_service_restarts() {
 }
 
 #[tokio::test]
+async fn versioned_playlist_edit_is_durable_offline_and_replays_only_once() {
+    let (server, binding) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("local-playlist-edits.sqlite");
+    let profile = Uuid::new_v4();
+    let start = || {
+        VaultService::start(
+            SyncEngine::new(
+                server.client().unwrap(),
+                Database::open(&path, binding).unwrap(),
+                "offline-playlist-device".into(),
+            ),
+            Context {
+                profile_id: profile,
+                session_id: Uuid::new_v4(),
+                vault_id: Some(binding.vault_id),
+            },
+            EventBus::default(),
+        )
+    };
+    let service = start();
+    ready(&service).await;
+    let cancel = CancellationToken::new();
+    let playlist = Uuid::new_v4();
+    let created = service
+        .request(
+            VaultRequest::Mutate(Box::new(Mutation {
+                op_id: Uuid::new_v4(),
+                entity_id: playlist,
+                action: Action::PlaylistCreate {
+                    title: "Original".into(),
+                },
+            })),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(created, VaultResponse::Command(cmd) if cmd.status == CommandStatus::Applied));
+    let revision = service.reader().state().await.unwrap().playlists[&playlist].updated_order;
+    let messages_before = server.messages().unwrap().len();
+    server
+        .set_faults(Faults {
+            offline: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let op = Uuid::new_v4();
+    let request = VaultRequest::Mutate(Box::new(Mutation {
+        op_id: op,
+        entity_id: playlist,
+        action: Action::PlaylistMetadataUpdate {
+            patch: PlaylistPatch {
+                title: Some("Offline title".into()),
+                expected_order: Some(revision),
+                ..Default::default()
+            },
+        },
+    }));
+    let accepted = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        service.request(request.clone(), &cancel),
+    )
+    .await
+    .expect("a durable versioned edit cannot wait for Telegram")
+    .unwrap();
+    assert!(
+        matches!(accepted, VaultResponse::Command(cmd) if cmd.status == CommandStatus::Created && cmd.server_message_id.is_none())
+    );
+    assert_eq!(server.messages().unwrap().len(), messages_before);
+    // The authoritative projection stays unchanged until the remote reducer
+    // confirms the frozen event. The pending command remains observable.
+    assert_eq!(
+        service.reader().state().await.unwrap().playlists[&playlist].title,
+        "Original"
+    );
+    assert_eq!(
+        service.reader().pending_local_edits().await.unwrap().len(),
+        1
+    );
+    assert!(matches!(
+        service.request(request.clone(), &cancel).await.unwrap(),
+        VaultResponse::Command(cmd) if cmd.status == CommandStatus::Created
+    ));
+    assert!(
+        service
+            .request(
+                VaultRequest::Mutate(Box::new(Mutation {
+                    op_id: op,
+                    entity_id: playlist,
+                    action: Action::PlaylistMetadataUpdate {
+                        patch: PlaylistPatch {
+                            title: Some("Collision".into()),
+                            expected_order: Some(revision),
+                            ..Default::default()
+                        },
+                    },
+                })),
+                &cancel
+            )
+            .await
+            .is_err()
+    );
+    service.shutdown().await.unwrap();
+    drop(service);
+
+    server.set_faults(Faults::default()).unwrap();
+    let service = start();
+    ready(&service).await;
+    assert_eq!(
+        service.reader().command(op).await.unwrap().unwrap().status,
+        CommandStatus::Applied
+    );
+    assert_eq!(
+        service.reader().state().await.unwrap().playlists[&playlist].title,
+        "Offline title"
+    );
+    assert!(
+        service
+            .reader()
+            .pending_local_edits()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(server.messages().unwrap().len(), messages_before + 1);
+    assert!(matches!(
+        service.request(request, &cancel).await.unwrap(),
+        VaultResponse::Command(cmd) if cmd.status == CommandStatus::Applied
+    ));
+    service.request(VaultRequest::Sync, &cancel).await.unwrap();
+    assert_eq!(server.messages().unwrap().len(), messages_before + 1);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn connected_favorite_acknowledges_durable_local_change_before_telegram() {
     let (server, binding) = fixture().await;
     let service = service(&server, binding, EventBus::default());

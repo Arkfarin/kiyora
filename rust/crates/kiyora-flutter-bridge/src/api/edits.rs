@@ -219,19 +219,34 @@ pub async fn edit_metadata(
     edit: MetadataEdit,
     operation: &Operation,
 ) -> Result<Command, BridgeError> {
+    let op_id = id(&operation_id)?;
+    let track_id = id(&track_id)?;
+    let edit = edit.into_core()?;
+    // Logical metadata changes have no remote binary prerequisite. Commit the
+    // exact versioned mutation locally and let the durable outbox reconcile
+    // it after reconnect. Binary artwork/lyrics still require the existing
+    // verified Telegram upload transaction before their event can be sent.
+    let request = if edit.artwork.is_none() && edit.lyrics.is_none() {
+        if edit.patch.expected_order.is_none() {
+            return Err(invalid());
+        }
+        VaultRequest::Mutate(Box::new(Mutation {
+            op_id,
+            entity_id: track_id,
+            action: Action::TrackMetadataUpdate { patch: edit.patch },
+        }))
+    } else {
+        VaultRequest::EditMetadata {
+            op_id,
+            track_id,
+            edit: Box::new(edit),
+        }
+    };
     command(
         runtime()
             .await?
             .backend
-            .service_request(
-                id(&session_id)?,
-                VaultRequest::EditMetadata {
-                    op_id: id(&operation_id)?,
-                    track_id: id(&track_id)?,
-                    edit: Box::new(edit.into_core()?),
-                },
-                &operation.token,
-            )
+            .service_request(id(&session_id)?, request, &operation.token)
             .await?,
     )
 }
@@ -245,24 +260,41 @@ pub async fn edit_playlist(
     expected_revision: String,
     operation: &Operation,
 ) -> Result<Command, BridgeError> {
+    let op_id = id(&operation_id)?;
+    let playlist_id = id(&playlist_id)?;
+    let expected_order = expected_revision.parse().map_err(|_| invalid())?;
+    let request = if artwork.is_none() {
+        // Title changes and cover removal need no new media bytes. Keep their
+        // expected remote order and enqueue locally under the original op ID.
+        VaultRequest::Mutate(Box::new(Mutation {
+            op_id,
+            entity_id: playlist_id,
+            action: Action::PlaylistMetadataUpdate {
+                patch: vault_domain::PlaylistPatch {
+                    title: Some(title),
+                    clear_artwork,
+                    expected_order: Some(expected_order),
+                    ..Default::default()
+                },
+            },
+        }))
+    } else {
+        VaultRequest::EditPlaylist {
+            op_id,
+            playlist_id,
+            edit: vault_core::PlaylistEdit {
+                title,
+                artwork,
+                clear_artwork,
+                expected_order,
+            },
+        }
+    };
     command(
         runtime()
             .await?
             .backend
-            .service_request(
-                id(&session_id)?,
-                VaultRequest::EditPlaylist {
-                    op_id: id(&operation_id)?,
-                    playlist_id: id(&playlist_id)?,
-                    edit: vault_core::PlaylistEdit {
-                        title,
-                        artwork,
-                        clear_artwork,
-                        expected_order: expected_revision.parse().map_err(|_| invalid())?,
-                    },
-                },
-                &operation.token,
-            )
+            .service_request(id(&session_id)?, request, &operation.token)
             .await?,
     )
 }

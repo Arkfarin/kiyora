@@ -1192,11 +1192,17 @@ class _LibraryViewState extends State<LibraryView> {
     return ListenableBuilder(
       listenable: b,
       builder: (context, _) {
-        final enabled =
+        final online =
             session != null &&
             b.session?.sessionId == session &&
             !b.switchingProfile &&
             canWriteSharedLibrary(b);
+        final locallyEditable =
+            session != null &&
+            b.session?.sessionId == session &&
+            !b.switchingProfile &&
+            canEditLocalVersioned(b);
+        final enabled = locallyEditable || online;
         final hasRevision = validPlaylistRevision(revision);
         return PopupMenuButton<String>(
           key: ValueKey('playlist-actions-$playlistId'),
@@ -1206,7 +1212,9 @@ class _LibraryViewState extends State<LibraryView> {
             if (!context.mounted ||
                 b.session?.sessionId != session ||
                 b.switchingProfile ||
-                !canWriteSharedLibrary(b))
+                ((action == 'rename' || action == 'clearArtwork')
+                    ? !canEditLocalVersioned(b)
+                    : !canWriteSharedLibrary(b)))
               return;
             if (action == 'rename') {
               renamePlaylist(
@@ -1237,20 +1245,27 @@ class _LibraryViewState extends State<LibraryView> {
             }
           },
           itemBuilder: (_) => [
-            const PopupMenuItem(value: 'rename', child: Text('Переименовать')),
+            PopupMenuItem(
+              value: 'rename',
+              enabled: locallyEditable,
+              child: const Text('Переименовать'),
+            ),
             if (hasRevision)
-              const PopupMenuItem(
+              PopupMenuItem(
                 value: 'artwork',
-                child: Text('Изменить обложку'),
+                enabled: online,
+                child: const Text('Изменить обложку'),
               ),
             if (hasRevision && canClearArtwork)
-              const PopupMenuItem(
+              PopupMenuItem(
                 value: 'clearArtwork',
-                child: Text('Убрать обложку'),
+                enabled: locallyEditable,
+                child: const Text('Убрать обложку'),
               ),
-            const PopupMenuItem(
+            PopupMenuItem(
               value: 'delete',
-              child: Text('Удалить плейлист'),
+              enabled: online,
+              child: const Text('Удалить плейлист'),
             ),
           ],
           icon: const Icon(Icons.more_vert),

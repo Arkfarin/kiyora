@@ -45,6 +45,22 @@ fn resumable_download(state: &DownloadState) -> bool {
     active_download(state) || *state == DownloadState::Paused
 }
 
+/// Only reducer-validated, already-versioned edits can enter the durable
+/// offline outbox. Legacy mutations without an expected revision still use
+/// their existing online semantics, since silently rebasing them after a
+/// remote edit would discard another device's work.
+pub(crate) fn durable_local_edit(action: &vault_domain::Action) -> bool {
+    use vault_domain::Action;
+    match action {
+        Action::TrackMetadataUpdate { patch } => patch.expected_order.is_some(),
+        Action::PlaylistMetadataUpdate { patch } => patch.expected_order.is_some(),
+        Action::PlaylistTrackAdd { .. }
+        | Action::PlaylistTrackRemove { .. }
+        | Action::PlaylistEntryMove { .. } => true,
+        _ => false,
+    }
+}
+
 struct DownloadJob {
     cancel: CancellationToken,
     info: DownloadInfo,
@@ -486,31 +502,49 @@ impl VaultService {
             return Err(ApiError::new(ErrorCode::Cancelled));
         }
         if let VaultRequest::Mutate(mutation) = &request
-            && matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+            && (matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+                || durable_local_edit(&mutation.action))
         {
-            // Favorites are local changes even when Telegram is connected.
-            // Bypass the network worker's request queue: SQLite commits the
-            // exact intent first, then the worker reconciles it independently.
+            // Versioned metadata and playlist membership edits, like
+            // favorites, must first commit a frozen event to local SQLite.
+            // The network actor then reconciles that exact operation ID.
+            let favorite = matches!(mutation.action, vault_domain::Action::FavoriteSet { .. });
             let command = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
                 _ = self.lifetime.0.cancelled() => return Err(ApiError::new(ErrorCode::Closed)),
-                result = self.reader.enqueue_favorite(
-                    mutation.op_id,
-                    mutation.entity_id,
-                    mutation.action.clone(),
-                    self.device_id.clone(),
-                ) => result.map_err(ApiError::from)?,
+                result = async {
+                    if favorite {
+                        self.reader.enqueue_favorite(
+                            mutation.op_id,
+                            mutation.entity_id,
+                            mutation.action.clone(),
+                            self.device_id.clone(),
+                        ).await
+                    } else {
+                        self.reader.enqueue_local_edit(
+                            mutation.op_id,
+                            mutation.entity_id,
+                            mutation.action.clone(),
+                            self.device_id.clone(),
+                        ).await
+                    }
+                } => result.map_err(ApiError::from)?,
             };
             self.events
                 .emit(&self.context, EventData::Command(Box::new(command.clone())));
-            if let Ok(cursor) = self.reader.cursor().await {
-                self.events.emit(
-                    &self.context,
-                    EventData::Library {
-                        cursor: cursor.to_string(),
-                    },
-                );
+            if favorite {
+                // Favorites have an immediate local read overlay. Other
+                // queued edits intentionally retain the authoritative
+                // projection until a remote receipt is reconciled.
+                if let Ok(cursor) = self.reader.cursor().await {
+                    self.events.emit(
+                        &self.context,
+                        EventData::Library {
+                            cursor: cursor.to_string(),
+                        },
+                    );
+                }
             }
             self.favorite_wake.notify_one();
             return Ok(VaultResponse::Command(Box::new(command)));

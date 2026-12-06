@@ -1,4 +1,4 @@
-use crate::service::media_cache_key;
+use crate::service::{durable_local_edit, media_cache_key};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
@@ -2576,8 +2576,10 @@ impl Backend {
             self.reconcile_staged_successor(s, true);
         }
         if let VaultRequest::Mutate(mutation) = &request
-            && matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+            && (matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+                || durable_local_edit(&mutation.action))
         {
+            let favorite = matches!(mutation.action, vault_domain::Action::FavoriteSet { .. });
             let transition = self.session_transition.clone().lock_owned().await;
             let local = {
                 let guard = self.session.lock().await;
@@ -2612,21 +2614,34 @@ impl Backend {
                 }
                 return tokio::spawn(async move {
                     let _transition = transition;
-                    let command = reader
-                        .enqueue_favorite(
-                            mutation.op_id,
-                            mutation.entity_id,
-                            mutation.action.clone(),
-                            device,
-                        )
-                        .await?;
+                    let command = if favorite {
+                        reader
+                            .enqueue_favorite(
+                                mutation.op_id,
+                                mutation.entity_id,
+                                mutation.action.clone(),
+                                device,
+                            )
+                            .await?
+                    } else {
+                        reader
+                            .enqueue_local_edit(
+                                mutation.op_id,
+                                mutation.entity_id,
+                                mutation.action.clone(),
+                                device,
+                            )
+                            .await?
+                    };
                     events.emit(&context, EventData::Command(Box::new(command.clone())));
-                    events.emit(
-                        &context,
-                        EventData::Library {
-                            cursor: reader.cursor().await?.to_string(),
-                        },
-                    );
+                    if favorite {
+                        events.emit(
+                            &context,
+                            EventData::Library {
+                                cursor: reader.cursor().await?.to_string(),
+                            },
+                        );
+                    }
                     // A service can start while the local transaction is
                     // committing. Its initial reconciliation might already
                     // have drained the old outbox; wake it for the new entry.

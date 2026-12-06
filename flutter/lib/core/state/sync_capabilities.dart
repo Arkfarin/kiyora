@@ -9,13 +9,15 @@ bool canWriteSharedLibrary(BackendController backend) =>
     backend.runtime?.mode == vault.Mode.onlineReady &&
     !backend.busy;
 
-/// A favorite is a device-local optimistic edit until Rust confirms that it
-/// can submit the exact operation to Telegram. Other shared edits still need
-/// ONLINE_READY because they may depend on playlist order or metadata revisions.
+/// Revision-checked metadata, playlist membership and cover removal are
+/// stored as durable local intents and can be queued without Telegram.
+bool canEditLocalVersioned(BackendController backend) =>
+    backend.hasLibrary && backend.session != null && !backend.switchingProfile;
+
+/// Favorites show an immediate local overlay. Other queued edits retain the
+/// authoritative projection until their remote revision is reconciled.
 bool canEditLocalFavorite(BackendController backend) =>
-    backend.hasLibrary &&
-    backend.session != null &&
-    !backend.switchingProfile;
+    backend.hasLibrary && backend.session != null && !backend.switchingProfile;
 
 const sharedLibraryOfflineHint =
-    'Дождитесь подключения к хранилищу для изменения медиатеки';
+    'Для этого действия требуется подключение к хранилищу';
