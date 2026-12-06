@@ -5,6 +5,7 @@ use vault_core::{ApiError, ErrorCode, VaultRequest, VaultResponse};
 pub enum Availability {
     Unavailable,
     RemoteOnly,
+    Queued,
     Downloading,
     PartiallyCached,
     FullyCached,
@@ -30,6 +31,7 @@ impl From<vault_core::DownloadInfo> for Download {
             state: match d.state {
                 S::Unavailable => Availability::Unavailable,
                 S::RemoteOnly => Availability::RemoteOnly,
+                S::Queued => Availability::Queued,
                 S::Downloading => Availability::Downloading,
                 S::PartiallyCached => Availability::PartiallyCached,
                 S::FullyCached => Availability::FullyCached,

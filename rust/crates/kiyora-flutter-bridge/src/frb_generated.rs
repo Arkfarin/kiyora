@@ -4182,12 +4182,13 @@ impl SseDecode for crate::api::offline::Availability {
         return match inner {
             0 => crate::api::offline::Availability::Unavailable,
             1 => crate::api::offline::Availability::RemoteOnly,
-            2 => crate::api::offline::Availability::Downloading,
-            3 => crate::api::offline::Availability::PartiallyCached,
-            4 => crate::api::offline::Availability::FullyCached,
-            5 => crate::api::offline::Availability::FailedRetryable,
-            6 => crate::api::offline::Availability::FailedPermanent,
-            7 => crate::api::offline::Availability::Cancelled,
+            2 => crate::api::offline::Availability::Queued,
+            3 => crate::api::offline::Availability::Downloading,
+            4 => crate::api::offline::Availability::PartiallyCached,
+            5 => crate::api::offline::Availability::FullyCached,
+            6 => crate::api::offline::Availability::FailedRetryable,
+            7 => crate::api::offline::Availability::FailedPermanent,
+            8 => crate::api::offline::Availability::Cancelled,
             _ => unreachable!("Invalid variant for Availability: {}", inner),
         };
     }
@@ -5911,12 +5912,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::offline::Availability {
         match self {
             Self::Unavailable => 0.into_dart(),
             Self::RemoteOnly => 1.into_dart(),
-            Self::Downloading => 2.into_dart(),
-            Self::PartiallyCached => 3.into_dart(),
-            Self::FullyCached => 4.into_dart(),
-            Self::FailedRetryable => 5.into_dart(),
-            Self::FailedPermanent => 6.into_dart(),
-            Self::Cancelled => 7.into_dart(),
+            Self::Queued => 2.into_dart(),
+            Self::Downloading => 3.into_dart(),
+            Self::PartiallyCached => 4.into_dart(),
+            Self::FullyCached => 5.into_dart(),
+            Self::FailedRetryable => 6.into_dart(),
+            Self::FailedPermanent => 7.into_dart(),
+            Self::Cancelled => 8.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -7161,12 +7163,13 @@ impl SseEncode for crate::api::offline::Availability {
             match self {
                 crate::api::offline::Availability::Unavailable => 0,
                 crate::api::offline::Availability::RemoteOnly => 1,
-                crate::api::offline::Availability::Downloading => 2,
-                crate::api::offline::Availability::PartiallyCached => 3,
-                crate::api::offline::Availability::FullyCached => 4,
-                crate::api::offline::Availability::FailedRetryable => 5,
-                crate::api::offline::Availability::FailedPermanent => 6,
-                crate::api::offline::Availability::Cancelled => 7,
+                crate::api::offline::Availability::Queued => 2,
+                crate::api::offline::Availability::Downloading => 3,
+                crate::api::offline::Availability::PartiallyCached => 4,
+                crate::api::offline::Availability::FullyCached => 5,
+                crate::api::offline::Availability::FailedRetryable => 6,
+                crate::api::offline::Availability::FailedPermanent => 7,
+                crate::api::offline::Availability::Cancelled => 8,
                 _ => {
                     unimplemented!("");
                 }

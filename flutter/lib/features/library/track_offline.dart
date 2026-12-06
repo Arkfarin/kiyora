@@ -83,7 +83,10 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
       !_sessionChanged &&
       widget.backend.session?.sessionId == widget.sessionId;
   _JobKey get _key => (widget.sessionId, widget.track.id, _source!);
-  bool get _downloading => _status?.state == offline.Availability.downloading;
+  static bool _isActive(offline.Availability? state) =>
+      state == offline.Availability.queued ||
+      state == offline.Availability.downloading;
+  bool get _active => _isActive(_status?.state);
 
   @override
   void initState() {
@@ -178,7 +181,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
     if (!_valid || version != _version) return;
     var status = await _statusFor(job?.id ?? await api.newOperationId(), key);
     if (!_valid || version != _version) return;
-    if (job != null && status.state != offline.Availability.downloading) {
+    if (job != null && !_isActive(status.state)) {
       if (identical(widget.jobs[key], job)) widget.jobs.remove(key);
       if (status.state == offline.Availability.fullyCached) {
         // Completed job records contain the original pin bit. A new ID asks
@@ -187,20 +190,19 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
       }
     }
     if (!_valid || version != _version) return;
-    if (status.state == offline.Availability.downloading &&
-        widget.jobs[key]?.id != status.id) {
+    if (_isActive(status.state) && widget.jobs[key]?.id != status.id) {
       widget.jobs[key] = _Job(status.id);
     }
     setState(() {
       _status = status;
       _error = null;
-      if (!_downloading) _cancelRequested = false;
+      if (!_active) _cancelRequested = false;
     });
   }
 
   void _schedulePoll() {
     _poll?.cancel();
-    if (!_valid || !_downloading || _busy) return;
+    if (!_valid || !_active || _busy) return;
     _poll = Timer(const Duration(milliseconds: 500), () async {
       final version = _version;
       try {
@@ -269,7 +271,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
       // Flutter. Reconcile it before allowing a second download.
       if (_valid && version == _version) {
         await _readStatus(version);
-        if (!_downloading) rethrow;
+        if (!_active) rethrow;
       }
       return;
     } finally {
@@ -310,7 +312,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
         // Completion can win the race with cancellation. Read the actual
         // result instead of claiming the download was cancelled.
         await _readStatus(version);
-        if (_downloading) rethrow;
+        if (_active) rethrow;
       }
     }
   });
@@ -318,6 +320,8 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   String _description(offline.Download status) => switch (status.state) {
     offline.Availability.unavailable => 'Источник недоступен',
     offline.Availability.remoteOnly => 'Не скачано',
+    offline.Availability.queued =>
+      _cancelRequested ? 'Отмена загрузки…' : 'В очереди на загрузку',
     offline.Availability.downloading =>
       _cancelRequested ? 'Отмена загрузки…' : 'Загрузка…',
     offline.Availability.partiallyCached => 'Скачано частично',
@@ -367,7 +371,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
             if (_busy && status == null) const LinearProgressIndicator(),
             if (status != null) ...[
               Text(_description(status)),
-              if (_downloading ||
+              if (status.state == offline.Availability.downloading ||
                   status.state == offline.Availability.partiallyCached) ...[
                 const SizedBox(height: 12),
                 LinearProgressIndicator(value: progress),
@@ -377,7 +381,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
                 ),
               ],
               const SizedBox(height: 16),
-              if (_downloading) ...[
+              if (_active) ...[
                 TextButton.icon(
                   onPressed:
                       _busy ||

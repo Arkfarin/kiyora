@@ -28,12 +28,21 @@ struct PlaybackJob {
     cancel: CancellationToken,
     reply: oneshot::Sender<Result<vault_media::PlaybackInput, ApiError>>,
 }
+const MAX_ACTIVE_DOWNLOADS: usize = 3;
+const MAX_AUTOMATIC_DOWNLOADS: usize = 2;
+const MAX_QUEUED_DOWNLOADS: usize = 64;
+
+fn active_download(state: &DownloadState) -> bool {
+    matches!(state, DownloadState::Queued | DownloadState::Downloading)
+}
+
 struct DownloadJob {
     cancel: CancellationToken,
     info: DownloadInfo,
     source_id: Uuid,
     updated: Instant,
     task: Option<tokio::task::JoinHandle<()>>,
+    wake: Arc<tokio::sync::Notify>,
 }
 struct Lifetime(CancellationToken);
 impl Drop for Lifetime {
@@ -57,6 +66,7 @@ pub struct VaultService {
     lifetime: Arc<Lifetime>,
     cache: Option<vault_media::CacheManager>,
     downloads: Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
+    download_wake: Arc<tokio::sync::Notify>,
 }
 impl VaultService {
     pub fn start<T: Telegram + Clone + 'static>(
@@ -112,6 +122,7 @@ impl VaultService {
             }
         });
         let downloads = Arc::new(Mutex::new(HashMap::new()));
+        let download_wake = Arc::new(tokio::sync::Notify::new());
         tokio::spawn(run(
             engine,
             context.clone(),
@@ -125,6 +136,7 @@ impl VaultService {
             downloads.clone(),
             playback_jobs,
             favorite_wake.clone(),
+            download_wake.clone(),
         ));
         Self {
             context,
@@ -139,6 +151,7 @@ impl VaultService {
             lifetime: Arc::new(Lifetime(cancel)),
             cache,
             downloads,
+            download_wake,
         }
     }
     pub fn context(&self) -> &Context {
@@ -300,25 +313,37 @@ impl VaultService {
                 .downloads
                 .lock()
                 .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+            if id.is_nil() || track_id.is_nil() || source_id.is_nil() {
+                return Err(ApiError::new(ErrorCode::InvalidInput));
+            }
+            if self.cache.is_none() {
+                return Err(ApiError::new(ErrorCode::Storage));
+            }
             if jobs.contains_key(id)
                 || jobs.values().any(|job| {
                     job.info.track_id == *track_id
                         && job.source_id == *source_id
-                        && job.info.state == DownloadState::Downloading
+                        && active_download(&job.info.state)
                 })
             {
                 return Err(ApiError::new(ErrorCode::Conflict));
             }
-            // Best-effort automatic downloads must never create an unbounded
-            // backlog when the listener rapidly switches compositions.
-            if !info.pinned
+            let queued = !download_slot_available(&jobs, info.pinned)
+                || jobs.values().any(|job| {
+                    job.info.state == DownloadState::Queued && (job.info.pinned || !info.pinned)
+                });
+            if queued
                 && jobs
                     .values()
-                    .filter(|job| !job.info.pinned && job.info.state == DownloadState::Downloading)
+                    .filter(|job| job.info.state == DownloadState::Queued)
                     .count()
-                    >= 2
+                    >= MAX_QUEUED_DOWNLOADS
             {
                 return Err(ApiError::new(ErrorCode::Backpressure));
+            }
+            let mut info = info.clone();
+            if queued {
+                info.state = DownloadState::Queued;
             }
             prune_downloads(&mut jobs);
             jobs.insert(
@@ -332,8 +357,15 @@ impl VaultService {
                     source_id: *source_id,
                     updated: Instant::now(),
                     task: None,
+                    wake: self.download_wake.clone(),
                 },
             );
+            if queued {
+                self.events
+                    .emit(&self.context, EventData::Download(info.clone()));
+                self.download_wake.notify_one();
+                return Ok(VaultResponse::Download(info));
+            }
         }
         let (reply, result) = oneshot::channel();
         if let Err(error) = self.requests.try_send(Job {
@@ -348,6 +380,7 @@ impl VaultService {
                 && let Ok(mut jobs) = self.downloads.lock()
             {
                 jobs.remove(id);
+                self.download_wake.notify_one();
             }
             return Err(ApiError::new(match error {
                 mpsc::error::TrySendError::Full(_) => ErrorCode::Backpressure,
@@ -393,17 +426,24 @@ impl VaultService {
         Ok(())
     }
     pub fn cancel_download(&self, id: Uuid) -> Result<(), ApiError> {
-        let jobs = self
+        let mut jobs = self
             .downloads
             .lock()
             .map_err(|_| ApiError::new(ErrorCode::Internal))?;
         let job = jobs
-            .get(&id)
+            .get_mut(&id)
             .ok_or_else(|| ApiError::new(ErrorCode::InvalidInput))?;
-        if job.info.state != DownloadState::Downloading {
+        if !active_download(&job.info.state) {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
         job.cancel.cancel();
+        if job.info.state == DownloadState::Queued {
+            job.info.state = DownloadState::Cancelled;
+            job.updated = Instant::now();
+            self.events
+                .emit(&self.context, EventData::Download(job.info.clone()));
+            self.download_wake.notify_one();
+        }
         Ok(())
     }
     pub fn download_status(
@@ -424,7 +464,7 @@ impl VaultService {
             if let Some(job) = jobs.values().find(|job| {
                 job.info.track_id == track_id
                     && job.source_id == source_id
-                    && job.info.state == DownloadState::Downloading
+                    && active_download(&job.info.state)
             }) {
                 return Ok(job.info.clone());
             }
@@ -492,13 +532,50 @@ fn prune_downloads(jobs: &mut HashMap<Uuid, DownloadJob>) {
     }
     let mut terminal = jobs
         .iter()
-        .filter(|(_, job)| job.info.state != DownloadState::Downloading)
+        .filter(|(_, job)| !active_download(&job.info.state))
         .map(|(id, job)| (*id, job.updated))
         .collect::<Vec<_>>();
     terminal.sort_by_key(|(_, updated)| *updated);
     for (id, _) in terminal.into_iter().take(jobs.len().saturating_sub(384)) {
         jobs.remove(&id);
     }
+}
+
+fn download_slot_available(jobs: &HashMap<Uuid, DownloadJob>, pinned: bool) -> bool {
+    let running = jobs
+        .values()
+        .filter(|job| job.info.state == DownloadState::Downloading);
+    running.clone().count() < MAX_ACTIVE_DOWNLOADS
+        && (pinned || running.filter(|job| !job.info.pinned).count() < MAX_AUTOMATIC_DOWNLOADS)
+}
+
+fn take_queued_download(
+    downloads: &Mutex<HashMap<Uuid, DownloadJob>>,
+    context: &Context,
+    events: &EventBus,
+) -> Option<(VaultRequest, CancellationToken)> {
+    let mut jobs = downloads.lock().ok()?;
+    let id = jobs
+        .iter()
+        .filter(|(_, job)| {
+            job.info.state == DownloadState::Queued
+                && download_slot_available(&jobs, job.info.pinned)
+        })
+        .min_by_key(|(_, job)| (!job.info.pinned, job.updated))
+        .map(|(id, _)| *id)?;
+    let job = jobs.get_mut(&id)?;
+    job.info.state = DownloadState::Downloading;
+    job.updated = Instant::now();
+    events.emit(context, EventData::Download(job.info.clone()));
+    Some((
+        VaultRequest::DownloadForOffline {
+            download_id: id,
+            track_id: job.info.track_id,
+            source_id: job.source_id,
+            pinned: job.info.pinned,
+        },
+        job.cancel.clone(),
+    ))
 }
 
 // The actor owns all mutable sync state and exclusively performs remote writes.
@@ -516,6 +593,7 @@ async fn run<T: Telegram + Clone + 'static>(
     downloads: Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
     mut playback_jobs: mpsc::Receiver<PlaybackJob>,
     favorite_wake: Arc<tokio::sync::Notify>,
+    download_wake: Arc<tokio::sync::Notify>,
 ) {
     let mut last_cursor = ProjectionObservation::default();
     let mut retry: Option<tokio::time::Instant> = None;
@@ -619,6 +697,20 @@ async fn run<T: Telegram + Clone + 'static>(
                 schedule_retry(&engine,&mut retry,&mut backoff);
                 let _=job.reply.send(result);
             },
+            _=download_wake.notified()=> {
+                if let Some((request, token)) = take_queued_download(&downloads, &context, &events) {
+                    let VaultRequest::DownloadForOffline { download_id, pinned, .. } = &request else { unreachable!() };
+                    let (id, pinned) = (*download_id, *pinned);
+                    let result = if token.is_cancelled() { Err(ApiError::new(ErrorCode::Cancelled)) }
+                        else { handle(&mut engine, request, &token, &context, &events, cache.as_ref(), &downloads, &import_storage).await };
+                    if let Err(error) = result {
+                        finish_download_error(id, &error, &downloads, &context, &events);
+                        if pinned { events.emit(&context, EventData::Warning(error)); }
+                    }
+                    // A second eligible job may fit; yield to playback on the next select.
+                    download_wake.notify_one();
+                }
+            },
             update=updates.recv(),if listening=> {
                 let relevant=match update {
                     Ok(update)=>relevant(&update,engine.binding().chat_id),
@@ -661,6 +753,16 @@ async fn run<T: Telegram + Clone + 'static>(
                 }
                 next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
             }
+        }
+    }
+    if let Ok(mut downloads) = downloads.lock() {
+        for job in downloads
+            .values_mut()
+            .filter(|job| job.info.state == DownloadState::Queued)
+        {
+            job.info.state = DownloadState::Cancelled;
+            job.updated = Instant::now();
+            events.emit(&context, EventData::Download(job.info.clone()));
         }
     }
     jobs.close();
@@ -762,6 +864,9 @@ fn update_download(downloads: &Arc<Mutex<HashMap<Uuid, DownloadJob>>>, info: Dow
     {
         job.info = info;
         job.updated = Instant::now();
+        if !active_download(&job.info.state) {
+            job.wake.notify_one();
+        }
     }
 }
 fn finish_download_error(
@@ -788,6 +893,7 @@ fn finish_download_error(
             _ => DownloadState::FailedPermanent,
         };
         job.updated = Instant::now();
+        job.wake.notify_one();
         job.info.clone()
     };
     events.emit(context, EventData::Download(info));

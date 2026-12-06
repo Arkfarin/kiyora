@@ -89,6 +89,7 @@ Future<BigInt> clearUnpinned({
 enum Availability {
   unavailable,
   remoteOnly,
+  queued,
   downloading,
   partiallyCached,
   fullyCached,

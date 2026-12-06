@@ -1449,6 +1449,7 @@
       "enum": [
         "unavailable",
         "remote_only",
+        "queued",
         "downloading",
         "partially_cached",
         "fully_cached",

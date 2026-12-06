@@ -572,6 +572,7 @@ pub struct SnapshotInfo {
 pub enum DownloadState {
     Unavailable,
     RemoteOnly,
+    Queued,
     Downloading,
     PartiallyCached,
     FullyCached,
