@@ -258,6 +258,23 @@ fn optional_native_call(
     }
 }
 
+/// Android's native session owns audio-focus authorization. A rejected
+/// prepare/resume must leave PCM silent and keep the session available for a
+/// later user retry. Desktop MPRIS failures remain optional.
+fn transport_authorized(
+    platform: &mut Option<Box<dyn PlatformPlaybackSession>>,
+    requires_native: bool,
+    operation: impl FnOnce(&mut dyn PlatformPlaybackSession) -> Result<(), PlaybackError>,
+) -> bool {
+    if requires_native {
+        platform
+            .as_mut()
+            .is_some_and(|native| operation(native.as_mut()).is_ok())
+    } else {
+        optional_native_call(platform, operation)
+    }
+}
+
 #[derive(Clone)]
 pub struct PlaybackControls {
     navigation: Arc<Mutex<tokio::sync::mpsc::Sender<PlaybackNavigation>>>,
@@ -430,6 +447,15 @@ impl PlaybackEngine {
                 // A media session is optional. Its failure must never make
                 // an otherwise usable local audio device unavailable.
                 let mut platform = connect_optional_platform(platform, controls);
+                let requires_native = cfg!(target_os = "android");
+                if requires_native && platform.is_none() {
+                    let _ = ready_tx.send(false);
+                    state_tx.send_replace(PlaybackState::Failed {
+                        track_id: None,
+                        code: "AUDIO_FOCUS_UNAVAILABLE".into(),
+                    });
+                    return;
+                }
                 let device_failed = Arc::new(AtomicBool::new(false));
                 let mut stream = match open_output(device_failed.clone()) {
                     Ok(stream) => Some(stream),
@@ -491,8 +517,15 @@ impl PlaybackEngine {
                                 });
                                 continue;
                             };
-                            if !optional_native_call(&mut platform, |native| native.prepare(&metadata)) {
+                            if !transport_authorized(&mut platform, requires_native, |native| native.prepare(&metadata)) {
                                 tracing::warn!(track_id = %track, "native media session preparation failed");
+                                if requires_native {
+                                    state_tx.send_replace(PlaybackState::Failed {
+                                        track_id: Some(track),
+                                        code: "AUDIO_FOCUS_UNAVAILABLE".into(),
+                                    });
+                                    continue;
+                                }
                             }
                             native_state = None;
                             if closed.load(Ordering::Acquire) {
@@ -511,15 +544,18 @@ impl PlaybackEngine {
                             if let Some(current) = &sink {
                                 current.pause();
                                 paused = true;
-                                if !optional_native_call(&mut platform, |native| native.pause()) {
+                                if !transport_authorized(&mut platform, requires_native, |native| native.pause()) {
                                     tracing::warn!("native media session pause failed");
                                 }
                             }
                         }
                         Ok(Command::Resume) => {
                             if let Some(current) = &sink {
-                                if !optional_native_call(&mut platform, |native| native.resume()) {
+                                if !transport_authorized(&mut platform, requires_native, |native| native.resume()) {
                                     tracing::warn!("native media session resume failed");
+                                    if requires_native {
+                                        continue;
+                                    }
                                 }
                                 current.play();
                                 paused = false;
@@ -661,7 +697,7 @@ impl PlaybackEngine {
                                 || state_track_id(previous) != state_track_id(&value)
                         }) || native_updated.elapsed() >= std::time::Duration::from_secs(1);
                         if must_publish_native {
-                            if !optional_native_call(&mut platform, |native| native.update(&value)) {
+                            if !transport_authorized(&mut platform, requires_native, |native| native.update(&value)) {
                                 tracing::warn!(track_id = %track, "native media session update failed");
                             }
                             native_state = Some(value.clone());
@@ -898,6 +934,60 @@ pub fn decode_all(path: &Path) -> Result<(u64, u64), PlaybackError> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn android_transport_refuses_denied_focus_and_can_retry_the_same_session() {
+        struct FocusNative {
+            attempts: Arc<AtomicUsize>,
+            stops: Arc<AtomicUsize>,
+        }
+        impl PlatformPlaybackSession for FocusNative {
+            fn prepare(&mut self, _: &PlaybackMetadata) -> Result<(), PlaybackError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err(PlaybackError::DeviceUnavailable)
+                } else {
+                    Ok(())
+                }
+            }
+            fn pause(&mut self) -> Result<(), PlaybackError> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), PlaybackError> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 2 {
+                    Err(PlaybackError::DeviceUnavailable)
+                } else {
+                    Ok(())
+                }
+            }
+            fn update(&mut self, _: &PlaybackState) -> Result<(), PlaybackError> {
+                Ok(())
+            }
+            fn stop(&mut self) {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let mut session: Option<Box<dyn PlatformPlaybackSession>> = Some(Box::new(FocusNative {
+            attempts: attempts.clone(),
+            stops: stops.clone(),
+        }));
+        let metadata = PlaybackMetadata {
+            track_id: Uuid::new_v4(),
+            title: "Focus".into(),
+            performer: String::new(),
+            duration_ms: 1000,
+        };
+        assert!(!transport_authorized(&mut session, true, |p| p.prepare(&metadata)));
+        assert!(session.is_some(), "focus denial must permit later retry");
+        assert!(transport_authorized(&mut session, true, |p| p.prepare(&metadata)));
+        assert!(!transport_authorized(&mut session, true, |p| p.resume()));
+        assert!(transport_authorized(&mut session, true, |p| p.resume()));
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+        assert!(!transport_authorized(&mut None, true, |p| p.resume()));
+        assert!(transport_authorized(&mut None, false, |p| p.resume()));
+    }
 
     #[test]
     fn optional_native_failures_disable_only_system_integration() {

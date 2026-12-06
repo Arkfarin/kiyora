@@ -42,7 +42,9 @@ internal class PlaybackFocusState {
         resumeDispatched = false
     }
 
-    fun lost(transient: Boolean, wasPlaying: Boolean) {
+    // Focus acquisition authorizes playback before Rust publishes its next
+    // state update. In particular, a resume may still report "paused".
+    fun lost(transient: Boolean, wasPlaying: Boolean = allowed) {
         resumePending = transient && (resumePending || (allowed && wasPlaying))
         granted = false
         allowed = false
@@ -268,8 +270,7 @@ class PlaybackService : Service() {
                         AudioManager.AUDIOFOCUS_LOSS,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                            focus.lost(change != AudioManager.AUDIOFOCUS_LOSS,
-                                registration.state.optString("state") in listOf("playing", "buffering"))
+                            focus.lost(change != AudioManager.AUDIOFOCUS_LOSS)
                             NativePlayback.control(registration, "pause")
                             pausePlayback()
                         }
@@ -332,6 +333,10 @@ class PlaybackService : Service() {
     }
 
     internal fun pausePlayback() {
+        // A rejected Rust control can synchronously retire this service.
+        // Never recreate its notification or change the retired registration.
+        val registration = active ?: return
+        if (!NativePlayback.owns(registration, this)) return
         lastPublishedState = "paused"
         focus.paused()
         if (!focus.resumePending) releaseFocus()
