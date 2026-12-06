@@ -18,12 +18,13 @@ class Onboarding extends StatefulWidget {
   State<Onboarding> createState() => _OnboardingState();
 }
 
+enum _DiscoveryState { idle, searching, incomplete, complete }
+
 class _OnboardingState extends State<Onboarding> {
   final _profileName = TextEditingController();
   final _input = TextEditingController();
   List<vault.Candidate>? _candidates;
-  bool _complete = false;
-  bool _attempted = false;
+  _DiscoveryState _discovery = _DiscoveryState.idle;
   Type? _lastAuth;
   bool _editingPhone = false;
   String? _lastSession;
@@ -116,8 +117,7 @@ class _OnboardingState extends State<Onboarding> {
   void _resetDiscovery() {
     _discoveryEpoch++;
     _candidates = null;
-    _attempted = false;
-    _complete = false;
+    _discovery = _DiscoveryState.idle;
   }
 
   Future<void> _discover({bool extended = false}) async {
@@ -125,14 +125,14 @@ class _OnboardingState extends State<Onboarding> {
         b.busy ||
         b.session == null ||
         b.hasLibrary ||
+        b.details?.creation != null ||
+        _discovery == _DiscoveryState.searching ||
         b.authorization is! auth.Authorization_Ready)
       return;
     final session = b.sessionId;
     final epoch = ++_discoveryEpoch;
     setState(() {
-      if (!extended) _candidates = null;
-      _attempted = true;
-      _complete = false;
+      _discovery = _DiscoveryState.searching;
     });
     await b.operate((op) async {
       final result = await vault.discoverAll(
@@ -148,17 +148,23 @@ class _OnboardingState extends State<Onboarding> {
           // Extended discovery can return a partial page or temporarily miss
           // chats already confirmed in the first pass. Retain those entries.
           final candidates = <String, vault.Candidate>{
-            if (extended)
-              for (final candidate in _candidates ?? <vault.Candidate>[])
-                candidate.chatId: candidate,
+            for (final candidate in _candidates ?? <vault.Candidate>[])
+              candidate.chatId: candidate,
             for (final candidate in result.candidates)
               candidate.chatId: candidate,
           };
           _candidates = candidates.values.toList();
-          _complete = result.complete;
+          _discovery = result.complete
+              ? _DiscoveryState.complete
+              : _DiscoveryState.incomplete;
         });
       }
     });
+    if (mounted &&
+        epoch == _discoveryEpoch &&
+        _discovery == _DiscoveryState.searching) {
+      setState(() => _discovery = _DiscoveryState.incomplete);
+    }
   }
 
   Future<void> _confirmSeparateVault() async {
@@ -328,15 +334,22 @@ class _OnboardingState extends State<Onboarding> {
       ];
     }
     if (authorization is auth.Authorization_Ready) {
-      if (!_attempted && !b.busy && b.details?.creation == null) {
+      if (_discovery == _DiscoveryState.idle &&
+          !b.busy &&
+          b.details?.creation == null) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && !_attempted) unawaited(_discover());
+          if (mounted && _discovery == _DiscoveryState.idle) {
+            unawaited(_discover());
+          }
         });
       }
-      final pending = !_attempted || (_attempted && b.busy);
+      final pending =
+          _discovery == _DiscoveryState.idle ||
+          _discovery == _DiscoveryState.searching;
       final found = _candidates?.isNotEmpty == true;
-      final noneFound = _complete && _candidates?.isEmpty == true;
-      final incomplete = _attempted && !b.busy && !_complete;
+      final complete = _discovery == _DiscoveryState.complete;
+      final noneFound = complete && _candidates?.isEmpty == true;
+      final incomplete = _discovery == _DiscoveryState.incomplete;
       return [
         if (b.details?.creation != null)
           _heading('Продолжим создание хранилища')
@@ -348,7 +361,9 @@ class _OnboardingState extends State<Onboarding> {
           _heading('Не удалось найти существующее хранилище')
         else
           _heading('Не удалось завершить поиск'),
-        if (found)
+        if (b.details?.creation != null)
+          const Text('Продолжим с того места, где остановились.')
+        else if (found)
           const Text('Выберите хранилище, которое хотите подключить.')
         else if (pending)
           const Text('Проверяем ваш аккаунт Telegram')
@@ -360,6 +375,10 @@ class _OnboardingState extends State<Onboarding> {
           )
         else
           const Text('Продолжим с того места, где остановились.'),
+        if (found && b.details?.creation == null && incomplete)
+          const Text(
+            'Могут существовать другие хранилища. Можно расширить поиск.',
+          ),
         const SizedBox(height: 24),
         if (b.details?.creation?.chatId case final String chatId)
           FilledButton(
@@ -403,7 +422,7 @@ class _OnboardingState extends State<Onboarding> {
               ),
             ),
         if (b.details?.creation == null &&
-            (noneFound || (found && _complete))) ...[
+            (noneFound || (found && complete))) ...[
           FilledButton(
             onPressed: b.busy
                 ? null
@@ -430,11 +449,13 @@ class _OnboardingState extends State<Onboarding> {
             onPressed: b.busy ? null : () => _discover(extended: true),
             child: Text(found ? 'Найти другие хранилища' : 'Расширенный поиск'),
           ),
-          if (_candidates?.isEmpty == true) ...[
+          if (incomplete && _candidates != null) ...[
             const SizedBox(height: 12),
             TextButton(
               onPressed: b.busy ? null : _confirmSeparateVault,
-              child: const Text('Создать отдельное хранилище'),
+              child: Text(
+                found ? 'Или создать новое' : 'Создать отдельное хранилище',
+              ),
             ),
           ],
         ],

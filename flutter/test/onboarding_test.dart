@@ -206,7 +206,7 @@ void main() {
   }
 
   testWidgets(
-    'failed and partial discovery cannot create a Vault; extended recovery can',
+    'failed discovery blocks creation and partial discovery requires confirmation',
     (tester) async {
       native.discoveryError = const api.BridgeError(
         code: 'Network',
@@ -234,7 +234,14 @@ void main() {
         findsOneWidget,
       );
       expect(find.textContaining('Поиск завершён не полностью'), findsNothing);
-      expect(find.text('Или создать новое'), findsNothing);
+      expect(find.text('Или создать новое'), findsOneWidget);
+      await tester.ensureVisible(find.text('Или создать новое'));
+      await tester.tap(find.text('Или создать новое'));
+      await tester.pumpAndSettle();
+      expect(find.text('Создать отдельное хранилище?'), findsOneWidget);
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(native.creations, 0);
       native.discoveryResult = const vault.DiscoveryResult(
         candidates: [
           vault.Candidate(vaultId: 'v', chatId: 'c', title: 'Renamed Vault'),
@@ -313,6 +320,57 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('failed expanded search keeps known vaults selectable', (
+    tester,
+  ) async {
+    native.discoveryResult = const vault.DiscoveryResult(
+      candidates: [
+        vault.Candidate(vaultId: 'v', chatId: '-1001', title: 'Value'),
+      ],
+      complete: true,
+    );
+    await showStep(tester, const auth.Authorization.ready());
+    native.discoveryError = const api.BridgeError(
+      code: 'Network',
+      message: 'private details',
+      retryable: true,
+    );
+    await tester.ensureVisible(find.text('Найти другие хранилища'));
+    await tester.tap(find.text('Найти другие хранилища'));
+    await tester.pumpAndSettle();
+    expect(find.text('Value'), findsOneWidget);
+    expect(find.text('Мы нашли ваши хранилища'), findsOneWidget);
+    expect(find.text('Не удалось найти существующее хранилище'), findsNothing);
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.widgetWithText(FilledButton, 'Подключить хранилище'),
+          )
+          .onPressed,
+      isNotNull,
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('unrelated busy operation does not restart discovery status', (
+    tester,
+  ) async {
+    await showStep(tester, const auth.Authorization.ready());
+    final operation = Completer<void>();
+    unawaited(backend.action(() => operation.future));
+    await tester.pump();
+    expect(find.text('Ищем ваши хранилища'), findsNothing);
+    expect(
+      find.text('Не удалось найти существующее хранилище'),
+      findsOneWidget,
+    );
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    operation.complete();
+    await tester.pumpAndSettle();
+    expect(native.discoveries, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'manual vault chat ID rejects invalid input and attaches existing',
