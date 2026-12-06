@@ -140,6 +140,7 @@ struct Session {
     repair_required: bool,
     cache: vault_media::CacheManager,
     playback: Option<vault_media::PlaybackEngine>,
+    listening_writer: Option<tokio::task::JoinHandle<()>>,
     playback_volume: f32,
     restore_pending: bool,
     context: Context,
@@ -150,6 +151,23 @@ struct PendingPlayback {
     cancel: CancellationToken,
 }
 impl Session {
+    async fn close_playback(&mut self) -> Result<(), ApiError> {
+        let playback_result = if let Some(playback) = self.playback.take() {
+            tokio::task::spawn_blocking(move || drop(playback))
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))
+        } else {
+            Ok(())
+        };
+        // The engine publishes a final listening occurrence before its
+        // sender closes. Drain it before releasing the profile/database lease.
+        let writer_result = if let Some(writer) = self.listening_writer.take() {
+            writer.await.map_err(|_| ApiError::new(ErrorCode::Internal))
+        } else {
+            Ok(())
+        };
+        playback_result.and(writer_result)
+    }
     fn invalidate_playback(&mut self) {
         self.playback_cancel.cancel();
         self.playback_ticket = Uuid::new_v4();
@@ -393,6 +411,7 @@ impl Backend {
             repair_required,
             cache,
             playback: None,
+            listening_writer: None,
             playback_volume,
             restore_pending,
             context: context.clone(),
@@ -587,7 +606,7 @@ impl Backend {
             let transport = native.transport.clone();
             s.repair_required = true;
             s.invalidate_playback();
-            close_playback(s.playback.take()).await?;
+            s.close_playback().await?;
             if let Some(service) = s.service.take() {
                 service.shutdown().await?;
             }
@@ -838,14 +857,26 @@ impl Backend {
             return Err(ApiError::new(ErrorCode::Cancelled));
         }
         if session.playback.is_none() {
+            // Defensive: never detach a prior writer on engine replacement.
+            session.close_playback().await?;
             let mut engine = prepared_engine
                 .take()
+                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+            engine.set_volume(session.playback_volume)?;
+            let listening = engine
+                .take_listening()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
             let mut changes = engine.state_changes();
             let progress_changes = engine.progress_changes();
             let mut navigation = engine
                 .take_navigation()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
+            session.listening_writer = Some(spawn_listening_writer(
+                reader.clone(),
+                session.context.clone(),
+                self.events.clone(),
+                listening,
+            ));
             let events = self.events.clone();
             let context = session.context.clone();
             let weak_session = Arc::downgrade(&self.session);
@@ -996,38 +1027,7 @@ impl Backend {
                     } else {
                         last_progress = None;
                     }
-                    if let vault_media::PlaybackState::Ended {
-                        playback_id,
-                        track_id,
-                    } = value
-                    {
-                        let reader = {
-                            let guard = backend.session.lock().await;
-                            guard
-                                .as_ref()
-                                .filter(|s| {
-                                    s.context == context && s.playback_id == Some(playback_id)
-                                })
-                                .and_then(|s| s.reader.clone())
-                        };
-                        if let Some(reader) = reader {
-                            let at_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                                .min(u64::MAX as u128)
-                                as u64;
-                            let context = context.clone();
-                            let events = events.clone();
-                            tokio::spawn(async move {
-                                if let Err(error) = reader
-                                    .record_completed_play(track_id, playback_id, at_ms)
-                                    .await
-                                {
-                                    events.emit(&context, EventData::Warning(error.into()));
-                                }
-                            });
-                        }
+                    if let vault_media::PlaybackState::Ended { playback_id, .. } = value {
                         let context = context.clone();
                         let events = events.clone();
                         let job: NavigationJob = Box::pin(async move {
@@ -1055,7 +1055,6 @@ impl Backend {
                     }
                 }
             });
-            engine.set_volume(session.playback_volume)?;
             session.playback = Some(engine);
         }
         let playback = session
@@ -2622,7 +2621,7 @@ impl Backend {
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(s, session_id)?;
             s.invalidate_playback();
-            close_playback(s.playback.take()).await?;
+            s.close_playback().await?;
             if let Some(service) = s.service.take() {
                 service.shutdown().await?;
             }
@@ -2641,7 +2640,7 @@ impl Backend {
                 .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
             check_session(session, session_id)?;
             session.invalidate_playback();
-            close_playback(session.playback.take()).await?;
+            session.close_playback().await?;
             if let Some(service) = session.service.take() {
                 service.shutdown().await?;
             }
@@ -2785,7 +2784,7 @@ async fn close_session(mut session: Session) -> Result<(), ApiError> {
     session.checkpoint_playback_progress();
     session.playback_cancel.cancel();
     session.jobs.shutdown().await;
-    close_playback(session.playback.take()).await?;
+    session.close_playback().await?;
     if let Some(service) = session.service.take() {
         service.shutdown().await?;
     }
@@ -2795,13 +2794,95 @@ async fn close_session(mut session: Session) -> Result<(), ApiError> {
     session.queue.finish_checkpoint().await?;
     Ok(())
 }
-async fn close_playback(playback: Option<vault_media::PlaybackEngine>) -> Result<(), ApiError> {
-    if let Some(playback) = playback {
-        tokio::task::spawn_blocking(move || drop(playback))
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+fn spawn_listening_writer(
+    reader: ProjectionReader,
+    context: Context,
+    events: EventBus,
+    mut listening: tokio::sync::mpsc::UnboundedReceiver<vault_media::QualifiedListening>,
+) -> tokio::task::JoinHandle<()> {
+    // Capture the exact profile reader; a delayed write must never target the
+    // active session after a profile switch. No session lock is needed.
+    tokio::spawn(async move {
+        while let Some(occurrence) = listening.recv().await {
+            match reader
+                .record_completed_play(
+                    occurrence.track_id,
+                    occurrence.playback_id,
+                    occurrence.at_ms,
+                )
+                .await
+            {
+                Ok(()) => {
+                    // Home's recently played query follows the existing
+                    // library invalidation, also used for local favorites.
+                    match reader.cursor().await {
+                        Ok(cursor) => events.emit(
+                            &context,
+                            EventData::Library {
+                                cursor: cursor.to_string(),
+                            },
+                        ),
+                        Err(error) => events.emit(&context, EventData::Warning(error.into())),
+                    }
+                }
+                Err(error) => events.emit(&context, EventData::Warning(error.into())),
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod listening_writer_tests {
+    use super::*;
+    use vault_domain::{ChatId, UserId};
+
+    #[tokio::test]
+    async fn listening_writer_drains_occurrences_into_the_originating_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let original_path = root.path().join("original.sqlite");
+        let other_path = root.path().join("other.sqlite");
+        let original = ProjectionReader::new(Database::open(&original_path, binding).unwrap());
+        let other = ProjectionReader::new(Database::open(&other_path, binding).unwrap());
+        let context = Context {
+            profile_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            vault_id: Some(binding.vault_id),
+        };
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let writer =
+            spawn_listening_writer(original.clone(), context, EventBus::default(), receiver);
+        let track_id = Uuid::new_v4();
+        let first = vault_media::QualifiedListening {
+            track_id,
+            playback_id: Uuid::new_v4(),
+            at_ms: 100,
+        };
+        let second = vault_media::QualifiedListening {
+            track_id,
+            playback_id: Uuid::new_v4(),
+            at_ms: 200,
+        };
+        sender.send(first).unwrap();
+        sender.send(second).unwrap();
+        sender.send(first).unwrap();
+        drop(sender);
+        writer.await.unwrap();
+        assert!(other.listening_history().await.unwrap().is_empty());
+        drop(original);
+        let history = Database::open(original_path, binding)
+            .unwrap()
+            .listening_history()
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].completed_plays, 2);
+        assert_eq!(history[0].last_playback_id, second.playback_id);
     }
-    Ok(())
 }
 fn check_session(session: &Session, expected: Uuid) -> Result<(), ApiError> {
     if session.context.session_id != expected {

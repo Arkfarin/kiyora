@@ -340,10 +340,99 @@ impl PlaybackControls {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaybackProgressSample {
     pub playback_id: Uuid,
+    pub track_id: Uuid,
     pub position_ms: u64,
     pub duration_ms: u64,
+    /// Total decoded PCM consumed by the mixer, independent of seeks.
+    pub listened_ms: u64,
     pub paused: bool,
     pub seek_revision: u64,
+}
+
+/// A device-local history occurrence. Emitted once when enough PCM has been
+/// consumed, independently of the lossy/coalescing UI state watch channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualifiedListening {
+    pub track_id: Uuid,
+    pub playback_id: Uuid,
+    pub at_ms: u64,
+}
+
+type ListeningSender = tokio::sync::mpsc::UnboundedSender<QualifiedListening>;
+type ActivePlayback = (Uuid, PcmController, u64, Uuid);
+
+struct ListeningReporter {
+    sender: Arc<std::sync::OnceLock<ListeningSender>>,
+    reported: Option<Uuid>,
+}
+
+impl ListeningReporter {
+    fn report(&mut self, track_id: Uuid, playback_id: Uuid, duration_ms: u64, listened_ms: u64) {
+        // Three seconds exclude accidental launches even for short clips;
+        // longer tracks qualify after half their duration or 30 seconds.
+        let threshold = if duration_ms == 0 {
+            30_000
+        } else {
+            (duration_ms / 2).clamp(3_000, 30_000)
+        };
+        if self.reported == Some(playback_id) || listened_ms < threshold {
+            return;
+        }
+        if let Some(sender) = self.sender.get() {
+            self.reported = Some(playback_id);
+            let at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            let _ = sender.send(QualifiedListening {
+                track_id,
+                playback_id,
+                at_ms,
+            });
+        }
+    }
+
+    fn finish(&mut self, active: &mut Option<ActivePlayback>) {
+        if let Some((track, controller, duration, playback_id)) = active.take() {
+            controller.stop();
+            self.report(track, playback_id, duration, controller.listened_ms());
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod listening_tests {
+    use super::*;
+
+    #[test]
+    fn history_reports_qualified_occurrences_once_even_with_repeated_track() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut reporter = ListeningReporter {
+            sender: Arc::new(std::sync::OnceLock::from(sender)),
+            reported: None,
+        };
+        let track = Uuid::new_v4();
+        let first = Uuid::new_v4();
+        reporter.report(track, first, 180_000, 29_999);
+        assert!(receiver.try_recv().is_err());
+        reporter.report(track, first, 180_000, 30_000);
+        reporter.report(track, first, 180_000, 100_000);
+        let occurrence = receiver.try_recv().unwrap();
+        assert_eq!(occurrence.track_id, track);
+        assert_eq!(occurrence.playback_id, first);
+        assert!(receiver.try_recv().is_err());
+        let second = Uuid::new_v4();
+        reporter.report(track, second, 8_000, 3_999);
+        assert!(receiver.try_recv().is_err());
+        reporter.report(track, second, 8_000, 4_000);
+        assert_eq!(receiver.try_recv().unwrap().playback_id, second);
+        let accidental = Uuid::new_v4();
+        reporter.report(track, accidental, 1_000, 1_000);
+        reporter.report(track, accidental, 0, 29_999);
+        assert!(receiver.try_recv().is_err());
+    }
 }
 
 /// Opens a real OS output device and keeps the cache lease while its decoder reads.
@@ -352,6 +441,7 @@ pub struct PlaybackEngine {
     commands: std::sync::mpsc::SyncSender<Command>,
     state: watch::Receiver<PlaybackState>,
     progress: watch::Receiver<Option<PlaybackProgressSample>>,
+    listening: Arc<std::sync::OnceLock<ListeningSender>>,
     closing: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -438,6 +528,11 @@ impl PlaybackEngine {
         };
         let (state_tx, state) = watch::channel(PlaybackState::Idle);
         let (progress_tx, progress) = watch::channel(None);
+        let listening = Arc::new(std::sync::OnceLock::new());
+        let mut listening_reporter = ListeningReporter {
+            sender: listening.clone(),
+            reported: None,
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let closing = Arc::new(AtomicBool::new(false));
         let closed = closing.clone();
@@ -470,7 +565,7 @@ impl PlaybackEngine {
                 };
                 let _ = ready_tx.send(true);
                 let mut sink: Option<rodio::Sink> = None;
-                let mut active: Option<(Uuid, PcmController, u64, Uuid)> = None;
+                let mut active: Option<ActivePlayback> = None;
                 let mut paused = false;
                 let mut volume = 1.0f32;
                 let mut reported_underruns = 0u64;
@@ -482,7 +577,7 @@ impl PlaybackEngine {
                             if let Some(old) = sink.take() {
                                 old.stop();
                             }
-                            active = None;
+                            listening_reporter.finish(&mut active);
                             progress_tx.send_replace(None);
                             let prepared = match *request {
                                 PlayRequest::Prepared(prepared) => prepared,
@@ -565,7 +660,7 @@ impl PlaybackEngine {
                             if let Some(current) = sink.take() {
                                 current.stop();
                             }
-                            active = None;
+                            listening_reporter.finish(&mut active);
                             progress_tx.send_replace(None);
                             paused = false;
                             if let Some(native) = &mut platform {
@@ -584,7 +679,7 @@ impl PlaybackEngine {
                                     track_id: Some(*track),
                                     code: "SEEK_ERROR".into(),
                                 });
-                                active = None;
+                                listening_reporter.finish(&mut active);
                                 if let Some(native) = &mut platform {
                                     native.stop();
                                 }
@@ -615,7 +710,7 @@ impl PlaybackEngine {
                         if let Some(current) = sink.take() {
                             current.stop();
                         }
-                        active = None;
+                        listening_reporter.finish(&mut active);
                         stream = None;
                         if let Some(native) = &mut platform {
                             native.stop();
@@ -641,10 +736,14 @@ impl PlaybackEngine {
                             reported_underruns = starvation;
                         }
                         let position_ms = controller.position_ms();
+                        let listened_ms = controller.listened_ms();
+                        listening_reporter.report(*track, *playback_id, *duration_ms, listened_ms);
                         let progress = Some(PlaybackProgressSample {
                             playback_id: *playback_id,
+                            track_id: *track,
                             position_ms,
                             duration_ms: *duration_ms,
+                            listened_ms,
                             paused,
                             seek_revision: controller.seek_revision(),
                         });
@@ -658,7 +757,7 @@ impl PlaybackEngine {
                             let track_id = *track;
                             current.stop();
                             sink = None;
-                            active = None;
+                            listening_reporter.finish(&mut active);
                             if let Some(native) = &mut platform {
                                 native.stop();
                             }
@@ -708,7 +807,7 @@ impl PlaybackEngine {
                         }
                         if current.empty() {
                             sink = None;
-                            active = None;
+                            listening_reporter.finish(&mut active);
                             paused = false;
                             if let Some(native) = &mut platform {
                                 native.stop();
@@ -719,7 +818,7 @@ impl PlaybackEngine {
                 if let Some(sink) = sink {
                     sink.stop();
                 }
-                drop(active);
+                listening_reporter.finish(&mut active);
                 if let Some(native) = &mut platform {
                     native.stop();
                 }
@@ -738,6 +837,7 @@ impl PlaybackEngine {
             commands: tx,
             state,
             progress,
+            listening,
             closing,
             worker: Some(worker),
         })
@@ -755,6 +855,16 @@ impl PlaybackEngine {
     }
     pub fn progress_changes(&self) -> watch::Receiver<Option<PlaybackProgressSample>> {
         self.progress.clone()
+    }
+    /// Opt in before issuing play commands. Only qualified occurrences enter
+    /// this queue (at most one every three seconds); unlike watch, it cannot
+    /// coalesce a track switch while the history writer is busy.
+    pub fn take_listening(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<QualifiedListening>> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.listening.set(sender).ok()?;
+        Some(receiver)
     }
     pub fn take_navigation(&mut self) -> Option<tokio::sync::mpsc::Receiver<PlaybackNavigation>> {
         self.navigation.take()

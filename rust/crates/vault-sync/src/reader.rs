@@ -89,8 +89,8 @@ impl ProjectionReader {
     pub async fn listening_history(&self) -> Result<Vec<vault_db::ListeningEntry>, SyncError> {
         self.read(Database::listening_history).await
     }
-    /// A local preference write under the same SQLite mutex as projection reads.
-    /// This does not enqueue or mutate any shared library event.
+    /// Persist a qualified listening occurrence atomically with its idempotency
+    /// receipt. This device-local write does not mutate shared library events.
     pub async fn record_completed_play(
         &self,
         track: Uuid,

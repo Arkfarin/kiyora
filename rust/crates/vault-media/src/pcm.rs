@@ -161,6 +161,7 @@ struct Shared {
     terminal_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
+    listened_samples: AtomicU64,
     underruns: AtomicU64,
     buffering: AtomicBool,
     duration_ms: u64,
@@ -177,6 +178,7 @@ pub(crate) struct PcmSource {
     current: Option<BlockCursor>,
     epoch: u64,
     consumed: u64,
+    listened: u64,
     phase: usize,
     silence_remaining: usize,
     refill_blocks: usize,
@@ -238,6 +240,7 @@ impl PcmController {
             terminal_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
+            listened_samples: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             buffering: AtomicBool::new(true),
             duration_ms,
@@ -253,6 +256,7 @@ impl PcmController {
             current: None,
             epoch: 0,
             consumed: 0,
+            listened: 0,
             phase: 0,
             silence_remaining: 0,
             refill_blocks: initial_blocks,
@@ -268,6 +272,13 @@ impl PcmController {
     }
     pub fn position_ms(&self) -> u64 {
         self.shared.position_samples() / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
+    }
+    /// Actual decoded PCM consumed by the mixer, monotonically increasing
+    /// across seeks. Starting offsets and synthesized underrun silence are
+    /// excluded. Paused sinks do not consume this source.
+    pub fn listened_ms(&self) -> u64 {
+        self.shared.listened_samples.load(Ordering::Relaxed)
+            / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
     }
     pub fn seek_revision(&self) -> u64 {
         self.shared.epoch.load(Ordering::Acquire)
@@ -470,6 +481,10 @@ impl Iterator for PcmSource {
         self.shared
             .consumed_samples
             .store(self.consumed, Ordering::Relaxed);
+        self.listened = self.listened.saturating_add(1);
+        self.shared
+            .listened_samples
+            .store(self.listened, Ordering::Relaxed);
         self.advance_phase();
         Some(sample)
     }
@@ -790,6 +805,36 @@ mod tests {
         assert!(source.next().is_none());
     }
     #[test]
+    fn listened_time_counts_pcm_only_across_seek_and_pause() {
+        let (_dir, _cache, input) = input();
+        let (controller, mut source) = PcmController::start_at(input, 1000, 400).unwrap();
+        assert_eq!(controller.position_ms(), 400);
+        assert_eq!(controller.listened_ms(), 0);
+        wait_block(&controller);
+        for _ in 0..96 {
+            next_audio(&controller, &mut source);
+        }
+        assert_eq!(controller.listened_ms(), 1);
+        controller.seek(700).unwrap();
+        assert_eq!(controller.listened_ms(), 1);
+        assert_eq!(controller.position_ms(), 700);
+        wait_block(&controller);
+        for _ in 0..96 {
+            next_audio(&controller, &mut source);
+        }
+        assert_eq!(controller.listened_ms(), 2);
+        let mut paused = source.pausable(true);
+        for _ in 0..960 {
+            assert_eq!(paused.next(), Some(0.0));
+        }
+        assert_eq!(controller.listened_ms(), 2);
+        paused.set_paused(false);
+        for _ in 0..96 {
+            assert_eq!(paused.next(), Some(0.25));
+        }
+        assert_eq!(controller.listened_ms(), 3);
+    }
+    #[test]
     fn adaptive_refill_waits_for_reserve_and_drains_short_terminal_tail() {
         let (_dir, _cache, input) = input();
         let (controller, mut source) = PcmController::start(input, 1000).unwrap();
@@ -839,6 +884,7 @@ mod tests {
         assert_eq!(controller.underruns(), 1);
         drop(queue);
         assert_eq!(controller.position_ms(), 0);
+        assert_eq!(controller.listened_ms(), 0);
     }
     async fn remote_input(
         bytes: &[u8],
