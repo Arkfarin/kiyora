@@ -140,6 +140,7 @@ struct Session {
     service: Option<VaultService>,
     reader: Option<ProjectionReader>,
     repair_required: bool,
+    transport_closing: bool,
     cache: vault_media::CacheManager,
     playback: Option<vault_media::PlaybackEngine>,
     listening_writer: Option<tokio::task::JoinHandle<()>>,
@@ -152,24 +153,38 @@ struct PendingPlayback {
     ticket: Uuid,
     cancel: CancellationToken,
 }
-impl Session {
-    async fn close_playback(&mut self) -> Result<(), ApiError> {
-        self.staged_successor = None;
-        let playback_result = if let Some(playback) = self.playback.take() {
-            tokio::task::spawn_blocking(move || drop(playback))
+struct ClosingPlayback {
+    engine: Option<vault_media::PlaybackEngine>,
+    writer: Option<tokio::task::JoinHandle<()>>,
+}
+impl ClosingPlayback {
+    async fn close(self) -> Result<(), ApiError> {
+        let playback_result = if let Some(engine) = self.engine {
+            tokio::task::spawn_blocking(move || drop(engine))
                 .await
                 .map_err(|_| ApiError::new(ErrorCode::Internal))
         } else {
             Ok(())
         };
-        // The engine publishes a final listening occurrence before its
-        // sender closes. Drain it before releasing the profile/database lease.
-        let writer_result = if let Some(writer) = self.listening_writer.take() {
+        // The writer drains the final occurrence before the profile lease is released.
+        let writer_result = if let Some(writer) = self.writer {
             writer.await.map_err(|_| ApiError::new(ErrorCode::Internal))
         } else {
             Ok(())
         };
         playback_result.and(writer_result)
+    }
+}
+impl Session {
+    fn take_playback(&mut self) -> ClosingPlayback {
+        self.staged_successor = None;
+        ClosingPlayback {
+            engine: self.playback.take(),
+            writer: self.listening_writer.take(),
+        }
+    }
+    async fn close_playback(&mut self) -> Result<(), ApiError> {
+        self.take_playback().close().await
     }
     fn invalidate_playback(&mut self) {
         self.playback_cancel.cancel();
@@ -415,6 +430,7 @@ impl Backend {
             service: None,
             reader,
             repair_required,
+            transport_closing: false,
             cache,
             playback: None,
             listening_writer: None,
@@ -2425,6 +2441,41 @@ impl Backend {
         }
         status
     }
+    /// Disk cache operations may hash entire media files and fsync the index.
+    /// Keep the profile transition gate (and therefore its process lease) in
+    /// the blocking worker, never the global session mutex.
+    async fn cache_io<T: Send + 'static>(
+        &self,
+        session_id: Uuid,
+        cancel: &CancellationToken,
+        work: impl FnOnce(vault_media::CacheManager, Option<VaultService>) -> Result<T, ApiError>
+        + Send
+        + 'static,
+    ) -> Result<T, ApiError> {
+        let transition = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+            guard = self.session_transition.clone().lock_owned() => guard,
+        };
+        let (cache, service) = {
+            let guard = self.session.lock().await;
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            (s.cache.clone(), s.service.clone())
+        };
+        if cancel.is_cancelled() {
+            return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        tokio::task::spawn_blocking(move || {
+            let _transition = transition;
+            work(cache, service)
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
+
     pub async fn service_request(
         &self,
         session_id: Uuid,
@@ -2502,88 +2553,88 @@ impl Backend {
             }
             drop(transition);
         }
+        if let VaultRequest::SetCacheQuota { bytes } = request {
+            // The durable config update still shares the session lock with
+            // other config writers. Keep that transaction intact until all
+            // config writers can use a common persistence gate.
+            let transition = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+                guard = self.session_transition.clone().lock_owned() => guard,
+            };
+            let mut guard = self.session.clone().lock_owned().await;
+            let s = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(s, session_id)?;
+            return tokio::task::spawn_blocking(move || {
+                let _transition = transition;
+                let s = guard
+                    .as_mut()
+                    .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+                if bytes == 0 {
+                    return Err(ApiError::new(ErrorCode::InvalidInput));
+                }
+                let stats = s.cache.set_quota(bytes)?;
+                let previous = std::mem::replace(&mut s.config.cache_quota_bytes, bytes);
+                if let Err(error) = save_config(&s.lease, &s.config) {
+                    s.config.cache_quota_bytes = previous;
+                    let _ = s.cache.set_quota(previous);
+                    return Err(error);
+                }
+                Ok(VaultResponse::CacheStats(stats))
+            })
+            .await
+            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+        }
         if matches!(
             request,
             VaultRequest::GetCacheStats
                 | VaultRequest::RemoveCachedMedia { .. }
                 | VaultRequest::ClearLocalCache
                 | VaultRequest::PinCachedMedia { .. }
-                | VaultRequest::SetCacheQuota { .. }
                 | VaultRequest::GetDownloadStatus { .. }
         ) {
-            // Keep the profile lease until disk work finishes, even if the caller
-            // drops its future. A new session cannot race the old cache writer.
-            let mut guard = self.session.clone().lock_owned().await;
-            let s = guard
-                .as_ref()
-                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-            check_session(s, session_id)?;
-            if let VaultRequest::GetDownloadStatus {
-                download_id,
-                track_id,
-                source_id,
-            } = &request
-                && let Some(service) = &s.service
-            {
-                return Ok(VaultResponse::Download(service.download_status(
-                    *download_id,
-                    *track_id,
-                    *source_id,
-                )?));
-            }
-            return tokio::task::spawn_blocking(move || {
-                let s = guard
-                    .as_mut()
-                    .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-                Ok(match request {
-                    VaultRequest::RemoveCachedMedia {
-                        track_id,
-                        source_id,
-                    } => VaultResponse::CacheCleared {
-                        bytes_removed: s
-                            .cache
-                            .remove_local(&media_cache_key(track_id, source_id))?,
-                    },
-                    VaultRequest::GetCacheStats => VaultResponse::CacheStats(s.cache.stats()?),
-                    VaultRequest::ClearLocalCache => VaultResponse::CacheCleared {
-                        bytes_removed: s.cache.clear_unpinned()?,
-                    },
-                    VaultRequest::PinCachedMedia {
-                        track_id,
-                        source_id,
-                        pinned,
-                    } => {
-                        s.cache.pin(&media_cache_key(track_id, source_id), pinned)?;
-                        VaultResponse::CachePinned
-                    }
-                    VaultRequest::SetCacheQuota { bytes } => {
-                        if bytes == 0 {
-                            return Err(ApiError::new(ErrorCode::InvalidInput));
+            return self
+                .cache_io(session_id, cancel, move |cache, service| {
+                    Ok(match request {
+                        VaultRequest::RemoveCachedMedia {
+                            track_id,
+                            source_id,
+                        } => VaultResponse::CacheCleared {
+                            bytes_removed: cache
+                                .remove_local(&media_cache_key(track_id, source_id))?,
+                        },
+                        VaultRequest::GetCacheStats => VaultResponse::CacheStats(cache.stats()?),
+                        VaultRequest::ClearLocalCache => VaultResponse::CacheCleared {
+                            bytes_removed: cache.clear_unpinned()?,
+                        },
+                        VaultRequest::PinCachedMedia {
+                            track_id,
+                            source_id,
+                            pinned,
+                        } => {
+                            cache.pin(&media_cache_key(track_id, source_id), pinned)?;
+                            VaultResponse::CachePinned
                         }
-                        let stats = s.cache.set_quota(bytes)?;
-                        let previous = std::mem::replace(&mut s.config.cache_quota_bytes, bytes);
-                        if let Err(error) = save_config(&s.lease, &s.config) {
-                            s.config.cache_quota_bytes = previous;
-                            let _ = s.cache.set_quota(previous);
-                            return Err(error);
-                        }
-                        VaultResponse::CacheStats(stats)
-                    }
-                    VaultRequest::GetDownloadStatus {
-                        download_id,
-                        track_id,
-                        source_id,
-                    } => VaultResponse::Download(crate::service::cached_download_status(
-                        Some(&s.cache),
-                        download_id,
-                        track_id,
-                        source_id,
-                    )?),
-                    _ => return Err(ApiError::new(ErrorCode::Internal)),
+                        VaultRequest::GetDownloadStatus {
+                            download_id,
+                            track_id,
+                            source_id,
+                        } => VaultResponse::Download(if let Some(service) = service {
+                            service.download_status(download_id, track_id, source_id)?
+                        } else {
+                            crate::service::cached_download_status(
+                                Some(&cache),
+                                download_id,
+                                track_id,
+                                source_id,
+                            )?
+                        }),
+                        _ => return Err(ApiError::new(ErrorCode::Internal)),
+                    })
                 })
-            })
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+                .await;
         }
         self.ensure_vault_service(session_id, cancel).await?;
         let service = {
@@ -2638,47 +2689,74 @@ impl Backend {
         result
     }
     pub async fn disconnect(&self, session_id: Uuid) -> Result<(), ApiError> {
-        let native = {
-            let mut g = self.session.lock().await;
-            let s = g
-                .as_mut()
-                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-            check_session(s, session_id)?;
-            s.invalidate_playback();
-            s.close_playback().await?;
-            if let Some(service) = s.service.take() {
-                service.shutdown().await?;
-            }
-            s.native.take()
-        };
-        if let Some(native) = native {
-            native.client.close().await.map_err(ApiError::from)?;
-        }
-        Ok(())
+        self.close_transport(session_id, false).await
     }
     pub async fn logout(&self, session_id: Uuid) -> Result<(), ApiError> {
-        let (native, context) = {
-            let mut guard = self.session.lock().await;
-            let session = guard
+        self.close_transport(session_id, true).await
+    }
+    async fn close_transport(&self, session_id: Uuid, logout: bool) -> Result<(), ApiError> {
+        let transition = self.session_transition.clone().lock_owned().await;
+        let backend = self.clone();
+        // Complete accepted teardown even if the IPC waiter is dropped. The
+        // transition gate keeps the profile lease alive during detached IO.
+        tokio::spawn(async move {
+            let _transition = transition;
+            let (playback, service, native, context) = {
+                let mut guard = backend.session.lock().await;
+                let s = guard
+                    .as_mut()
+                    .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+                check_session(s, session_id)?;
+                s.transport_closing = true;
+                s.invalidate_playback();
+                let native = s.native.take();
+                if let Some(native) = &native {
+                    native.cancel.cancel();
+                }
+                (
+                    s.take_playback(),
+                    s.service.take(),
+                    native,
+                    s.context.clone(),
+                )
+            };
+            let playback_result = playback.close().await;
+            let service_result = if let Some(service) = service {
+                service.shutdown().await
+            } else {
+                Ok(())
+            };
+            let native_result = if let Some(native) = native {
+                if logout {
+                    match native.client.logout().await {
+                        Ok(()) => Ok(()),
+                        Err(error) => {
+                            let _ = native.client.close().await;
+                            Err(ApiError::from(error))
+                        }
+                    }
+                } else {
+                    native.client.close().await.map_err(ApiError::from)
+                }
+            } else {
+                Ok(())
+            };
+            let result = playback_result.and(service_result).and(native_result);
+            let mut guard = backend.session.lock().await;
+            let s = guard
                 .as_mut()
-                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
-            check_session(session, session_id)?;
-            session.invalidate_playback();
-            session.close_playback().await?;
-            if let Some(service) = session.service.take() {
-                service.shutdown().await?;
+                .filter(|s| s.context == context && s.transport_closing)
+                .ok_or_else(|| ApiError::new(ErrorCode::Conflict))?;
+            s.transport_closing = false;
+            if logout && result.is_ok() {
+                backend
+                    .events
+                    .emit(&context, EventData::Auth(AuthStatus::Closed));
             }
-            (session.native.take(), session.context.clone())
-        };
-        if let Some(native) = native
-            && let Err(error) = native.client.logout().await
-        {
-            let _ = native.client.close().await;
-            return Err(ApiError::from(error));
-        }
-        self.events
-            .emit(&context, EventData::Auth(AuthStatus::Closed));
-        Ok(())
+            result
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
     }
     pub async fn shutdown(&self) -> Result<(), ApiError> {
         // True application exit can interrupt a create/attach holding the
@@ -2866,6 +2944,216 @@ fn spawn_listening_writer(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
+mod session_lock_tests {
+    use super::*;
+    use std::time::Duration;
+    use vault_domain::{Action, ChatId, Event, MessageId, Metadata, Source, UserId};
+
+    async fn fixture() -> (tempfile::TempDir, Backend, Context, Vec<Uuid>) {
+        let root = tempfile::tempdir().unwrap();
+        let backend = Backend::new(ProfileStore::at(root.path()).unwrap(), "missing-tdjson.so");
+        let profile = backend.create_profile("Playback".into()).unwrap();
+        let context = backend
+            .switch_profile(profile.profile_id)
+            .await
+            .unwrap()
+            .context;
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let tracks: Vec<_> = (0..2).map(|_| Uuid::new_v4()).collect();
+        let mut db = Database::open(root.path().join("fixture.sqlite"), binding).unwrap();
+        for (index, &track) in tracks.iter().enumerate() {
+            db.apply_record(
+                MessageId::new(index as i64 + 1).unwrap(),
+                &Record::Event(Box::new(Event {
+                    vault_id: binding.vault_id,
+                    op_id: Uuid::new_v4(),
+                    device_id: "fixture".into(),
+                    base_generation: 0,
+                    entity_id: track,
+                    action: Action::TrackRegister {
+                        metadata: Metadata {
+                            title: "Tone".into(),
+                            duration_ms: 1000,
+                            ..Default::default()
+                        },
+                        source: Source {
+                            source_id: Uuid::new_v4(),
+                            chat_id: binding.chat_id,
+                            message_id: MessageId::new(index as i64 + 100).unwrap(),
+                            sha256: None,
+                            size_bytes: None,
+                        },
+                    },
+                })),
+            )
+            .unwrap();
+        }
+        backend.session.lock().await.as_mut().unwrap().reader = Some(ProjectionReader::new(db));
+        backend
+            .set_queue(context.session_id, tracks.clone(), 0, false)
+            .await
+            .unwrap();
+        backend
+            .session
+            .lock()
+            .await
+            .as_mut()
+            .unwrap()
+            .restore_pending = true;
+        (root, backend, context, tracks)
+    }
+
+    #[tokio::test]
+    async fn cache_worker_does_not_hold_session_lock_and_pins_profile_after_caller_drop() {
+        let (_root, backend, context, tracks) = fixture().await;
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, completed) = tokio::sync::oneshot::channel();
+        let session_id = context.session_id;
+        let worker = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .cache_io(session_id, &CancellationToken::new(), move |cache, _| {
+                        let _ = entered.send(());
+                        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                        let stats = cache.stats()?;
+                        let _ = finished.send(());
+                        Ok(stats)
+                    })
+                    .await
+            }
+        });
+        started.await.unwrap();
+        let paused = tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.control_playback(session_id, PlaybackAction::Pause),
+        )
+        .await;
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            backend.reserve_navigation(session_id, PlaybackAction::Next, None),
+        )
+        .await;
+        worker.abort();
+        assert!(backend.session_transition.try_lock().is_err());
+        // An already accepted cache worker retains the profile transition gate
+        // even after its caller is gone; a second cache request can cancel.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let second = backend
+            .cache_io(session_id, &cancelled, |_, _| Ok(()))
+            .await;
+        release.send(()).unwrap();
+        completed.await.unwrap();
+        assert_eq!(second.unwrap_err().code, ErrorCode::Cancelled);
+        assert!(
+            matches!(paused.unwrap().unwrap(), vault_media::PlaybackState::Paused { track_id, .. } if track_id == tracks[0])
+        );
+        assert_eq!(next.unwrap().unwrap().unwrap().track_id, tracks[1]);
+        assert_eq!(
+            backend
+                .playback_queue(session_id, 0, 2)
+                .await
+                .unwrap()
+                .info
+                .position,
+            Some(1)
+        );
+        let second_profile = backend.create_profile("Other".into()).unwrap();
+        backend
+            .switch_profile(second_profile.profile_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .cache_io(session_id, &CancellationToken::new(), |_, _| Ok(()))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Conflict
+        );
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_logout_release_session_lock_while_draining_history_writer() {
+        for logout in [false, true] {
+            let (_root, backend, context, _) = fixture().await;
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            backend
+                .session
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .listening_writer = Some(tokio::spawn(async move {
+                let _ = blocked.await;
+            }));
+            let session_id = context.session_id;
+            let closing = tokio::spawn({
+                let backend = backend.clone();
+                async move {
+                    if logout {
+                        backend.logout(session_id).await
+                    } else {
+                        backend.disconnect(session_id).await
+                    }
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if backend
+                        .session
+                        .lock()
+                        .await
+                        .as_ref()
+                        .unwrap()
+                        .transport_closing
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let pause = tokio::time::timeout(
+                Duration::from_secs(1),
+                backend.control_playback(session_id, PlaybackAction::Pause),
+            )
+            .await;
+            let next = tokio::time::timeout(
+                Duration::from_secs(1),
+                backend.control_playback(session_id, PlaybackAction::Next),
+            )
+            .await;
+            let still_context =
+                tokio::time::timeout(Duration::from_secs(1), backend.context()).await;
+            assert!(backend.session_transition.try_lock().is_err());
+            assert!(!closing.is_finished());
+            release.send(()).unwrap();
+            closing.await.unwrap().unwrap();
+            assert_eq!(pause.unwrap().unwrap_err().code, ErrorCode::Conflict);
+            assert_eq!(next.unwrap().unwrap_err().code, ErrorCode::Conflict);
+            assert_eq!(still_context.unwrap(), Some(context.clone()));
+            assert_eq!(backend.context().await, Some(context));
+            assert!(matches!(
+                backend.playback_state(session_id).await.unwrap(),
+                vault_media::PlaybackState::Idle
+            ));
+            assert!(backend.local_reader(session_id).await.is_ok());
+            backend.shutdown().await.unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod listening_writer_tests {
     use super::*;
     use vault_domain::{ChatId, UserId};
@@ -2918,7 +3206,7 @@ mod listening_writer_tests {
     }
 }
 fn check_session(session: &Session, expected: Uuid) -> Result<(), ApiError> {
-    if session.context.session_id != expected {
+    if session.context.session_id != expected || session.transport_closing {
         Err(ApiError::new(ErrorCode::Conflict))
     } else {
         Ok(())
