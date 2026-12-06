@@ -129,6 +129,23 @@ internal class PlaybackFocusState {
         action in listOf(NativePlayback.RESUME, NativePlayback.NEXT, NativePlayback.PREVIOUS) &&
             preservePausedRegistration(false, beginPending, reportedKind)
 
+    // Waiting for the OS to return transient focus is intentional. Waiting
+    // forever for an already dispatched transport command is not.
+    fun unconfirmedPromotion(foreground: Boolean, beginPending: Boolean): Boolean =
+        foreground && !allowed && !beginPending && (!resumePending || (resumeDispatched && granted))
+
+}
+
+/** A transport request can promote the service before Rust accepts it. A
+ * paused heartbeat must not extend this deadline, nor may repeated clicks. */
+internal class TransportPromotionDeadline {
+    private var startedAt: Long? = null
+
+    fun arm(now: Long) { if (startedAt == null) startedAt = now }
+    fun clear() { startedAt = null }
+    fun expired(now: Long): Boolean = startedAt?.let { now - it >= 8_000L } == true
+    fun awaitingAuthorization(foreground: Boolean, allowed: Boolean): Boolean =
+        startedAt != null && foreground && !allowed
 }
 
 /** OS integration for the Rust PCM engine. No WebView audio and no second decoder. */
@@ -161,11 +178,23 @@ class PlaybackService : Service() {
     private var receiverRegistered = false
     private var lastPublishedState: String? = null
     private var wakeRenewedAt = 0L
+    private val transportPromotion = TransportPromotionDeadline()
     private val pendingIntents = mutableListOf<PendingIntent>()
     private val watchdog = object : Runnable {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
             val player = active
+            if (player != null && NativePlayback.owns(player, this@PlaybackService) &&
+                transportPromotion.expired(now) && focus.unconfirmedPromotion(foreground, player.ready != null)) {
+                // No focus authorization arrived after a notification/media
+                // button promoted us. Do not destroy the paused Rust queue;
+                // a later explicit resume may still start a new promotion.
+                focus.userPaused()
+                when (player.state.optString("state")) {
+                    "idle", "failed" -> { stopPlayback(); return }
+                    else -> pausePlayback()
+                }
+            }
             // A paused session belongs to the Rust player. Android may
             // reclaim this service, but elapsed pause time must never erase
             // its queue, position or ability to resume.
@@ -249,6 +278,7 @@ class PlaybackService : Service() {
             pendingIntents.clear()
         }
         if (active !== registration) {
+            transportPromotion.clear()
             focus = focusStates.getOrPut(registration) { PlaybackFocusState() }
         }
         active = registration
@@ -363,9 +393,14 @@ class PlaybackService : Service() {
         foreground = true
     }
 
+    internal fun promoteForTransport() {
+        promote()
+        if (!focus.allowed) transportPromotion.arm(SystemClock.elapsedRealtime())
+    }
+
     private fun promoteAndControl(registration: NativePlayback.Registration, action: String, automaticResume: Boolean = false) {
         try {
-            promote()
+            promoteForTransport()
             NativePlayback.control(registration, action)
         } catch (error: IllegalStateException) {
             // Android can reject a background foreground-service promotion.
@@ -423,12 +458,18 @@ class PlaybackService : Service() {
                                 // The queued pause may still be reaching Rust.
                                 // Clear this flag only once resume acquires focus.
                                 promoteAndControl(registration, "resume", automaticResume = true)
+                            } else if (focus.resumePending && focus.unconfirmedPromotion(foreground, registration.ready != null)) {
+                                // A second transient loss may have invalidated
+                                // an already queued resume. Start its deadline
+                                // only once the OS returns focus again.
+                                transportPromotion.arm(SystemClock.elapsedRealtime())
                             }
                         }
                         AudioManager.AUDIOFOCUS_LOSS,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
                         AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                             focus.lost(change != AudioManager.AUDIOFOCUS_LOSS)
+                            if (focus.resumePending) transportPromotion.clear()
                             NativePlayback.control(registration, "pause")
                             pausePlayback()
                         }
@@ -444,6 +485,7 @@ class PlaybackService : Service() {
         }
         if (focus.granted) {
             focus.acquired(true)
+            transportPromotion.clear()
             lastPublishedState = null
             renewWakeLock()
             session?.isActive = true
@@ -485,7 +527,7 @@ class PlaybackService : Service() {
                 // a fresh notification when its visible content changes.
                 if (!foreground || (stateChanged && previousKind !in listOf("playing", "buffering"))) promote()
             }
-            "paused" -> if (stateChanged) pausePlayback()
+            "paused" -> if (stateChanged && !transportPromotion.awaitingAuthorization(foreground, focus.allowed)) pausePlayback()
             "idle", "failed" -> if (stateChanged) stopPlayback()
         }
     }
@@ -497,7 +539,10 @@ class PlaybackService : Service() {
         if (!NativePlayback.owns(registration, this)) return
         lastPublishedState = "paused"
         focus.paused()
-        if (!focus.resumePending) releaseFocus()
+        if (!focus.resumePending) {
+            transportPromotion.clear()
+            releaseFocus()
+        }
         if (wake.isHeld) wake.release()
         active?.state?.put("state", "paused")
         session?.setPlaybackState(PlaybackState.Builder()
@@ -529,6 +574,7 @@ class PlaybackService : Service() {
     }
 
     internal fun stopPlayback() {
+        transportPromotion.clear()
         lastPublishedState = "idle"
         NativePlayback.retiring(this)
         releaseFocus()
@@ -604,6 +650,7 @@ class PlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        transportPromotion.clear()
         // Reclaiming a detached, paused service must not stop the live Rust
         // registration. A later resume will start and attach a new service.
         active?.let { player ->

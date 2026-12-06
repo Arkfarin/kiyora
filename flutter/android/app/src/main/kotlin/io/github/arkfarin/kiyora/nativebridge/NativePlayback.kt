@@ -136,12 +136,12 @@ internal object NativePlayback {
         service.attach(active)
         when (action) {
             PAUSE -> { service.cancelFocusResume(); control(active, "pause") }
-            NEXT, PREVIOUS -> { service.cancelFocusResume(); service.promote(); control(active, if (action == NEXT) "next" else "previous") }
+            NEXT, PREVIOUS -> { service.cancelFocusResume(); service.promoteForTransport(); control(active, if (action == NEXT) "next" else "previous") }
             STOP -> control(active, "stop")
             RESUME -> {
                 // A foreground PendingIntent must publish its notification now,
                 // before the Rust worker processes the resume control.
-                service.promote()
+                service.promoteForTransport()
                 control(active, "resume")
             }
             else -> {
