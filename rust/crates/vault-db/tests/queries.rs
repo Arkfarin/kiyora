@@ -83,7 +83,11 @@ fn upgrade_from_v1_rebuilds_order_and_keeps_duplicate_entries() {
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
         .execute_batch(
-            "DROP TRIGGER track_grams_insert;
+            "DROP VIEW effective_favorites;
+             DROP VIEW latest_favorite_intents;
+             DROP VIEW pending_favorite_intents;
+             DROP TABLE local_favorite_intents;
+             DROP TRIGGER track_grams_insert;
              DROP TRIGGER track_grams_update;
              DROP TRIGGER track_grams_delete;
              DROP TRIGGER playlist_grams_insert;

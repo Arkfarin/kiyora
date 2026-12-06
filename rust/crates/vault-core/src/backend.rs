@@ -2411,6 +2411,74 @@ impl Backend {
         if cancel.is_cancelled() {
             return Err(ApiError::new(ErrorCode::Cancelled));
         }
+        if let VaultRequest::Mutate(mutation) = &request
+            && matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+        {
+            let transition = self.session_transition.clone().lock_owned().await;
+            let local = {
+                let guard = self.session.lock().await;
+                let s = guard
+                    .as_ref()
+                    .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+                check_session(s, session_id)?;
+                if s.repair_required {
+                    return Err(ApiError::new(ErrorCode::DatabaseCorrupt));
+                }
+                if s.service
+                    .as_ref()
+                    .is_some_and(|service| !service.is_closed())
+                {
+                    None
+                } else {
+                    Some((
+                        s.reader
+                            .clone()
+                            .ok_or_else(|| ApiError::new(ErrorCode::NoVault))?,
+                        s.config.device_id.clone(),
+                        s.context.clone(),
+                    ))
+                }
+            };
+            if let Some((reader, device, context)) = local {
+                let mutation = mutation.clone();
+                let events = self.events.clone();
+                let session = self.session.clone();
+                if cancel.is_cancelled() {
+                    return Err(ApiError::new(ErrorCode::Cancelled));
+                }
+                return tokio::spawn(async move {
+                    let _transition = transition;
+                    let command = reader
+                        .enqueue_favorite(
+                            mutation.op_id,
+                            mutation.entity_id,
+                            mutation.action.clone(),
+                            device,
+                        )
+                        .await?;
+                    events.emit(&context, EventData::Command(Box::new(command.clone())));
+                    events.emit(
+                        &context,
+                        EventData::Library {
+                            cursor: reader.cursor().await?.to_string(),
+                        },
+                    );
+                    // A service can start while the local transaction is
+                    // committing. Its initial reconciliation might already
+                    // have drained the old outbox; wake it for the new entry.
+                    let guard = session.lock().await;
+                    if let Some(s) = guard.as_ref().filter(|s| s.context == context)
+                        && let Some(service) = &s.service
+                    {
+                        service.wake_favorite_outbox();
+                    }
+                    Ok(VaultResponse::Command(Box::new(command)))
+                })
+                .await
+                .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+            }
+            drop(transition);
+        }
         if matches!(
             request,
             VaultRequest::GetCacheStats

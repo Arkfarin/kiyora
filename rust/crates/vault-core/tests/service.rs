@@ -112,6 +112,183 @@ fn service_with_cache(
 }
 
 #[tokio::test]
+async fn offline_favorite_replays_when_service_restarts() {
+    let (server, binding) = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("outbox.sqlite");
+    let start = || {
+        VaultService::start(
+            SyncEngine::new(
+                server.client().unwrap(),
+                Database::open(&path, binding).unwrap(),
+                "device".into(),
+            ),
+            Context {
+                profile_id: Uuid::new_v4(),
+                session_id: Uuid::new_v4(),
+                vault_id: Some(binding.vault_id),
+            },
+            EventBus::default(),
+        )
+    };
+    let service = start();
+    ready(&service).await;
+    let cancel = CancellationToken::new();
+    let track = Uuid::new_v4();
+    service
+        .request(
+            VaultRequest::Mutate(Box::new(Mutation {
+                op_id: Uuid::new_v4(),
+                entity_id: track,
+                action: Action::TrackRegister {
+                    metadata: Metadata {
+                        title: "Favorite".into(),
+                        ..Default::default()
+                    },
+                    source: Source {
+                        source_id: Uuid::new_v4(),
+                        chat_id: binding.chat_id,
+                        message_id: MessageId::new(1000).unwrap(),
+                        sha256: None,
+                        size_bytes: None,
+                    },
+                },
+            })),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let count = server.messages().unwrap().len();
+    server
+        .set_faults(Faults {
+            offline: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let op = Uuid::new_v4();
+    let request = VaultRequest::Mutate(Box::new(Mutation {
+        op_id: op,
+        entity_id: track,
+        action: Action::FavoriteSet {
+            set_name: "liked".into(),
+            value: true,
+        },
+    }));
+    let VaultResponse::Command(command) = service.request(request.clone(), &cancel).await.unwrap()
+    else {
+        panic!("expected command")
+    };
+    assert_eq!(command.status, CommandStatus::Created);
+    assert_eq!(
+        service
+            .reader()
+            .favorites("liked".into(), 0, 10)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    assert_eq!(server.messages().unwrap().len(), count);
+    service.shutdown().await.unwrap();
+    drop(service);
+    server.set_faults(Faults::default()).unwrap();
+    let service = start();
+    ready(&service).await;
+    assert_eq!(
+        service.reader().command(op).await.unwrap().unwrap().status,
+        CommandStatus::Applied
+    );
+    assert!(service.reader().state().await.unwrap().favorites["liked"].contains(&track));
+    assert_eq!(server.messages().unwrap().len(), count + 1);
+    service.request(request, &cancel).await.unwrap();
+    service.request(VaultRequest::Sync, &cancel).await.unwrap();
+    assert_eq!(server.messages().unwrap().len(), count + 1);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn connected_favorite_acknowledges_durable_local_change_before_telegram() {
+    let (server, binding) = fixture().await;
+    let service = service(&server, binding, EventBus::default());
+    ready(&service).await;
+    let cancel = CancellationToken::new();
+    let track = Uuid::new_v4();
+    service
+        .request(
+            VaultRequest::Mutate(Box::new(Mutation {
+                op_id: Uuid::new_v4(),
+                entity_id: track,
+                action: Action::TrackRegister {
+                    metadata: Metadata {
+                        title: "Local first".into(),
+                        ..Default::default()
+                    },
+                    source: Source {
+                        source_id: Uuid::new_v4(),
+                        chat_id: binding.chat_id,
+                        message_id: MessageId::new(1000).unwrap(),
+                        sha256: None,
+                        size_bytes: None,
+                    },
+                },
+            })),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let messages_before = server.messages().unwrap().len();
+    let operation = Uuid::new_v4();
+    let request = VaultRequest::Mutate(Box::new(Mutation {
+        op_id: operation,
+        entity_id: track,
+        action: Action::FavoriteSet {
+            set_name: "liked".into(),
+            value: true,
+        },
+    }));
+    let response = tokio::time::timeout(
+        std::time::Duration::from_millis(750),
+        service.request(request.clone(), &cancel),
+    )
+    .await
+    .expect("a local favorite cannot wait for Telegram")
+    .unwrap();
+    assert!(matches!(
+        response,
+        VaultResponse::Command(command)
+            if command.status == CommandStatus::Created && command.server_message_id.is_none()
+    ));
+    assert_eq!(
+        service
+            .reader()
+            .favorites("liked".into(), 0, 10)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    service.request(VaultRequest::Sync, &cancel).await.unwrap();
+    assert_eq!(
+        service
+            .reader()
+            .command(operation)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        CommandStatus::Applied
+    );
+    assert_eq!(server.messages().unwrap().len(), messages_before + 1);
+    let repeated = service.request(request, &cancel).await.unwrap();
+    assert!(matches!(
+        repeated,
+        VaultResponse::Command(command) if command.status == CommandStatus::Applied
+    ));
+    assert_eq!(server.messages().unwrap().len(), messages_before + 1);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn application_api_assigns_current_coordinator_then_creates_snapshot_and_gc_plan() {
     let (server, binding) = fixture().await;
     let service = service(&server, binding, EventBus::default());
@@ -2527,6 +2704,9 @@ async fn explicit_tag_rewrite_keeps_identity_old_source_and_playlist_after_lost_
             .await
             .unwrap();
     }
+    // Favorites now commit locally before asynchronous Telegram delivery.
+    // Finish that independent sync before injecting the rewrite's lost ACK.
+    service.request(VaultRequest::Sync, &token).await.unwrap();
     let before = service.reader().state().await.unwrap();
     let op_id = Uuid::new_v4();
     let rewrite = VaultRequest::RewriteTrack {

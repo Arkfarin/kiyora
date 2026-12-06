@@ -504,6 +504,26 @@ async fn playback_queue_keeps_captured_order_and_skips_remotely_deleted_tracks()
         .await
         .unwrap();
     assert_eq!(queue.current_track_id, Some(a));
+    let op = Uuid::new_v4();
+    let favorite = VaultRequest::Mutate(Box::new(Mutation {
+        op_id: op,
+        entity_id: a,
+        action: Action::FavoriteSet {
+            set_name: "liked".into(),
+            value: true,
+        },
+    }));
+    let token = tokio_util::sync::CancellationToken::new();
+    let VaultResponse::Command(command) = backend
+        .service_request(session, favorite.clone(), &token)
+        .await
+        .unwrap()
+    else {
+        panic!("expected command")
+    };
+    assert_eq!(command.status, vault_db::CommandStatus::Created);
+    assert!(db.state().unwrap().favorites.is_empty());
+    assert_eq!(db.favorites("liked", 0, 10).unwrap().total, 1);
     backend.shutdown().await.unwrap();
     let session = backend
         .switch_profile(profile.profile_id)
@@ -514,6 +534,15 @@ async fn playback_queue_keeps_captured_order_and_skips_remotely_deleted_tracks()
     let restored = backend.playback_queue(session, 0, 500).await.unwrap();
     assert_eq!(restored.track_ids, vec![a, b]);
     assert_eq!(restored.info.current_track_id, Some(a));
+    let VaultResponse::Command(repeated) = backend
+        .service_request(session, favorite, &token)
+        .await
+        .unwrap()
+    else {
+        panic!("expected command")
+    };
+    assert_eq!(repeated, command);
+    assert_eq!(db.favorites("liked", 0, 10).unwrap().total, 1);
     assert_ne!(restored.info.queue_id, queue.queue_id);
     // Restore the selected track's metadata as paused, without opening
     // an audio device or starting playback.

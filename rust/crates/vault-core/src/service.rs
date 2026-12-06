@@ -46,8 +46,11 @@ impl Drop for Lifetime {
 #[derive(Clone)]
 pub struct VaultService {
     context: Context,
+    device_id: String,
+    events: EventBus,
     requests: mpsc::Sender<Job>,
     playback_requests: mpsc::Sender<PlaybackJob>,
+    favorite_wake: Arc<tokio::sync::Notify>,
     reader: ProjectionReader,
     status: watch::Receiver<Status>,
     closed: watch::Receiver<bool>,
@@ -78,10 +81,13 @@ impl VaultService {
         cache: Option<vault_media::CacheManager>,
     ) -> Self {
         context.vault_id = Some(engine.binding().vault_id);
+        let device_id = engine.device_id().to_owned();
         let reader = engine.reader();
         let updates = engine.subscribe();
         let (requests, jobs) = mpsc::channel(64);
         let (playback_requests, playback_jobs) = mpsc::channel(8);
+        let favorite_wake = Arc::new(tokio::sync::Notify::new());
+        let service_events = events.clone();
         let (status_tx, status) = watch::channel(Status {
             context: context.clone(),
             mode: engine.mode(),
@@ -118,11 +124,15 @@ impl VaultService {
             cache.clone(),
             downloads.clone(),
             playback_jobs,
+            favorite_wake.clone(),
         ));
         Self {
             context,
+            device_id,
+            events: service_events,
             requests,
             playback_requests,
+            favorite_wake,
             reader,
             status,
             closed,
@@ -136,6 +146,9 @@ impl VaultService {
     }
     pub fn reader(&self) -> ProjectionReader {
         self.reader.clone()
+    }
+    pub(crate) fn wake_favorite_outbox(&self) {
+        self.favorite_wake.notify_one();
     }
     pub fn status(&self) -> Status {
         let mut status = self.status.borrow().clone();
@@ -200,6 +213,36 @@ impl VaultService {
         }
         if cancel.is_cancelled() {
             return Err(ApiError::new(ErrorCode::Cancelled));
+        }
+        if let VaultRequest::Mutate(mutation) = &request
+            && matches!(mutation.action, vault_domain::Action::FavoriteSet { .. })
+        {
+            // Favorites are local changes even when Telegram is connected.
+            // Bypass the network worker's request queue: SQLite commits the
+            // exact intent first, then the worker reconciles it independently.
+            let command = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+                _ = self.lifetime.0.cancelled() => return Err(ApiError::new(ErrorCode::Closed)),
+                result = self.reader.enqueue_favorite(
+                    mutation.op_id,
+                    mutation.entity_id,
+                    mutation.action.clone(),
+                    self.device_id.clone(),
+                ) => result.map_err(ApiError::from)?,
+            };
+            self.events
+                .emit(&self.context, EventData::Command(Box::new(command.clone())));
+            if let Ok(cursor) = self.reader.cursor().await {
+                self.events.emit(
+                    &self.context,
+                    EventData::Library {
+                        cursor: cursor.to_string(),
+                    },
+                );
+            }
+            self.favorite_wake.notify_one();
+            return Ok(VaultResponse::Command(Box::new(command)));
         }
         match &request {
             VaultRequest::GetDownloadStatus {
@@ -472,6 +515,7 @@ async fn run<T: Telegram + Clone + 'static>(
     cache: Option<vault_media::CacheManager>,
     downloads: Arc<Mutex<HashMap<Uuid, DownloadJob>>>,
     mut playback_jobs: mpsc::Receiver<PlaybackJob>,
+    favorite_wake: Arc<tokio::sync::Notify>,
 ) {
     let mut last_cursor = ProjectionObservation::default();
     let mut retry: Option<tokio::time::Instant> = None;
@@ -488,6 +532,13 @@ async fn run<T: Telegram + Clone + 'static>(
     }
     let initial = engine.sync(&cancel).await;
     report_error(&initial, &context, &events);
+    if initial.is_ok() {
+        report_error(
+            &engine.flush_local_favorites(&cancel).await,
+            &context,
+            &events,
+        );
+    }
     refresh(&mut engine, &context, &events, &status, &mut last_cursor).await;
     schedule_retry(&engine, &mut retry, &mut backoff);
     let mut maintenance = match crate::maintenance::load(&engine).await {
@@ -529,6 +580,11 @@ async fn run<T: Telegram + Clone + 'static>(
                 });
                 refresh(&mut engine, &context, &events, &status, &mut last_cursor).await;
                 let _ = job.reply.send(result);
+            },
+            _=favorite_wake.notified()=>{
+                report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
+                refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
+                schedule_retry(&engine,&mut retry,&mut backoff);
             },
             job=jobs.recv()=> {
                 let Some(job)=job else {break};
@@ -576,6 +632,9 @@ async fn run<T: Telegram + Clone + 'static>(
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
                     let result=engine.catch_up(&cancel).await;
                     report_error(&result,&context,&events);
+                    if result.is_ok() {
+                        report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
+                    }
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
                     schedule_retry(&engine,&mut retry,&mut backoff);
                 }
@@ -583,6 +642,9 @@ async fn run<T: Telegram + Clone + 'static>(
             _=tokio::time::sleep_until(deadline),if retry.is_some()=>{
                 let result=engine.catch_up(&cancel).await;
                 report_error(&result,&context,&events);
+                if result.is_ok() {
+                    report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
+                }
                 refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
                 schedule_retry(&engine,&mut retry,&mut backoff);
             },
@@ -748,7 +810,8 @@ async fn refresh<T: Telegram>(
 ) {
     match engine.status().await {
         Ok(vault) => {
-            if observed.cursor != vault.cursor {
+            let cursor_changed = observed.cursor != vault.cursor;
+            if cursor_changed {
                 observed.cursor = vault.cursor.clone();
                 events.emit(
                     context,
@@ -775,12 +838,25 @@ async fn refresh<T: Telegram>(
             }
             match engine.reader().command_revisions().await {
                 Ok(commands) => {
+                    let mut favorites_changed = false;
                     for command in commands {
                         let id = command.intent.op_id;
                         if observed.commands.get(&id) != Some(&command) {
+                            favorites_changed |= matches!(
+                                command.intent.action,
+                                vault_domain::Action::FavoriteSet { .. }
+                            );
                             observed.commands.insert(id, command.clone());
                             events.emit(context, EventData::Command(Box::new(command)));
                         }
+                    }
+                    if favorites_changed && !cursor_changed {
+                        events.emit(
+                            context,
+                            EventData::Library {
+                                cursor: vault.cursor.clone(),
+                            },
+                        );
                     }
                 }
                 Err(error) => events.emit(context, EventData::Warning(error.into())),
@@ -864,7 +940,11 @@ async fn handle<T: Telegram + Clone + 'static>(
         }
         VaultRequest::Sync => {
             events.emit(context, EventData::Sync { running: true });
-            let r = engine.sync(cancel).await;
+            let r = async {
+                engine.sync(cancel).await?;
+                engine.flush_local_favorites(cancel).await
+            }
+            .await;
             events.emit(context, EventData::Sync { running: false });
             r?;
             VaultResponse::Synced

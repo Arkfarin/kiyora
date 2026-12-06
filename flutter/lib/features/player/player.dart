@@ -804,7 +804,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                   final liked = id != null && ready && snapshot.data == true;
                   return IconButton(
                     tooltip: liked ? 'Убрать из любимых' : 'Добавить в любимые',
-                    onPressed: id == null || !ready || !canWriteSharedLibrary(b)
+                    onPressed: id == null || !ready || !canEditLocalFavorite(b)
                         ? null
                         : () => setTrackFavorite(b, id, !liked),
                     icon: Icon(

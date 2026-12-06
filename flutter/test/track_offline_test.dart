@@ -34,6 +34,7 @@ class _OfflineApi extends TestApi {
   bool failStart = false;
   bool automaticJob = false;
   bool liked = false;
+  bool queueFavoriteLocally = false;
   int favoriteReads = 0;
   final favoriteWrites = <bool>[];
 
@@ -63,7 +64,9 @@ class _OfflineApi extends TestApi {
     return edits.Command(
       operationId: operationId,
       entityId: entityId,
-      state: edits.CommandState.applied,
+      state: queueFavoriteLocally
+          ? edits.CommandState.created
+          : edits.CommandState.applied,
     );
   }
 
@@ -193,6 +196,28 @@ class _OfflineApi extends TestApi {
   }
 }
 
+class _ManyPlaylistsApi extends _OfflineApi {
+  final requestedOffsets = <int>[];
+
+  @override
+  Future<List<content.Playlist>> crateApiContentPlaylists({
+    required String sessionId,
+    String? query,
+    required int offset,
+    required int limit,
+  }) async {
+    requestedOffsets.add(offset);
+    return [
+      for (var i = offset; i < 105 && i < offset + limit; i++)
+        content.Playlist(
+          id: 'playlist-$i',
+          title: 'Плейлист $i',
+          revision: '1',
+        ),
+    ];
+  }
+}
+
 Future<BackendController> _mount(
   WidgetTester tester,
   _OfflineApi native, {
@@ -254,7 +279,42 @@ Future<void> _tap(WidgetTester tester, String label) async {
 }
 
 void main() {
-  testWidgets('track menu has one favorite action and toggles it', (tester) async {
+  testWidgets('playlist picker loads beyond its first page on scroll', (
+    tester,
+  ) async {
+    final native = _ManyPlaylistsApi();
+    final backend = await _mount(tester, native, menu: true);
+    backend.session = const api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'vault',
+    );
+    backend.runtime = vault.Status(
+      session: backend.session!,
+      mode: vault.Mode.onlineReady,
+    );
+    await tester.tap(find.text('Open'));
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.drag(
+      find.byType(SingleChildScrollView).last,
+      const Offset(0, -850),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Добавить в плейлист'));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('Плейлист 0'), findsOneWidget);
+    expect(find.text('Показать ещё'), findsNothing);
+    for (var index = 0; index < 4; index++) {
+      await tester.drag(find.byType(ListView).last, const Offset(0, -1500));
+      await tester.pump(const Duration(milliseconds: 350));
+    }
+    expect(native.requestedOffsets, contains(80));
+    expect(find.text('Плейлист 100'), findsWidgets);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+  testWidgets('track menu has one favorite action and toggles it', (
+    tester,
+  ) async {
     final native = _OfflineApi();
     final backend = await _mount(tester, native, menu: true);
     backend.session = const api.Session(
@@ -280,7 +340,82 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('offline panel adopts an existing automatic download', (tester) async {
+  testWidgets(
+    'favorites stay actionable offline while shared edits remain guarded',
+    (tester) async {
+      final native = _OfflineApi()..queueFavoriteLocally = true;
+      final backend = await _mount(tester, native, menu: true);
+      backend.session = const api.Session(
+        profileId: 'profile',
+        sessionId: 'session',
+        vaultId: 'vault',
+      );
+      backend.runtime = vault.Status(
+        session: backend.session!,
+        mode: vault.Mode.authRequired,
+      );
+      final previousRevision = backend.libraryRevision.value;
+      await _open(tester);
+      expect(find.text('Добавить в любимые'), findsOneWidget);
+      final favoriteTile = tester.widget<ListTile>(
+        find.ancestor(
+          of: find.text('Добавить в любимые'),
+          matching: find.byType(ListTile),
+        ),
+      );
+      expect(favoriteTile.enabled, isTrue);
+      expect(
+        tester
+            .widget<ListTile>(
+              find.ancestor(
+                of: find.text('Добавить в плейлист'),
+                matching: find.byType(ListTile),
+              ),
+            )
+            .enabled,
+        isFalse,
+      );
+      await _tap(tester, 'Добавить в любимые');
+      expect(native.favoriteWrites, [true]);
+      expect(backend.libraryRevision.value, greaterThan(previousRevision));
+      await _open(tester);
+      expect(find.text('Убрать из любимых'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('favorites remain responsive during an unrelated busy operation', (
+    tester,
+  ) async {
+    final native = _OfflineApi()..queueFavoriteLocally = true;
+    final backend = await _mount(tester, native, menu: true);
+    backend.session = const api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'vault',
+    );
+    backend.runtime = vault.Status(
+      session: backend.session!,
+      mode: vault.Mode.onlineReady,
+    );
+    backend.busy = true; // A separate import or Telegram sync is in progress.
+    await _open(tester);
+    final favorite = tester.widget<ListTile>(
+      find.ancestor(
+        of: find.text('Добавить в любимые'),
+        matching: find.byType(ListTile),
+      ),
+    );
+    expect(favorite.enabled, isTrue);
+    await _tap(tester, 'Добавить в любимые');
+    expect(native.favoriteWrites, [true]);
+    expect(backend.busy, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('offline panel adopts an existing automatic download', (
+    tester,
+  ) async {
     final native = _OfflineApi()
       ..automaticJob = true
       ..jobId = 'automatic-job';

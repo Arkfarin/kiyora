@@ -933,6 +933,24 @@ impl<T: Telegram> SyncEngine<T> {
         action: Action,
         cancel: &CancellationToken,
     ) -> Result<Command, SyncError> {
+        if matches!(action, Action::FavoriteSet { .. }) {
+            if cancel.is_cancelled() {
+                return Err(TelegramError::Cancelled.into());
+            }
+            let command = self
+                .reader()
+                .enqueue_favorite(op_id, entity_id, action, self.device_id.clone())
+                .await?;
+            if let Err(error) = self.flush_local_favorites(cancel).await {
+                // The local commit is already durable. A lost online proof
+                // leaves the command queued instead of reporting a failed edit.
+                if matches!(error, SyncError::Database(_) | SyncError::Worker) {
+                    return Err(error);
+                }
+                self.fail(&error);
+            }
+            return Ok(self.command(op_id).await?.unwrap_or(command));
+        }
         self.require_online(cancel).await?;
         if self.command(op_id).await?.is_none()
             && let Action::VaultSettingsUpdate { settings } = &action
@@ -991,10 +1009,52 @@ impl<T: Telegram> SyncEngine<T> {
             }
             return self.database(move |db| db.recover_command(&original)).await;
         }
-        let text = encode_text(&Record::Event(Box::new(event.clone())))
-            .map_err(|_| SyncError::Integrity)?;
         let saved = event.clone();
         self.database(move |db| db.create_command(&saved)).await?;
+        self.send_created_command(event, cancel).await
+    }
+
+    /// Drain only locally queued favorites. Never retry an ambiguous send;
+    /// catch-up resolves it from the authoritative receipt if accepted.
+    pub async fn flush_local_favorites(
+        &mut self,
+        cancel: &CancellationToken,
+    ) -> Result<(), SyncError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            self.invalidate_from_updates();
+            if !matches!(self.mode, RuntimeMode::OnlineReady | RuntimeMode::Syncing) {
+                return Ok(());
+            }
+            let Some(command) = self.database(|db| db.next_local_favorite()).await? else {
+                return Ok(());
+            };
+            self.require_online(cancel).await?;
+            let Some(current) = self.command(command.intent.op_id).await? else {
+                return Err(SyncError::Integrity);
+            };
+            if current.status != CommandStatus::Created {
+                continue;
+            }
+            let result = self.send_created_command(current.intent, cancel).await?;
+            if result.status != CommandStatus::Applied
+                && result.status != CommandStatus::RejectedByReducer
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn send_created_command(
+        &mut self,
+        event: Event,
+        cancel: &CancellationToken,
+    ) -> Result<Command, SyncError> {
+        let op_id = event.op_id;
+        let text =
+            encode_text(&Record::Event(Box::new(event))).map_err(|_| SyncError::Integrity)?;
         self.database(move |db| db.transition_command(op_id, CommandStatus::Sending, None))
             .await?;
         match self

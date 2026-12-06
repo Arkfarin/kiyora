@@ -193,6 +193,22 @@ impl ProjectionReader {
     pub async fn command(&self, op: Uuid) -> Result<Option<Command>, SyncError> {
         self.read(move |db| db.command(op)).await
     }
+    pub async fn enqueue_favorite(
+        &self,
+        op_id: Uuid,
+        track_id: Uuid,
+        action: vault_domain::Action,
+        device_id: String,
+    ) -> Result<Command, SyncError> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut db = db.lock().map_err(|_| SyncError::Worker)?;
+            db.enqueue_favorite(op_id, track_id, action, device_id)
+                .map_err(SyncError::Database)
+        })
+        .await
+        .map_err(|_| SyncError::Worker)?
+    }
     pub async fn has_applied_operation(&self, op: Uuid) -> Result<bool, SyncError> {
         self.read(move |db| db.has_applied_operation(op)).await
     }

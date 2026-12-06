@@ -297,6 +297,215 @@ async fn deletion_during_full_reconciliation_cannot_authorize_a_mutation() {
 }
 
 #[tokio::test]
+async fn offline_favorite_outbox_survives_restart_and_replays_once() {
+    let (server, mut writer) = setup().await;
+    let cancel = CancellationToken::new();
+    let track = Uuid::new_v4();
+    execute(
+        &mut writer,
+        track,
+        Action::TrackRegister {
+            metadata: Metadata {
+                title: "Offline favorite".into(),
+                ..Default::default()
+            },
+            source: Source {
+                source_id: Uuid::new_v4(),
+                chat_id: binding().chat_id,
+                message_id: MessageId::new(1000).unwrap(),
+                sha256: None,
+                size_bytes: None,
+            },
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("offline.sqlite");
+    let mut client = SyncEngine::new(
+        server.client().unwrap(),
+        Database::open(&path, binding()).unwrap(),
+        "offline".into(),
+    );
+    client.sync(&cancel).await.unwrap();
+    let cursor = client.reader().cursor().await.unwrap();
+    let count = server.messages().unwrap().len();
+    server
+        .set_faults(Faults {
+            offline: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let op = Uuid::new_v4();
+    let action = Action::FavoriteSet {
+        set_name: "liked".into(),
+        value: true,
+    };
+    let queued = client
+        .execute(op, track, action.clone(), &cancel)
+        .await
+        .unwrap();
+    assert_eq!(queued.status, CommandStatus::Created);
+    assert_eq!(
+        client
+            .reader()
+            .favorites("liked".into(), 0, 10)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    assert!(client.state().await.unwrap().favorites.is_empty());
+    assert_eq!(client.reader().cursor().await.unwrap(), cursor);
+    assert_eq!(server.messages().unwrap().len(), count);
+    drop(client);
+    let mut client = SyncEngine::new(
+        server.client().unwrap(),
+        Database::open(&path, binding()).unwrap(),
+        "offline".into(),
+    );
+    assert_eq!(
+        client
+            .reader()
+            .favorites("liked".into(), 0, 10)
+            .await
+            .unwrap()
+            .total,
+        1
+    );
+    assert_eq!(client.command(op).await.unwrap().unwrap(), queued);
+    let other = Database::memory(binding()).unwrap();
+    assert!(other.command(op).unwrap().is_none());
+    assert_eq!(other.favorites("liked", 0, 10).unwrap().total, 0);
+    server.set_faults(Faults::default()).unwrap();
+    client.sync(&cancel).await.unwrap();
+    client.flush_local_favorites(&cancel).await.unwrap();
+    assert_eq!(
+        client.command(op).await.unwrap().unwrap().status,
+        CommandStatus::Applied
+    );
+    assert!(client.state().await.unwrap().favorites["liked"].contains(&track));
+    let after = server.messages().unwrap().len();
+    assert_eq!(after, count + 1);
+    assert_eq!(
+        client
+            .execute(op, track, action, &cancel)
+            .await
+            .unwrap()
+            .status,
+        CommandStatus::Applied
+    );
+    client.flush_local_favorites(&cancel).await.unwrap();
+    assert_eq!(server.messages().unwrap().len(), after);
+}
+
+#[tokio::test]
+async fn favorite_lost_ack_preserves_pending_overlay_and_never_resends_unknown() {
+    for accepted in [true, false] {
+        let (server, mut client) = setup().await;
+        let cancel = CancellationToken::new();
+        let track = Uuid::new_v4();
+        execute(
+            &mut client,
+            track,
+            Action::TrackRegister {
+                metadata: Metadata {
+                    title: "Uncertain favorite".into(),
+                    ..Default::default()
+                },
+                source: Source {
+                    source_id: Uuid::new_v4(),
+                    chat_id: binding().chat_id,
+                    message_id: MessageId::new(1000).unwrap(),
+                    sha256: None,
+                    size_bytes: None,
+                },
+            },
+        )
+        .await;
+        server
+            .set_faults(Faults {
+                send_error_before: (!accepted).then_some(500),
+                send_error_after: accepted.then_some(500),
+                drop_updates: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let op = Uuid::new_v4();
+        let action = Action::FavoriteSet {
+            set_name: "liked".into(),
+            value: true,
+        };
+        assert_eq!(
+            client
+                .execute(op, track, action.clone(), &cancel)
+                .await
+                .unwrap()
+                .status,
+            CommandStatus::UnknownOnTimeout
+        );
+        assert_eq!(
+            client
+                .reader()
+                .favorites("liked".into(), 0, 10)
+                .await
+                .unwrap()
+                .total,
+            1
+        );
+        let count = server.messages().unwrap().len();
+        server.set_faults(Faults::default()).unwrap();
+        client.sync(&cancel).await.unwrap();
+        client.flush_local_favorites(&cancel).await.unwrap();
+        assert_eq!(
+            client
+                .execute(op, track, action, &cancel)
+                .await
+                .unwrap()
+                .status,
+            if accepted {
+                CommandStatus::Applied
+            } else {
+                CommandStatus::UnknownOnTimeout
+            }
+        );
+        assert_eq!(server.messages().unwrap().len(), count);
+        let next = client
+            .execute(
+                Uuid::new_v4(),
+                track,
+                Action::FavoriteSet {
+                    set_name: "liked".into(),
+                    value: false,
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            next.status,
+            if accepted {
+                CommandStatus::Applied
+            } else {
+                CommandStatus::Created
+            }
+        );
+        assert_eq!(
+            client
+                .reader()
+                .favorites("liked".into(), 0, 10)
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+        assert_eq!(
+            server.messages().unwrap().len(),
+            count + usize::from(accepted)
+        );
+    }
+}
+
+#[tokio::test]
 async fn lost_ack_is_reconciled_without_duplicate_and_offline_never_queues_mutations() {
     let (server, mut a) = setup().await;
     let cancel = CancellationToken::new();

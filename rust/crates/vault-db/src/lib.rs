@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod fault_tests;
 mod listening;
+mod local_intents;
 mod migrations;
 mod projection;
 mod queries;
@@ -431,6 +432,12 @@ impl Database {
                 return Err(DomainError::OutOfOrder.into());
             }
             let outcome = if let Record::Event(event) = record {
+                local_intents::check_local_favorite_receipt(
+                    &tx,
+                    event.vault_id,
+                    event.op_id,
+                    &vault_domain::event_digest(event)?,
+                )?;
                 let outcome = after.apply(*mid, event)?;
                 // A reconciled receipt, not the network ACK, makes the command terminal.
                 let status = match outcome {
@@ -520,6 +527,12 @@ impl Database {
             ],
         )?;
         for (op, receipt) in &state.applied {
+            local_intents::check_local_favorite_receipt(
+                &tx,
+                state.vault_id,
+                *op,
+                &receipt.event_sha256,
+            )?;
             let status = if matches!(receipt.outcome, Outcome::Rejected(_)) {
                 CommandStatus::RejectedByReducer
             } else {

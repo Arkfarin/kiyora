@@ -76,9 +76,9 @@ Future<void> setTrackFavorite(
   String trackId,
   bool value,
 ) async {
-  if (!canWriteSharedLibrary(b)) return;
+  if (!canEditLocalFavorite(b)) return;
   final session = b.sessionId;
-  await b.operate((op) async {
+  await b.localMutation((op) async {
     final operationId = await api.newOperationId();
     if (b.session?.sessionId != session) return;
     final result = await edits.edit(
@@ -90,7 +90,10 @@ Future<void> setTrackFavorite(
     );
     if (b.session?.sessionId != session) return;
     b.commandResults.value = result;
-    if (result.state == edits.CommandState.applied) b.libraryRevision.value++;
+    if (result.state == edits.CommandState.applied ||
+        result.state == edits.CommandState.created) {
+      b.libraryRevision.value++;
+    }
   });
 }
 
@@ -114,7 +117,11 @@ Future<void> showTrackActions(
   }
   if (!context.mounted || b.session?.sessionId != sessionId) return;
   final online = canWriteSharedLibrary(b);
+  final favoriteEnabled = canEditLocalFavorite(b);
   const sharedActions = {'favorite', 'playlist', 'remove', 'edit'};
+  bool enabledAction(String id) => id == 'favorite'
+      ? favoriteEnabled
+      : online || !sharedActions.contains(id);
   final actions = <(String, IconData, String)>[
     ('next', Icons.playlist_play, 'Воспроизвести следующим'),
     ('queue', Icons.queue_music, 'Добавить в очередь'),
@@ -150,11 +157,11 @@ Future<void> showTrackActions(
                 ListTile(
                   leading: Icon(icon),
                   title: Text(title),
-                  subtitle: !online && sharedActions.contains(id)
+                  subtitle: !enabledAction(id) && sharedActions.contains(id)
                       ? const Text(sharedLibraryOfflineHint)
                       : null,
-                  enabled: online || !sharedActions.contains(id),
-                  onTap: online || !sharedActions.contains(id)
+                  enabled: enabledAction(id),
+                  onTap: enabledAction(id)
                       ? () => Navigator.pop(context, id)
                       : null,
                 ),
@@ -172,7 +179,7 @@ Future<void> showTrackActions(
         for (final (id, icon, title) in actions)
           PopupMenuItem(
             value: id,
-            enabled: online || !sharedActions.contains(id),
+            enabled: enabledAction(id),
             height: 56,
             child: Row(
               children: [
@@ -197,7 +204,11 @@ Future<void> showTrackActions(
       b.session?.sessionId != sessionId) {
     return;
   }
-  if (sharedActions.contains(action) && !canWriteSharedLibrary(b)) return;
+  if (action == 'favorite') {
+    if (!canEditLocalFavorite(b)) return;
+  } else if (sharedActions.contains(action) && !canWriteSharedLibrary(b)) {
+    return;
+  }
   switch (action) {
     case 'offline':
       await showTrackOffline(context, b, track);
@@ -285,6 +296,20 @@ class _PlaylistPicker extends StatefulWidget {
 
 class _PlaylistPickerState extends State<_PlaylistPicker> {
   late final PagedQuery<content.Playlist> _page;
+  static const _rowHeight = 56.0;
+
+  bool _loadVisibleWindow(ScrollNotification notification) {
+    if (_page.loading || _page.error != null) return false;
+    final metrics = notification.metrics;
+    if (_page.firstOffset > 0 &&
+        metrics.pixels <= (_page.firstOffset + 5) * _rowHeight) {
+      _page.previous();
+    } else if (_page.hasMore && metrics.extentAfter < 500) {
+      _page.next();
+    }
+    return false;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -317,29 +342,40 @@ class _PlaylistPickerState extends State<_PlaylistPicker> {
             child: const Text('Повторить загрузку'),
           ),
         Expanded(
-          child: ListView(
-            children: [
-              if (_page.firstOffset > 0)
-                TextButton(
-                  onPressed: _page.previous,
-                  child: const Text('Назад'),
-                ),
-              for (final playlist in _page.items)
-                ListTile(
-                  leading: const Icon(Icons.playlist_play),
-                  title: Text(playlist.title),
-                  onTap: () => Navigator.pop(context, playlist),
-                ),
-              if (_page.hasMore)
-                TextButton(
-                  onPressed: _page.next,
-                  child: const Text('Показать ещё'),
-                ),
-              if (_page.items.isEmpty && !_page.loading)
-                const ListTile(
-                  title: Text('Сначала создайте плейлист в медиатеке'),
-                ),
-            ],
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _loadVisibleWindow,
+            child: _page.items.isEmpty && !_page.loading
+                ? const ListTile(
+                    title: Text('Сначала создайте плейлист в медиатеке'),
+                  )
+                : ListView.builder(
+                    itemExtent: _rowHeight,
+                    itemCount:
+                        _page.firstOffset +
+                        _page.items.length +
+                        (_page.hasMore ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      // Keep the scroll position stable when old pages are
+                      // dropped from memory. Nothing is built for skipped rows.
+                      final localIndex = index - _page.firstOffset;
+                      if (localIndex < 0) return const SizedBox.shrink();
+                      if (localIndex >= _page.items.length) {
+                        return _page.loading
+                            ? const Center(
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const SizedBox.shrink();
+                      }
+                      final playlist = _page.items[localIndex];
+                      return ListTile(
+                        leading: const Icon(Icons.playlist_play),
+                        title: Text(playlist.title),
+                        onTap: () => Navigator.pop(context, playlist),
+                      );
+                    },
+                  ),
           ),
         ),
       ],

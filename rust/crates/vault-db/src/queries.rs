@@ -132,7 +132,7 @@ impl Database {
 
     pub fn favorite_track_ids(&self, set_name: &str) -> Result<Vec<Uuid>, DbError> {
         let mut statement = self.connection.prepare(
-            "SELECT t.track_id FROM favorites f JOIN tracks t ON t.vault_id=f.vault_id AND t.track_id=f.track_id WHERE f.vault_id=?1 AND f.set_name=?2 ORDER BY t.title,t.track_id LIMIT 100001",
+            "SELECT t.track_id FROM effective_favorites f JOIN tracks t ON t.vault_id=f.vault_id AND t.track_id=f.track_id WHERE f.vault_id=?1 AND f.set_name=?2 ORDER BY t.title,t.track_id LIMIT 100001",
         )?;
         statement
             .query_map(
@@ -157,7 +157,7 @@ impl Database {
             serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
         let mut statement = self.connection.prepare(
             "SELECT EXISTS(
-                SELECT 1 FROM favorites f
+                SELECT 1 FROM effective_favorites f
                 WHERE f.vault_id=?1 AND f.set_name=?2 AND f.track_id=j.value
              ) FROM json_each(?3) j ORDER BY CAST(j.key AS INTEGER)",
         )?;
@@ -433,7 +433,7 @@ impl Database {
         Ok(serde_json::from_str(&raw)?)
     }
     pub fn favorite_sets(&self, offset: u32, limit: u32) -> Result<Vec<String>, DbError> {
-        let mut stmt = self.connection.prepare("SELECT DISTINCT set_name FROM favorites WHERE vault_id=?1 ORDER BY set_name LIMIT ?2 OFFSET ?3")?;
+        let mut stmt = self.connection.prepare("SELECT DISTINCT set_name FROM effective_favorites WHERE vault_id=?1 ORDER BY set_name LIMIT ?2 OFFSET ?3")?;
         Ok(stmt
             .query_map(
                 params![
@@ -449,11 +449,11 @@ impl Database {
         let tx = self.connection.unchecked_transaction()?;
         let vault = self.binding.vault_id.to_string();
         let total = tx.query_row(
-            "SELECT count(*) FROM favorites WHERE vault_id=?1 AND set_name=?2",
+            "SELECT count(*) FROM effective_favorites WHERE vault_id=?1 AND set_name=?2",
             params![vault, set_name],
             |r| count(r, 0),
         )?;
-        let mut stmt = tx.prepare("SELECT t.json FROM favorites f JOIN tracks t ON t.vault_id=f.vault_id AND t.track_id=f.track_id WHERE f.vault_id=?1 AND f.set_name=?2 ORDER BY t.title,t.track_id LIMIT ?3 OFFSET ?4")?;
+        let mut stmt = tx.prepare("SELECT t.json FROM effective_favorites f JOIN tracks t ON t.vault_id=f.vault_id AND t.track_id=f.track_id WHERE f.vault_id=?1 AND f.set_name=?2 ORDER BY t.title,t.track_id LIMIT ?3 OFFSET ?4")?;
         let mut tracks = Vec::new();
         for row in stmt.query_map(params![vault, set_name, limit.clamp(1, 500), offset], |r| {
             r.get::<_, String>(0)

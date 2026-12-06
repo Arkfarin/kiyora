@@ -22,6 +22,7 @@ class BackendController extends ChangeNotifier {
   bool starting = true;
   bool busy = false;
   bool get canCancel => busy && _operation != null;
+  bool get switchingProfile => _switching != null;
   Object? error;
   final playback = ValueNotifier<api.Playback>(const api.Playback.idle());
   final playbackVolume = ValueNotifier<double>(1.0);
@@ -45,6 +46,8 @@ class BackendController extends ChangeNotifier {
   Future<void>? _interactiveTail;
   int _interactivePending = 0;
   static const int _maxInteractivePending = 16;
+  int _localMutationPending = 0;
+  static const int _maxLocalMutationPending = 16;
   bool _started = false;
   Timer? _refreshTimer;
 
@@ -460,6 +463,38 @@ class BackendController extends ChangeNotifier {
       }
     },
   );
+
+  /// Device-local edits must remain responsive during Telegram sync/import.
+  /// They use their own bounded lane, independent of the audio transport lane
+  /// and the global profile/long-operation busy indicator.
+  Future<void> localMutation(
+    Future<void> Function(auth.Operation) command,
+  ) async {
+    if (_closing || session == null || switchingProfile) return;
+    if (_localMutationPending >= _maxLocalMutationPending) {
+      error = StateError('Too many local edits are pending');
+      notifyListeners();
+      return;
+    }
+    final epoch = _epoch;
+    _localMutationPending++;
+    try {
+      final operation = await auth.Operation.newInstance();
+      try {
+        if (_closing || epoch != _epoch || session == null) return;
+        await command(operation);
+      } finally {
+        await operation.cancel();
+      }
+    } catch (e) {
+      if (!_closing && epoch == _epoch) {
+        error = e;
+        notifyListeners();
+      }
+    } finally {
+      _localMutationPending--;
+    }
+  }
 
   Future<void> cancel() async => _operation?.cancel();
   void clearError() {
