@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
+import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
@@ -70,6 +71,12 @@ class _LibraryViewState extends State<LibraryView> {
   Timer? _debounce;
   String _query = '';
   BigInt? _total;
+  edits.PlaylistPage? _playlistHeader;
+  final _favoriteStates = <String, bool>{};
+  final _favoritePending = <String, int>{};
+  String? _favoriteQueryKey;
+  int _favoriteFetchEpoch = 0;
+  int _favoriteEditToken = 0;
   BackendController get b => widget.backend;
   String? _lastSession;
   bool get _detail => {
@@ -85,6 +92,7 @@ class _LibraryViewState extends State<LibraryView> {
     _query = widget.search;
     _search = TextEditingController(text: _query);
     _page = PagedQuery(_fetch);
+    _page.addListener(_refreshVisibleFavorites);
     _mobileScroll.addListener(_prefetchOnScroll);
     _lastSession = b.session?.sessionId;
     b.libraryRevision.addListener(_refresh);
@@ -181,6 +189,7 @@ class _LibraryViewState extends State<LibraryView> {
     _mobileScroll.dispose();
     b.libraryRevision.removeListener(_refresh);
     b.favoriteRevision.removeListener(_refreshFavoriteCollection);
+    _page.removeListener(_refreshVisibleFavorites);
     _page.dispose();
     _search.dispose();
     super.dispose();
@@ -188,30 +197,168 @@ class _LibraryViewState extends State<LibraryView> {
 
   Future<void> _refresh({bool preserveItems = true}) {
     _requestVersion++;
+    _favoriteFetchEpoch++;
+    _favoriteQueryKey = null;
     _total = null;
     final session = b.session?.sessionId;
     final sameSession = session != null && session == _lastSession;
     _lastSession = session;
+    if (!sameSession) {
+      _favoriteStates.clear();
+      _favoritePending.clear();
+    }
+    if (!sameSession || !preserveItems) _playlistHeader = null;
     return _page.reset(preserveItems: preserveItems && sameSession);
   }
 
   void _refreshFavoriteCollection() {
     if (widget.location.destination == Destination.favorites) _refresh();
+    _favoriteQueryKey = null;
+    _refreshVisibleFavorites();
+  }
+
+  /// Fetch one indexed membership batch per visible window (at most 640
+  /// tracks), rather than issuing a native call from each TrackRow build.
+  void _refreshVisibleFavorites() {
+    final session = _lastSession;
+    if (!mounted ||
+        session == null ||
+        session != b.session?.sessionId ||
+        b.switchingProfile ||
+        !b.hasLibrary ||
+        _page.loading ||
+        _page.error != null ||
+        _page.items.isEmpty) {
+      return;
+    }
+    final ids = _page.items
+        .map(
+          (item) => switch (item) {
+            api.Track track => track.id,
+            edits.PlaylistEntry entry => entry.track.id,
+            _ => null,
+          },
+        )
+        .whereType<String>()
+        .toSet()
+        .toList();
+    if (ids.isEmpty) return;
+    final key =
+        '$session:$_requestVersion:${_page.firstOffset}:'
+        '${ids.join('|')}:${b.favoriteRevision.value}:${b.libraryRevision.value}';
+    if (_favoriteQueryKey == key) return;
+    _favoriteQueryKey = key;
+    final epoch = ++_favoriteFetchEpoch;
+    if (widget.location.destination == Destination.favorites) {
+      setState(() {
+        _favoriteStates.removeWhere((id, _) => !ids.contains(id));
+        for (final id in ids) {
+          if (!_favoritePending.containsKey(id)) _favoriteStates[id] = true;
+        }
+      });
+      return;
+    }
+    final chunks = [
+      for (var i = 0; i < ids.length; i += 500)
+        ids.sublist(i, i + 500 < ids.length ? i + 500 : ids.length),
+    ];
+    unawaited(
+      Future.wait([
+            for (final chunk in chunks)
+              edits.favoriteMembership(
+                sessionId: session,
+                setName: 'liked',
+                trackIds: chunk,
+              ),
+          ])
+          .then((parts) {
+            final values = parts.expand((part) => part).toList();
+            if (!mounted ||
+                epoch != _favoriteFetchEpoch ||
+                session != _lastSession ||
+                session != b.session?.sessionId ||
+                values.length != ids.length)
+              return;
+            setState(() {
+              final visible = ids.toSet();
+              _favoriteStates.removeWhere(
+                (id, _) =>
+                    !visible.contains(id) && !_favoritePending.containsKey(id),
+              );
+              for (var i = 0; i < ids.length; i++) {
+                if (!_favoritePending.containsKey(ids[i])) {
+                  _favoriteStates[ids[i]] = values[i];
+                }
+              }
+            });
+          })
+          .catchError((Object _) {
+            if (mounted && epoch == _favoriteFetchEpoch)
+              _favoriteQueryKey = null;
+          }),
+    );
+  }
+
+  void _toggleFavorite(String id) {
+    final old = _favoriteStates[id];
+    final session = _lastSession;
+    if (old == null ||
+        _favoritePending.containsKey(id) ||
+        session == null ||
+        session != b.session?.sessionId ||
+        !canEditLocalFavorite(b))
+      return;
+    final token = ++_favoriteEditToken;
+    _favoritePending[id] = token;
+    setState(() => _favoriteStates[id] = !old);
+    unawaited(() async {
+      bool? resolved;
+      try {
+        await setTrackFavorite(b, id, !old);
+        resolved = await b.isFavorite(id);
+      } catch (_) {
+        // A failed write is reloaded from the native local projection.
+      } finally {
+        if (mounted &&
+            session == _lastSession &&
+            session == b.session?.sessionId &&
+            _favoritePending[id] == token) {
+          _favoriteFetchEpoch++;
+          _favoriteQueryKey = null;
+          setState(() {
+            _favoritePending.remove(id);
+            if (resolved == null) {
+              _favoriteStates.remove(id);
+            } else {
+              _favoriteStates[id] = resolved;
+            }
+          });
+          _refreshVisibleFavorites();
+        }
+      }
+    }());
   }
 
   Future<List<Object>> _fetch(int offset, int limit) async {
     final location = widget.location;
     final version = _requestVersion;
+    final session = b.sessionId;
     switch (location.destination) {
       case Destination.playlist:
         final page = await edits.playlist(
-          sessionId: b.sessionId,
+          sessionId: session,
           playlistId: location.id!,
           query: _query,
           offset: offset,
           limit: limit,
         );
-        if (mounted && version == _requestVersion) _total = page?.total;
+        if (mounted &&
+            version == _requestVersion &&
+            b.session?.sessionId == session &&
+            widget.location == location) {
+          _total = page?.total;
+          _playlistHeader = page;
+        }
         return page?.items ?? [];
       case Destination.album:
       case Destination.artist:
@@ -625,6 +772,11 @@ class _LibraryViewState extends State<LibraryView> {
         : null;
     final narrow =
         MediaQuery.sizeOf(context).width < (widget.mobile ? 800 : 700);
+    final playlist =
+        _lastSession == b.session?.sessionId &&
+            _playlistHeader?.id == widget.location.id
+        ? _playlistHeader
+        : null;
     final title = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -633,14 +785,18 @@ class _LibraryViewState extends State<LibraryView> {
             children: [
               Expanded(
                 child: Text(
-                  _title,
+                  playlist?.title ?? _title,
                   style: Theme.of(context).textTheme.headlineLarge
                       ?.copyWith(fontWeight: FontWeight.w900),
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
-              _playlistMenuButton(widget.location.id!, _title),
+              _playlistMenuButton(
+                widget.location.id!,
+                playlist?.title ?? _title,
+                revision: playlist?.revision,
+              ),
             ],
           )
         else
@@ -661,13 +817,22 @@ class _LibraryViewState extends State<LibraryView> {
         ),
       ],
     );
-    final art = MusicArtwork(
+    final fallback = MusicArtwork(
       sessionId: b.sessionId,
       trackId: track?.id,
       digest: track?.artworkDigest,
       size: narrow ? 156 : 190,
       round: widget.location.destination == Destination.artist,
     );
+    final art = playlist != null && validPlaylistRevision(playlist.revision)
+        ? _PlaylistCover(
+            key: ValueKey((b.sessionId, playlist.id, playlist.revision)),
+            sessionId: b.sessionId,
+            playlistId: playlist.id,
+            size: narrow ? 156 : 190,
+            fallback: fallback,
+          )
+        : fallback;
     return narrow
         ? Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -737,16 +902,34 @@ class _LibraryViewState extends State<LibraryView> {
     }
   }
 
-  Widget _playlistMenuButton(String playlistId, String title) =>
-      ListenableBuilder(
-        listenable: b,
-        builder: (context, _) => PopupMenuButton<String>(
+  Widget _playlistMenuButton(
+    String playlistId,
+    String title, {
+    String? revision,
+    bool canClearArtwork = true,
+  }) {
+    // Rows can remain mounted while a profile refresh is pending. Capture
+    // the session that owns their revision, not the session at click time.
+    final session = _lastSession;
+    return ListenableBuilder(
+      listenable: b,
+      builder: (context, _) {
+        final enabled =
+            session != null &&
+            b.session?.sessionId == session &&
+            !b.switchingProfile &&
+            canWriteSharedLibrary(b);
+        final hasRevision = validPlaylistRevision(revision);
+        return PopupMenuButton<String>(
           key: ValueKey('playlist-actions-$playlistId'),
-          tooltip: canWriteSharedLibrary(b)
-              ? 'Действия с плейлистом'
-              : sharedLibraryOfflineHint,
-          enabled: canWriteSharedLibrary(b),
+          tooltip: enabled ? 'Действия с плейлистом' : sharedLibraryOfflineHint,
+          enabled: enabled,
           onSelected: (action) {
+            if (!context.mounted ||
+                b.session?.sessionId != session ||
+                b.switchingProfile ||
+                !canWriteSharedLibrary(b))
+              return;
             if (action == 'rename') {
               renamePlaylist(
                 context,
@@ -763,15 +946,40 @@ class _LibraryViewState extends State<LibraryView> {
                 playlistId: playlistId,
                 title: title,
               );
+            } else if (hasRevision &&
+                (action == 'artwork' || action == 'clearArtwork')) {
+              changePlaylistArtwork(
+                context,
+                b,
+                playlistId: playlistId,
+                title: title,
+                revision: revision!,
+                clearArtwork: action == 'clearArtwork',
+              );
             }
           },
-          itemBuilder: (_) => const [
-            PopupMenuItem(value: 'rename', child: Text('Переименовать')),
-            PopupMenuItem(value: 'delete', child: Text('Удалить плейлист')),
+          itemBuilder: (_) => [
+            const PopupMenuItem(value: 'rename', child: Text('Переименовать')),
+            if (hasRevision)
+              const PopupMenuItem(
+                value: 'artwork',
+                child: Text('Изменить обложку'),
+              ),
+            if (hasRevision && canClearArtwork)
+              const PopupMenuItem(
+                value: 'clearArtwork',
+                child: Text('Убрать обложку'),
+              ),
+            const PopupMenuItem(
+              value: 'delete',
+              child: Text('Удалить плейлист'),
+            ),
           ],
           icon: const Icon(Icons.more_vert),
-        ),
-      );
+        );
+      },
+    );
+  }
 
   Widget _row(Object object, int index) {
     if (object is api.Track || object is edits.PlaylistEntry) {
@@ -781,6 +989,9 @@ class _LibraryViewState extends State<LibraryView> {
         backend: b,
         track: track,
         mobile: widget.mobile,
+        ownerSession: _lastSession,
+        favorite: _favoriteStates[track.id],
+        onFavorite: () => _toggleFavorite(track.id),
         onPlay: () => _play(index),
         onMenu: (anchor) => showTrackActions(
           context,
@@ -833,11 +1044,86 @@ class _LibraryViewState extends State<LibraryView> {
       title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
       subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
       trailing: object is content.Playlist
-          ? _playlistMenuButton(object.id, object.title)
+          ? _playlistMenuButton(
+              object.id,
+              object.title,
+              revision: object.revision,
+              canClearArtwork: object.artworkDigest != null,
+            )
           : null,
       onTap: () => widget.navigation.go(destination),
     );
   }
+}
+
+// The bridge exposes a single indexed playlist artwork read. Load only on
+// the detail screen, keyed by revision, so scrolling a playlist list does not
+// issue a network/FRB read for every row.
+class _PlaylistCover extends StatefulWidget {
+  const _PlaylistCover({
+    super.key,
+    required this.sessionId,
+    required this.playlistId,
+    required this.size,
+    required this.fallback,
+  });
+  final String sessionId, playlistId;
+  final double size;
+  final Widget fallback;
+
+  @override
+  State<_PlaylistCover> createState() => _PlaylistCoverState();
+}
+
+class _PlaylistCoverState extends State<_PlaylistCover> {
+  auth.Operation? _operation;
+  late final Future<content.Artwork?> _artwork = _load();
+
+  Future<content.Artwork?> _load() async {
+    final operation = await auth.Operation.newInstance();
+    if (!mounted) {
+      await operation.cancel();
+      return null;
+    }
+    _operation = operation;
+    try {
+      return await content.playlistArtwork(
+        sessionId: widget.sessionId,
+        playlistId: widget.playlistId,
+        operation: operation,
+      );
+    } finally {
+      _operation = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_operation?.cancel().catchError((Object _) {}));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<content.Artwork?>(
+    future: _artwork,
+    builder: (_, snapshot) {
+      final art = snapshot.data;
+      if (art == null) return widget.fallback;
+      return SizedBox.square(
+        dimension: widget.size,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(4),
+          child: Image.memory(
+            art.bytes,
+            fit: BoxFit.cover,
+            cacheWidth: (widget.size * MediaQuery.devicePixelRatioOf(context))
+                .ceil(),
+            errorBuilder: (_, _, _) => widget.fallback,
+          ),
+        ),
+      );
+    },
+  );
 }
 
 class TrackRow extends StatelessWidget {
@@ -848,8 +1134,14 @@ class TrackRow extends StatelessWidget {
     required this.onPlay,
     required this.onMenu,
     this.mobile = false,
+    this.ownerSession,
+    this.favorite,
+    this.onFavorite,
   });
   final BackendController backend;
+  final String? ownerSession;
+  final bool? favorite;
+  final VoidCallback? onFavorite;
   final api.Track track;
   final VoidCallback onPlay;
   final void Function(Offset?) onMenu;
@@ -881,6 +1173,22 @@ class TrackRow extends StatelessWidget {
               musicTime(track.durationMs.toInt()),
               style: Theme.of(context).textTheme.bodySmall,
             ),
+          IconButton(
+            tooltip: favorite == true
+                ? 'Убрать из избранного'
+                : 'Добавить в избранное',
+            icon: Icon(
+              favorite == true ? Icons.favorite : Icons.favorite_border,
+              size: 20,
+            ),
+            onPressed:
+                favorite != null &&
+                    onFavorite != null &&
+                    backend.session?.sessionId == ownerSession &&
+                    canEditLocalFavorite(backend)
+                ? onFavorite
+                : null,
+          ),
           Builder(
             builder: (context) => IconButton(
               tooltip: 'Действия с композицией',

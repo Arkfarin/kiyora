@@ -1,3 +1,6 @@
+import 'dart:typed_data';
+
+import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
@@ -203,6 +206,268 @@ Future<void> deletePlaylist(
       }
     }
   });
+}
+
+/// The bridge parses canonical positive signed 64-bit Telegram message IDs.
+bool validPlaylistRevision(String? revision) {
+  if (revision == null || !RegExp(r'^[1-9][0-9]*$').hasMatch(revision)) {
+    return false;
+  }
+  final number = BigInt.tryParse(revision);
+  return number != null && number <= BigInt.parse('9223372036854775807');
+}
+
+Future<void> changePlaylistArtwork(
+  BuildContext context,
+  BackendController backend, {
+  required String playlistId,
+  required String title,
+  required String revision,
+  required bool clearArtwork,
+}) async {
+  final session = backend.session;
+  bool current() =>
+      context.mounted &&
+      session != null &&
+      backend.session == session &&
+      !backend.switchingProfile &&
+      canWriteSharedLibrary(backend);
+  if (!current() || !validPlaylistRevision(revision)) return;
+  Uint8List? bytes;
+  if (!clearArtwork) {
+    try {
+      final file = await openFile(
+        acceptedTypeGroups: const [
+          XTypeGroup(
+            label: 'Обложка',
+            extensions: ['png', 'jpg', 'jpeg', 'webp'],
+            mimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
+          ),
+        ],
+      );
+      if (file == null || !current()) return;
+      const maxBytes = 8 * 1024 * 1024;
+      final size = await file.length();
+      if (size <= 0 || size > maxBytes) {
+        throw const FormatException('size');
+      }
+      if (!current()) return;
+      final buffer = BytesBuilder(copy: false);
+      await for (final chunk in file.openRead()) {
+        if (!current()) return;
+        if (buffer.length + chunk.length > maxBytes) {
+          throw const FormatException('size');
+        }
+        buffer.add(chunk);
+      }
+      if (buffer.isEmpty) throw const FormatException('size');
+      bytes = buffer.takeBytes();
+    } catch (error) {
+      if (context.mounted && backend.session == session) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text(
+              error is FormatException
+                  ? 'Выберите непустое изображение размером до 8 МиБ'
+                  : 'Не удалось прочитать изображение',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+  }
+  if (!current()) return;
+  await showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => _PlaylistArtworkDialog(
+      backend: backend,
+      session: session!,
+      playlistId: playlistId,
+      title: title,
+      revision: revision,
+      bytes: bytes,
+      clearArtwork: clearArtwork,
+    ),
+  );
+}
+
+class _PlaylistArtworkDialog extends StatefulWidget {
+  const _PlaylistArtworkDialog({
+    required this.backend,
+    required this.session,
+    required this.playlistId,
+    required this.title,
+    required this.revision,
+    required this.bytes,
+    required this.clearArtwork,
+  });
+
+  final BackendController backend;
+  final api.Session session;
+  final String playlistId, title, revision;
+  final Uint8List? bytes;
+  final bool clearArtwork;
+
+  @override
+  State<_PlaylistArtworkDialog> createState() => _PlaylistArtworkDialogState();
+}
+
+class _PlaylistArtworkDialogState extends State<_PlaylistArtworkDialog> {
+  late String _title = widget.title;
+  late String _revision = widget.revision;
+  String? _operationId, _message;
+  bool _saving = false, _reloadRequired = false;
+  BackendController get _backend => widget.backend;
+  bool get _current =>
+      mounted &&
+      _backend.session == widget.session &&
+      !_backend.switchingProfile;
+  bool get _canWrite => _current && canWriteSharedLibrary(_backend);
+
+  Future<void> _submit() async {
+    if (!_canWrite || _saving || _reloadRequired) return;
+    setState(() => _saving = true);
+    await _backend.operate((operation) async {
+      if (!_current) return;
+      try {
+        final existing = _operationId;
+        final id = existing ?? await api.newOperationId();
+        if (!_current) return;
+        _operationId = id;
+        final result = existing != null
+            ? await edits.commandStatus(
+                sessionId: widget.session.sessionId,
+                operationId: id,
+              )
+            : await edits.editPlaylist(
+                sessionId: widget.session.sessionId,
+                operationId: id,
+                playlistId: widget.playlistId,
+                title: _title,
+                artwork: widget.bytes,
+                clearArtwork: widget.clearArtwork,
+                expectedRevision: _revision,
+                operation: operation,
+              );
+        if (!_current) return;
+        if (result == null) {
+          _message =
+              'Результат ещё не подтверждён. Изменение не отправлено повторно.';
+          return;
+        }
+        _backend.commandResults.value = result;
+        _message = commandMessage(result);
+        if (result.state == edits.CommandState.applied) {
+          _backend.libraryRevision.value++;
+          Navigator.pop(context);
+        } else if (result.state == edits.CommandState.rejected) {
+          _reloadRequired = true;
+        }
+      } catch (error) {
+        if (!_current) return;
+        // EditNotSent is the backend's explicit preflight guarantee.
+        // Conflict after an attachment intent may be ambiguous; check the
+        // original operation rather than sending a new edit automatically.
+        if (error is api.BridgeError && error.code == 'EditNotSent') {
+          _reloadRequired = true;
+          _message = 'Данные изменились или изображение не принято. Обновите данные перед повторной попыткой.';
+        } else {
+          _message = userErrorMessage(error);
+        }
+      }
+    });
+    if (mounted)
+      setState(() {
+        _saving = false;
+        _message ??= _backend.error == null
+            ? null
+            : userErrorMessage(_backend.error);
+      });
+  }
+
+  Future<void> _reload() async {
+    if (!_canWrite || _saving || !_reloadRequired) return;
+    setState(() => _saving = true);
+    try {
+      final page = await edits.playlist(
+        sessionId: widget.session.sessionId,
+        playlistId: widget.playlistId,
+        query: '',
+        offset: 0,
+        limit: 1,
+      );
+      if (!_current) return;
+      if (page == null ||
+          page.id != widget.playlistId ||
+          !validPlaylistRevision(page.revision)) {
+        _message = 'Плейлист больше не доступен';
+        return;
+      }
+      _title = page.title;
+      _revision = page.revision;
+      _operationId = null;
+      _reloadRequired = false;
+      _message = 'Данные обновлены. Подтвердите изменение ещё раз.';
+      _backend.libraryRevision.value++;
+    } catch (error) {
+      if (_current) _message = userErrorMessage(error);
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _backend,
+    builder: (context, _) => PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        title: Text(
+          widget.clearArtwork ? 'Убрать обложку' : 'Изменить обложку',
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(_title),
+            const SizedBox(height: 8),
+            Text(
+              widget.clearArtwork
+                  ? 'Обложка будет удалена. Композиции и название останутся.'
+                  : 'Заменить обложку выбранным изображением?',
+            ),
+            if (_saving) const LinearProgressIndicator(),
+            if (!_current) const Text('Активный профиль изменился'),
+            if (_message != null) Text(_message!),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.pop(context),
+            child: const Text('Закрыть'),
+          ),
+          FilledButton(
+            onPressed: !_canWrite || _saving
+                ? null
+                : _reloadRequired
+                ? _reload
+                : _submit,
+            child: Text(
+              _reloadRequired
+                  ? 'Обновить данные'
+                  : _operationId != null
+                  ? 'Проверить результат'
+                  : widget.clearArtwork
+                  ? 'Убрать'
+                  : 'Сохранить',
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
 Future<void> setTrackFavorite(

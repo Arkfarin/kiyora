@@ -1,10 +1,15 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
+import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
+import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
+import '../library/track_actions.dart' show setTrackFavorite;
 
 class QueueView extends StatefulWidget {
   const QueueView({super.key, required this.backend});
@@ -21,6 +26,124 @@ class _QueueViewState extends State<QueueView> {
   String? _session;
   int _generation = 0;
   bool _initialized = false;
+  final _favoriteStates = <String, bool>{};
+  final _favoritePending = <String, int>{};
+  int _favoriteFetchEpoch = 0;
+  int _favoriteEditToken = 0;
+  String? _favoriteQueryKey;
+
+  /// One indexed lookup per visible window, including duplicate occurrences.
+  /// Existing rows stay interactive while the favorite membership is fetched.
+  void _refreshFavorites() {
+    final session = _session;
+    if (!mounted ||
+        session == null ||
+        !widget.backend.hasLibrary ||
+        widget.backend.session?.sessionId != session ||
+        _page.loading ||
+        _page.error != null ||
+        _page.items.isEmpty) {
+      return;
+    }
+    final uniqueIds = _page.items.map((entry) => entry.$2).toSet();
+    final ids = uniqueIds.toList();
+    if (ids.isEmpty) return;
+    final fingerprint =
+        '$session:$_generation:${_page.firstOffset}:'
+        '${_page.items.length}:${widget.backend.favoriteRevision.value}:'
+        '${widget.backend.libraryRevision.value}';
+    if (_favoriteQueryKey == fingerprint) return;
+    _favoriteQueryKey = fingerprint;
+    final fetchEpoch = ++_favoriteFetchEpoch;
+    // Native membership accepts at most 500 IDs; the bounded paging window
+    // holds at most 640 and is split into two batches when necessary.
+    final chunks = <List<String>>[
+      for (var i = 0; i < ids.length; i += 500)
+        ids.sublist(i, i + 500 < ids.length ? i + 500 : ids.length),
+    ];
+    unawaited(
+      Future.wait([
+            for (final chunk in chunks)
+              Future.sync(
+                () => edits.favoriteMembership(
+                  sessionId: session,
+                  setName: 'liked',
+                  trackIds: chunk,
+                ),
+              ),
+          ])
+          .then((results) {
+            final flags = results.expand((flags) => flags).toList();
+            if (!mounted ||
+                session != _session ||
+                fetchEpoch != _favoriteFetchEpoch ||
+                flags.length != ids.length) {
+              return;
+            }
+            setState(() {
+              _favoriteStates.removeWhere(
+                (id, _) =>
+                    !uniqueIds.contains(id) &&
+                    !_favoritePending.containsKey(id),
+              );
+              for (var i = 0; i < ids.length; i++) {
+                if (!_favoritePending.containsKey(ids[i])) {
+                  _favoriteStates[ids[i]] = flags[i];
+                }
+              }
+            });
+          })
+          .catchError((Object _) {
+            if (mounted && fetchEpoch == _favoriteFetchEpoch)
+              _favoriteQueryKey = null;
+            // The queue is local and remains visible even if favorites cannot be read.
+          }),
+    );
+  }
+
+  void _toggleFavorite(String trackId) {
+    if (_favoritePending.containsKey(trackId)) return;
+    final current = _favoriteStates[trackId];
+    if (current == null) return;
+    final session = _session;
+    final backend = widget.backend;
+    if (session == null ||
+        session != backend.session?.sessionId ||
+        !canEditLocalFavorite(backend))
+      return;
+    final token = ++_favoriteEditToken;
+    _favoritePending[trackId] = token;
+    setState(() => _favoriteStates[trackId] = !current);
+    unawaited(() async {
+      bool? resolved;
+      try {
+        await setTrackFavorite(backend, trackId, !current);
+        resolved = await backend.isFavorite(trackId);
+      } catch (_) {
+        // The controller has the actual error; resync the affected row only.
+      } finally {
+        if (mounted &&
+            backend == widget.backend &&
+            session == _session &&
+            session == backend.session?.sessionId &&
+            _favoritePending[trackId] == token) {
+          // Membership fetched during this write may still contain its old
+          // value. Invalidate that read before unlocking the duplicate rows.
+          _favoriteFetchEpoch++;
+          _favoriteQueryKey = null;
+          setState(() {
+            _favoritePending.remove(trackId);
+            if (resolved == null) {
+              _favoriteStates.remove(trackId);
+            } else {
+              _favoriteStates[trackId] = resolved;
+            }
+          });
+          _refreshFavorites();
+        }
+      }
+    }());
+  }
 
   bool _sameRevision(api.Queue? a, api.Queue? b) =>
       a?.id == b?.id && a?.revision == b?.revision;
@@ -30,11 +153,54 @@ class _QueueViewState extends State<QueueView> {
         generation == _generation &&
         _session != null &&
         _session == widget.backend.session?.sessionId &&
+        !widget.backend.switchingProfile &&
         !_page.loading &&
         _page.error == null &&
         expected != null &&
         _sameRevision(expected, widget.backend.queue.value)) {
-      widget.backend.editQueue(edit);
+      final backend = widget.backend;
+      final session = _session;
+      // The interactive lane may wait behind a transport command. Bind
+      // occurrence indices to the snapshot that supplied them.
+      backend.playContext((sessionId) async {
+        if (sessionId != session ||
+            backend.switchingProfile ||
+            !_sameRevision(expected, backend.queue.value)) {
+          throw StateError('Queue changed before edit');
+        }
+        try {
+          final result = await api.editQueue(
+            sessionId: sessionId,
+            queueId: expected.id,
+            revision: expected.revision,
+            edit: edit,
+          );
+          final latest = backend.queue.value;
+          if (latest != null &&
+              (latest.id != expected.id || latest.revision > result.revision)) {
+            return latest;
+          }
+          return result;
+        } catch (_) {
+          if (backend.session?.sessionId == sessionId) {
+            final fresh = await api.queue(
+              sessionId: sessionId,
+              offset: 0,
+              limit: 1,
+            );
+            if (backend.session?.sessionId == sessionId) {
+              final latest = backend.queue.value;
+              if (latest == null ||
+                  _sameRevision(latest, expected) ||
+                  (latest.id == fresh.queue.id &&
+                      latest.revision <= fresh.queue.revision)) {
+                backend.queue.value = fresh.queue;
+              }
+            }
+          }
+          rethrow;
+        }
+      });
     }
   }
 
@@ -78,8 +244,11 @@ class _QueueViewState extends State<QueueView> {
           (page.offset + i, page.trackIds[i], page.details[i]),
       ];
     });
+    _page.addListener(_refreshFavorites);
     widget.backend.queue.addListener(_changed);
     widget.backend.addListener(_changed);
+    widget.backend.favoriteRevision.addListener(_refreshFavorites);
+    widget.backend.libraryRevision.addListener(_refreshFavorites);
     _changed();
   }
 
@@ -100,6 +269,8 @@ class _QueueViewState extends State<QueueView> {
 
   void _retry() {
     _generation++;
+    _favoriteQueryKey = null;
+    _favoriteFetchEpoch++;
     _page.reset(preserveItems: true);
   }
 
@@ -116,6 +287,12 @@ class _QueueViewState extends State<QueueView> {
           BigInt.from(_page.firstOffset) < latest.total;
       _initialized = true;
       _generation++;
+      _favoriteQueryKey = null;
+      _favoriteFetchEpoch++;
+      if (!sameSession) {
+        _favoriteStates.clear();
+        _favoritePending.clear();
+      }
       _session = session;
       _revision = latest;
       _page.reset(preserveItems: preserve);
@@ -130,9 +307,16 @@ class _QueueViewState extends State<QueueView> {
     if (oldWidget.backend != widget.backend) {
       oldWidget.backend.queue.removeListener(_changed);
       oldWidget.backend.removeListener(_changed);
+      oldWidget.backend.favoriteRevision.removeListener(_refreshFavorites);
+      oldWidget.backend.libraryRevision.removeListener(_refreshFavorites);
       widget.backend.queue.addListener(_changed);
       widget.backend.addListener(_changed);
+      widget.backend.favoriteRevision.addListener(_refreshFavorites);
+      widget.backend.libraryRevision.addListener(_refreshFavorites);
       _initialized = false;
+      _session = null;
+      _favoriteStates.clear();
+      _favoritePending.clear();
       _changed();
     }
   }
@@ -143,13 +327,16 @@ class _QueueViewState extends State<QueueView> {
     _scroll.dispose();
     widget.backend.queue.removeListener(_changed);
     widget.backend.removeListener(_changed);
+    widget.backend.favoriteRevision.removeListener(_refreshFavorites);
+    widget.backend.libraryRevision.removeListener(_refreshFavorites);
+    _page.removeListener(_refreshFavorites);
     _page.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
-    listenable: _page,
+    listenable: Listenable.merge([_page, widget.backend]),
     builder: (context, _) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _prefetchOnScroll();
@@ -158,7 +345,10 @@ class _QueueViewState extends State<QueueView> {
       final items = _page.items;
       final generation = _generation;
       final editable =
-          !_page.loading && _page.error == null && revision != null;
+          !widget.backend.switchingProfile &&
+          !_page.loading &&
+          _page.error == null &&
+          revision != null;
       return Column(
         children: [
           Padding(
@@ -234,6 +424,28 @@ class _QueueViewState extends State<QueueView> {
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          IconButton(
+                            tooltip: _favoriteStates[id] == true
+                                ? 'Убрать из избранного'
+                                : 'Добавить в избранное',
+                            onPressed:
+                                canEditLocalFavorite(widget.backend) &&
+                                    _favoriteStates.containsKey(id) &&
+                                    !_favoritePending.containsKey(id)
+                                ? () => _toggleFavorite(id)
+                                : null,
+                            constraints: const BoxConstraints(
+                              minWidth: 36,
+                              minHeight: 36,
+                            ),
+                            padding: EdgeInsets.zero,
+                            icon: Icon(
+                              _favoriteStates[id] == true
+                                  ? Icons.favorite
+                                  : Icons.favorite_border,
+                              size: 20,
+                            ),
+                          ),
                           PopupMenuButton<String>(
                             enabled: editable,
                             tooltip: 'Действия с композицией',
