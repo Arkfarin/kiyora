@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, MutexGuard, Weak},
 };
 use uuid::Uuid;
 
@@ -61,6 +61,72 @@ struct Inner {
 type SharedRangeRegistry = Mutex<BTreeMap<(String, i32, i64), Weak<crate::stream::SharedRanges>>>;
 #[derive(Clone)]
 pub struct CacheManager(Arc<Mutex<Inner>>, Arc<SharedRangeRegistry>);
+/// Holds the cache index lock between quota planning and durable profile config
+/// publication. Dropping an uncommitted plan leaves both index and media intact.
+pub struct CacheQuotaPlan<'a> {
+    state: MutexGuard<'a, Inner>,
+    quota: u64,
+    index: Index,
+    victims: Vec<Uuid>,
+}
+
+impl CacheQuotaPlan<'_> {
+    /// Compute the response before committing; no fallible filesystem reads
+    /// may happen after a successful publication and file deletion.
+    pub fn stats(&self) -> Result<CacheStats, MediaError> {
+        stats_for(&self.state, &self.index, self.quota)
+    }
+
+    /// Publish the new index before removing any media. If index publication
+    /// fails before rename, all victims remain indexed and on disk.
+    pub fn commit(self) -> Result<(), MediaError> {
+        self.commit_with(persist)
+    }
+
+    fn commit_with(
+        mut self,
+        publish: impl FnOnce(&Inner) -> Result<(), MediaError>,
+    ) -> Result<(), MediaError> {
+        if !self.victims.is_empty() {
+            std::mem::swap(&mut self.state.index, &mut self.index);
+            let mut safe_to_delete = true;
+            if let Err(error) = publish(&self.state) {
+                // persist() can fail on the directory fsync *after* atomic
+                // rename. If the old index is still on disk, this is safely
+                // reversible. Otherwise, publication may have happened: keep
+                // all media bytes so a crash cannot leave missing old entries,
+                // even if the directory rename was not yet durable.
+                safe_to_delete = false;
+                let unchanged = serde_json::to_vec(&self.index)
+                    .ok()
+                    .and_then(|bytes| {
+                        fs::read(self.state.root.join("index.json"))
+                            .ok()
+                            .map(|disk| disk == bytes)
+                    })
+                    .unwrap_or(false);
+                // An unexpected directory or symlink at the index path
+                // proves the atomic regular-file replacement did not land.
+                let invalid_destination = fs::symlink_metadata(self.state.root.join("index.json"))
+                    .is_ok_and(|metadata| !metadata.is_file() || metadata.file_type().is_symlink());
+                if unchanged || invalid_destination {
+                    std::mem::swap(&mut self.state.index, &mut self.index);
+                    return Err(error);
+                }
+            }
+            if safe_to_delete {
+                // Removal after durable publication is best-effort. Orphan
+                // media is harmless and reconcile() cleans it up on next open.
+                // No failure can be reported after files have been removed.
+                for id in &self.victims {
+                    let _ = remove_if_regular_or_missing(&cache_path(&self.state.root, *id));
+                }
+            }
+        }
+        self.state.quota = self.quota;
+        Ok(())
+    }
+}
 pub struct CacheLease {
     pub path: PathBuf,
     pub entry: CacheEntry,
@@ -202,63 +268,108 @@ impl CacheManager {
     pub fn used_bytes(&self) -> Result<u64, MediaError> {
         Ok(self.stats()?.used_bytes)
     }
-    /// Shrinking evicts only unused, unpinned complete files. A quota that
-    /// cannot accommodate pinned files and download reservations is rejected.
-    pub fn set_quota(&self, bytes: u64) -> Result<CacheStats, MediaError> {
+    /// Plan a quota change without mutating the index or deleting any bytes.
+    /// The held lock prevents readers, pins, new leases and downloads from
+    /// invalidating the plan while the profile configuration is being saved.
+    pub fn prepare_quota(&self, bytes: u64) -> Result<CacheQuotaPlan<'_>, MediaError> {
         if bytes == 0 {
             return Err(MediaError::CacheFull);
         }
-        let mut state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
-        let previous = std::mem::replace(&mut state.quota, bytes);
-        if let Err(error) = reserve_capacity(&mut state, 0, "") {
-            state.quota = previous;
-            return Err(error);
+        let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
+        let mut index = state.index.clone();
+        let mut used =
+            index
+                .entries
+                .values()
+                .try_fold(partial_charge(&state, None)?, |sum, entry| {
+                    sum.checked_add(entry.size_bytes)
+                        .ok_or(MediaError::CacheIndex)
+                })?;
+        let mut candidates = index
+            .entries
+            .values()
+            .filter(|entry| !entry.pinned && !state.leases.contains_key(&entry.file_id))
+            .map(|entry| (entry.last_access_unix, entry.key.clone()))
+            .collect::<Vec<_>>();
+        candidates.sort();
+        let mut victims = Vec::new();
+        for (_, key) in candidates {
+            if used <= bytes {
+                break;
+            }
+            if let Some(entry) = index.entries.remove(&key) {
+                used = used
+                    .checked_sub(entry.size_bytes)
+                    .ok_or(MediaError::CacheIndex)?;
+                victims.push(entry.file_id);
+            }
         }
-        drop(state);
-        self.stats()
+        if used > bytes {
+            return Err(MediaError::CacheFull);
+        }
+        Ok(CacheQuotaPlan {
+            state,
+            quota: bytes,
+            index,
+            victims,
+        })
+    }
+    /// Shrinking evicts only unused, unpinned complete files. For profile
+    /// updates use prepare_quota(), save the profile, then commit the plan.
+    pub fn set_quota(&self, bytes: u64) -> Result<CacheStats, MediaError> {
+        let plan = self.prepare_quota(bytes)?;
+        let stats = plan.stats()?;
+        plan.commit()?;
+        Ok(stats)
     }
     pub fn stats(&self) -> Result<CacheStats, MediaError> {
         let state = self.0.lock().map_err(|_| MediaError::CacheIndex)?;
-        let entries = state.index.entries.values();
-        let mut stats = CacheStats {
-            entries: state.index.entries.len(),
-            pinned_entries: 0,
-            partial_entries: 0,
-            partial_bytes: 0,
-            reserved_bytes: 0,
-            used_bytes: 0,
-            quota_bytes: state.quota,
-        };
-        for entry in entries {
-            stats.used_bytes = stats
-                .used_bytes
-                .checked_add(entry.size_bytes)
-                .ok_or(MediaError::CacheIndex)?;
-            stats.pinned_entries += usize::from(entry.pinned);
-        }
-        for (name, size) in partial_files(&state.root)? {
-            stats.partial_entries += 1;
-            stats.partial_bytes = stats
-                .partial_bytes
-                .checked_add(size)
-                .ok_or(MediaError::CacheIndex)?;
-            let reserved = state
-                .partial_leases
-                .get(&name)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(size);
-            stats.reserved_bytes = stats
-                .reserved_bytes
-                .checked_add(reserved)
-                .ok_or(MediaError::CacheIndex)?;
-        }
+        stats_for(&state, &state.index, state.quota)
+    }
+}
+
+fn stats_for(state: &Inner, index: &Index, quota: u64) -> Result<CacheStats, MediaError> {
+    let mut stats = CacheStats {
+        entries: index.entries.len(),
+        pinned_entries: 0,
+        partial_entries: 0,
+        partial_bytes: 0,
+        reserved_bytes: 0,
+        used_bytes: 0,
+        quota_bytes: quota,
+    };
+    for entry in index.entries.values() {
         stats.used_bytes = stats
             .used_bytes
-            .checked_add(stats.partial_bytes)
+            .checked_add(entry.size_bytes)
             .ok_or(MediaError::CacheIndex)?;
-        Ok(stats)
+        stats.pinned_entries += usize::from(entry.pinned);
     }
+    for (name, size) in partial_files(&state.root)? {
+        stats.partial_entries += 1;
+        stats.partial_bytes = stats
+            .partial_bytes
+            .checked_add(size)
+            .ok_or(MediaError::CacheIndex)?;
+        let reserved = state
+            .partial_leases
+            .get(&name)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(size);
+        stats.reserved_bytes = stats
+            .reserved_bytes
+            .checked_add(reserved)
+            .ok_or(MediaError::CacheIndex)?;
+    }
+    stats.used_bytes = stats
+        .used_bytes
+        .checked_add(stats.partial_bytes)
+        .ok_or(MediaError::CacheIndex)?;
+    Ok(stats)
+}
+
+impl CacheManager {
     pub fn prepare_partial_download(
         &self,
         key: &str,
@@ -916,4 +1027,44 @@ fn staging_file(root: &Path) -> Result<tempfile::NamedTempFile, std::io::Error> 
     tempfile::Builder::new()
         .prefix(".kiyora-cache-")
         .tempfile_in(root)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod quota_index_fault_tests {
+    use super::*;
+
+    #[test]
+    fn error_after_index_rename_is_recognized_as_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("cache");
+        let cache = CacheManager::open(&root, 100).unwrap();
+        for (key, pinned) in [("pinned", true), ("victim", false)] {
+            let source = dir.path().join(format!("{key}.source"));
+            let bytes = vec![key.as_bytes()[0]; 40];
+            fs::write(&source, &bytes).unwrap();
+            let hash = hex::encode(Sha256::digest(&bytes));
+            drop(
+                cache
+                    .insert(key.to_owned(), &source, &hash, pinned)
+                    .unwrap(),
+            );
+        }
+        cache
+            .prepare_quota(40)
+            .unwrap()
+            .commit_with(|state| {
+                persist(state)?; // atomic rename already completed
+                Err(MediaError::Io(std::io::Error::other(
+                    "injected directory fsync failure after rename",
+                )))
+            })
+            .unwrap();
+        assert_eq!(cache.stats().unwrap().quota_bytes, 40);
+        assert!(cache.acquire("pinned").unwrap().is_some());
+        assert!(cache.acquire("victim").unwrap().is_none());
+        drop(cache);
+        let reopened = CacheManager::open(&root, 40).unwrap();
+        assert_eq!(reopened.stats().unwrap().used_bytes, 40);
+    }
 }

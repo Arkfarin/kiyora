@@ -2575,13 +2575,33 @@ impl Backend {
                 if bytes == 0 {
                     return Err(ApiError::new(ErrorCode::InvalidInput));
                 }
-                let stats = s.cache.set_quota(bytes)?;
-                let previous = std::mem::replace(&mut s.config.cache_quota_bytes, bytes);
-                if let Err(error) = save_config(&s.lease, &s.config) {
-                    s.config.cache_quota_bytes = previous;
-                    let _ = s.cache.set_quota(previous);
+                // Keep the old index and all media intact until the profile
+                // configuration has been durably published. The plan holds the
+                // cache lock, protecting pins and active download reservations.
+                let plan = s.cache.prepare_quota(bytes)?;
+                let mut next_config = s.config.clone();
+                next_config.cache_quota_bytes = bytes;
+                if let Err(error) = save_config(&s.lease, &next_config) {
+                    // A directory fsync can fail after atomic rename already
+                    // published the new config. Best-effort restore the old
+                    // config; no eviction has happened in either case.
+                    let _ = save_config(&s.lease, &s.config);
                     return Err(error);
                 }
+                let stats = match plan.stats() {
+                    Ok(stats) => stats,
+                    Err(error) => {
+                        let _ = save_config(&s.lease, &s.config);
+                        return Err(error.into());
+                    }
+                };
+                if let Err(error) = plan.commit() {
+                    // An index publication failure before rename is harmless
+                    // to the media files. Try to roll back the profile config.
+                    let _ = save_config(&s.lease, &s.config);
+                    return Err(error.into());
+                }
+                s.config = next_config;
                 Ok(VaultResponse::CacheStats(stats))
             })
             .await
@@ -3229,14 +3249,31 @@ fn load_config(lease: &ProfileLease) -> Result<ProfileConfig, ApiError> {
     Ok(config)
 }
 fn save_config(lease: &ProfileLease, config: &ProfileConfig) -> Result<(), ApiError> {
+    save_config_with_hook(lease.directory(), config, |_| Ok(()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigSaveStage {
+    BeforeRename,
+    AfterRename,
+}
+
+/// Keeping the two fault points in this writer lets tests exercise the real
+/// atomic config publication sequence, including an error after rename.
+fn save_config_with_hook(
+    dir: &std::path::Path,
+    config: &ProfileConfig,
+    mut after_stage: impl FnMut(ConfigSaveStage) -> Result<(), ApiError>,
+) -> Result<(), ApiError> {
     let bytes = serde_json::to_vec(config).map_err(|_| ApiError::new(ErrorCode::Internal))?;
-    let dir = lease.directory();
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     use std::io::Write;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
+    after_stage(ConfigSaveStage::BeforeRename)?;
     temp.persist(dir.join("backend.json"))
         .map_err(|e| ApiError::from(e.error))?;
+    after_stage(ConfigSaveStage::AfterRename)?;
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
@@ -3336,5 +3373,63 @@ mod discovery_config_tests {
         let restored: ProfileConfig = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.discovery_hints.len(), 40);
         assert!(ProfileConfig::fresh().discovery_hints.is_empty());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod quota_config_transaction_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn quota_write_failure_at_both_rename_sides_preserves_cached_media() {
+        for failure in [ConfigSaveStage::BeforeRename, ConfigSaveStage::AfterRename] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("cache");
+            let cache = vault_media::CacheManager::open(&root, 120).unwrap();
+            for (key, pinned) in [("pinned", true), ("victim", false)] {
+                let bytes = vec![key.as_bytes()[0]; 40];
+                let source = dir.path().join(format!("{key}.source"));
+                std::fs::write(&source, &bytes).unwrap();
+                let digest = hex::encode(Sha256::digest(&bytes));
+                drop(cache.insert(key.into(), &source, &digest, pinned).unwrap());
+            }
+            let entries = cache.entries().unwrap();
+            let old = ProfileConfig::fresh();
+            save_config_with_hook(dir.path(), &old, |_| Ok(())).unwrap();
+            let mut next = old.clone();
+            next.cache_quota_bytes = 40;
+
+            let planned = cache.prepare_quota(40).unwrap();
+            let result = save_config_with_hook(dir.path(), &next, |stage| {
+                if stage == failure {
+                    Err(ApiError::new(ErrorCode::Internal))
+                } else {
+                    Ok(())
+                }
+            });
+            assert!(result.is_err());
+            // This is the same rollback attempted by SetCacheQuota on error.
+            save_config_with_hook(dir.path(), &old, |_| Ok(())).unwrap();
+            drop(planned);
+
+            assert_eq!(cache.stats().unwrap().quota_bytes, 120);
+            assert_eq!(cache.entries().unwrap(), entries);
+            for entry in &entries {
+                assert!(root.join(format!("{}.media", entry.file_id)).exists());
+            }
+            assert_eq!(
+                serde_json::from_slice::<ProfileConfig>(
+                    &std::fs::read(dir.path().join("backend.json")).unwrap()
+                )
+                .unwrap()
+                .cache_quota_bytes,
+                old.cache_quota_bytes
+            );
+            drop(cache);
+            let reopened = vault_media::CacheManager::open(&root, 120).unwrap();
+            assert_eq!(reopened.entries().unwrap(), entries);
+        }
     }
 }
