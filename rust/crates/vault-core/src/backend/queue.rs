@@ -1338,6 +1338,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_remains_responsive_while_native_audio_initialization_is_blocked() {
+        use sha2::{Digest, Sha256};
+        use vault_media::{
+            PlatformPlaybackSession, PlaybackControls, PlaybackError, PlaybackPlatform,
+        };
+
+        struct SlowConnect {
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+        impl PlaybackPlatform for SlowConnect {
+            fn connect(
+                &self,
+                _controls: PlaybackControls,
+            ) -> Result<Box<dyn PlatformPlaybackSession>, PlaybackError> {
+                if let Some(entered) = self.entered.lock().unwrap().take() {
+                    let _ = entered.send(());
+                }
+                let _ = self.release.lock().unwrap().recv();
+                Err(PlaybackError::DeviceUnavailable)
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        struct ReleaseOnDrop(std::sync::mpsc::Sender<()>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let release = ReleaseOnDrop(release_tx);
+        let (temp, backend, session_id, track_id) = playback_fixture().await;
+        let backend = backend.with_playback_platform(Arc::new(SlowConnect {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+        }));
+        let (reader, cache) = {
+            let guard = backend.session.lock().await;
+            let session = guard.as_ref().unwrap();
+            (session.reader.clone().unwrap(), session.cache.clone())
+        };
+        let track = reader.track(track_id).await.unwrap().unwrap();
+        let source_id = *track.sources.keys().next().unwrap();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        let path = temp.path().join("audio.wav");
+        std::fs::write(&path, &wav).unwrap();
+        cache
+            .insert(
+                media_cache_key(track_id, source_id),
+                &path,
+                &hex::encode(Sha256::digest(&wav)),
+                false,
+            )
+            .unwrap();
+        let generation = backend.playback_generation(session_id).await.unwrap();
+        let (_, pending) = backend
+            .replace_queue(session_id, vec![track_id], 0, true, generation)
+            .await
+            .unwrap();
+        let backend_for_playback = backend.clone();
+        let pending = pending.unwrap();
+        let playback = tokio::spawn(async move {
+            backend_for_playback
+                .play_queue_item(session_id, pending)
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(3))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let stopped = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            backend.control_playback(session_id, PlaybackAction::Stop),
+        )
+        .await
+        .expect("Stop cannot wait for native media-session initialization")
+        .unwrap();
+        assert!(matches!(stopped, vault_media::PlaybackState::Idle));
+        let interrupted = tokio::time::timeout(std::time::Duration::from_millis(500), playback)
+            .await
+            .expect("cancelled playback must not wait for audio initialization")
+            .unwrap();
+        assert_eq!(interrupted.unwrap_err().code, ErrorCode::Cancelled);
+        drop(release);
+        let state = backend.playback_state(session_id).await.unwrap();
+        assert!(matches!(state, vault_media::PlaybackState::Idle));
+        backend.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "manual 100k queue performance benchmark"]
     async fn benchmark_large_queue_navigation() {
         let (_temp, backend, session_id, track) = playback_fixture().await;

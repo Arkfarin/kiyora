@@ -799,6 +799,36 @@ impl Backend {
             performer: track.metadata.performer.clone(),
             duration_ms: track.metadata.duration_ms,
         };
+        // Opening the audio device and native media session may block while
+        // Android starts its service or the OS negotiates a new output route.
+        // Leave the session mutex free so Stop, profile switches and other
+        // controls can invalidate this ticket immediately during that work.
+        let needs_engine = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            session.check_playback_generation(ticket)?;
+            if cancel.is_cancelled() {
+                return Err(ApiError::new(ErrorCode::Cancelled));
+            }
+            session.playback.is_none()
+        };
+        let mut prepared_engine = if needs_engine {
+            let platform = self.playback_platform.clone();
+            let open = tokio::task::spawn_blocking(move || match platform {
+                Some(platform) => vault_media::PlaybackEngine::open_with_managed_platform(platform),
+                None => vault_media::PlaybackEngine::open(),
+            });
+            Some(tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ApiError::new(ErrorCode::Cancelled)),
+                result = open => result.map_err(|_| ApiError::new(ErrorCode::Internal))??,
+            })
+        } else {
+            None
+        };
         let mut guard = self.session.lock().await;
         let session = guard
             .as_mut()
@@ -808,13 +838,9 @@ impl Backend {
             return Err(ApiError::new(ErrorCode::Cancelled));
         }
         if session.playback.is_none() {
-            let platform = self.playback_platform.clone();
-            let mut engine = tokio::task::spawn_blocking(move || match platform {
-                Some(platform) => vault_media::PlaybackEngine::open_with_managed_platform(platform),
-                None => vault_media::PlaybackEngine::open(),
-            })
-            .await
-            .map_err(|_| ApiError::new(ErrorCode::Internal))??;
+            let mut engine = prepared_engine
+                .take()
+                .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
             let mut changes = engine.state_changes();
             let progress_changes = engine.progress_changes();
             let mut navigation = engine
