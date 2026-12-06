@@ -393,21 +393,44 @@ class _PlaybackIcon extends StatelessWidget {
 /// Desktop control is local to playback. Dragging changes only this slider's
 /// visual value; the final volume is sent once through the playback lane.
 class DesktopVolumeControl extends StatefulWidget {
-  const DesktopVolumeControl({super.key, required this.backend});
+  const DesktopVolumeControl({
+    super.key,
+    required this.backend,
+    this.lastAudibleVolume = 0.7,
+    this.onLastAudibleVolumeChanged,
+  });
   final BackendController backend;
+  final double lastAudibleVolume;
+  final ValueChanged<double>? onLastAudibleVolumeChanged;
 
   @override
   State<DesktopVolumeControl> createState() => _DesktopVolumeControlState();
 }
 
 class _DesktopVolumeControlState extends State<DesktopVolumeControl> {
-  double _lastAudible = 0.7;
+  late double _lastAudible;
   double? _drag;
+
+  @override
+  void initState() {
+    super.initState();
+    _lastAudible = widget.lastAudibleVolume.clamp(0.01, 1.0);
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopVolumeControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != widget.backend) {
+      _lastAudible = widget.lastAudibleVolume.clamp(0.01, 1.0);
+      _drag = null;
+    }
+  }
 
   void _toggleMute() {
     final current = widget.backend.playbackVolume.value;
     if (current > 0) {
       _lastAudible = current;
+      widget.onLastAudibleVolumeChanged?.call(current);
       widget.backend.setVolume(0);
     } else {
       widget.backend.setVolume(_lastAudible.clamp(0.01, 1.0));
@@ -445,6 +468,10 @@ class _DesktopVolumeControlState extends State<DesktopVolumeControl> {
               onChanged: (next) => setState(() => _drag = next),
               onChangeEnd: (next) {
                 setState(() => _drag = null);
+                if (next == 0 && volume > 0) {
+                  _lastAudible = volume;
+                  widget.onLastAudibleVolumeChanged?.call(volume);
+                }
                 widget.backend.setVolume(next);
               },
             ),
@@ -463,10 +490,14 @@ class PlayerBar extends StatelessWidget {
     required this.openPlayer,
     required this.openQueue,
     required this.openLyrics,
+    this.lastAudibleVolume = 0.7,
+    this.onLastAudibleVolumeChanged,
   });
   final BackendController backend;
   final bool mobile;
   final VoidCallback openPlayer, openQueue, openLyrics;
+  final double lastAudibleVolume;
+  final ValueChanged<double>? onLastAudibleVolumeChanged;
   @override
   Widget build(BuildContext context) => SelectedBuilder(
     listenable: mobile
@@ -589,7 +620,11 @@ class PlayerBar extends StatelessWidget {
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
-                    DesktopVolumeControl(backend: backend),
+                    DesktopVolumeControl(
+                      backend: backend,
+                      lastAudibleVolume: lastAudibleVolume,
+                      onLastAudibleVolumeChanged: onLastAudibleVolumeChanged,
+                    ),
                     IconButton(
                       tooltip: 'Текст песни',
                       onPressed: openLyrics,

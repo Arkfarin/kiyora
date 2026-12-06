@@ -117,6 +117,31 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('restored mute uses previous level after player remount', (
+    tester,
+  ) async {
+    backend.playbackVolume.value = 0;
+    final saved = <double>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: DesktopVolumeControl(
+            backend: backend,
+            lastAudibleVolume: 0.34,
+            onLastAudibleVolumeChanged: saved.add,
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byTooltip('Включить звук'));
+    await tester.pump();
+    expect(backend.volumeChanges, [0.34]);
+    await tester.tap(find.byTooltip('Выключить звук'));
+    await tester.pump();
+    expect(backend.volumeChanges, [0.34, 0]);
+    expect(saved, [0.34]);
+  });
+
   testWidgets('desktop player keeps volume and transport within 900 px', (
     tester,
   ) async {

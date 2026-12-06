@@ -68,6 +68,53 @@ void main() {
   });
 
   test(
+    'pre-mute gain survives restart without changing actual Rust volume',
+    () async {
+      final store = UiPreferencesStore(file);
+      await store.setLastAudibleVolume('first', 0.34);
+      await store.setLastAudibleVolume('second', 0.8);
+      await store.setTheme('dark');
+      await store.setWindow({'width': 940});
+      await store.setSearchHistory('first', ['Song']);
+      await store.flush();
+
+      final restored = UiPreferencesStore(file);
+      await restored.load();
+      expect(restored.value.lastAudibleVolume['first'], 0.34);
+      expect(restored.value.lastAudibleVolume['second'], 0.8);
+      expect(restored.value.theme, 'dark');
+      expect(restored.value.searchHistory['first'], ['Song']);
+      expect(restored.value.width, 940);
+
+      await restored.setLastAudibleVolume('first', 0);
+      await restored.setLastAudibleVolume('second', double.nan);
+      expect(restored.value.lastAudibleVolume['first'], 0.34);
+      expect(restored.value.lastAudibleVolume['second'], 0.8);
+    },
+  );
+
+  test(
+    'invalid saved pre-mute gain falls back without deleting profile data',
+    () async {
+      await file.parent.create(recursive: true);
+      await file.writeAsString(
+        jsonEncode({
+          'lastAudibleVolume': {
+            'first': 0.42,
+            'empty': 0,
+            'negative': -0.4,
+            'above': 1.1,
+            'text': 'loud',
+          },
+        }),
+      );
+      final restored = UiPreferencesStore(file);
+      await restored.load();
+      expect(restored.value.lastAudibleVolume, {'first': 0.42});
+    },
+  );
+
+  test(
     'failed write preserves the old file and allows a later retry',
     () async {
       final store = UiPreferencesStore(file);

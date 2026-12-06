@@ -275,6 +275,19 @@ class _KiyoraAppState extends State<KiyoraApp> {
     }
   }
 
+  Future<void> _rememberLastAudibleVolume(String profileId, double gain) async {
+    try {
+      final store = _preferences;
+      if (store == null)
+        throw const FileSystemException('Preferences unavailable');
+      await store.setLastAudibleVolume(profileId, gain);
+    } catch (_) {
+      _reportPreferencesError(
+        'Не удалось сохранить громкость до выключения звука.',
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     scaffoldMessengerKey: _messenger,
@@ -351,6 +364,16 @@ class _KiyoraAppState extends State<KiyoraApp> {
                       searchHistory:
                           _preferences?.value.searchHistory[profileId] ??
                           const [],
+                      lastAudibleVolume:
+                          _preferences?.value.lastAudibleVolume[profileId] ??
+                          0.7,
+                      onLastAudibleVolumeChanged: (gain) {
+                        if (profileId != null) {
+                          unawaited(
+                            _rememberLastAudibleVolume(profileId, gain),
+                          );
+                        }
+                      },
                       onSearchHistoryChanged: (queries) {
                         if (profileId != null)
                           unawaited(_changeSearchHistory(profileId, queries));

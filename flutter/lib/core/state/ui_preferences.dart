@@ -8,6 +8,7 @@ class UiPreferences {
     this.height = 720,
     this.maximized = false,
     this.searchHistory = const {},
+    this.lastAudibleVolume = const {},
   });
 
   final String theme;
@@ -15,6 +16,10 @@ class UiPreferences {
   final int height;
   final bool maximized;
   final Map<String, List<String>> searchHistory;
+
+  /// UI-only memory of the gain immediately before a desktop mute. The actual
+  /// muted volume remains persisted by the Rust playback queue per profile.
+  final Map<String, double> lastAudibleVolume;
 
   static List<String> normalizeHistory(Iterable<Object?> values) {
     final result = <String>[];
@@ -35,6 +40,7 @@ class UiPreferences {
     final width = json['width'];
     final height = json['height'];
     final histories = <String, List<String>>{};
+    final audible = <String, double>{};
     final rawHistory = json['searchHistory'];
     if (rawHistory is Map<String, dynamic>) {
       for (final entry in rawHistory.entries.take(8)) {
@@ -42,6 +48,17 @@ class UiPreferences {
           continue;
         final normalized = normalizeHistory(entry.value as List);
         if (normalized.isNotEmpty) histories[entry.key] = normalized;
+      }
+    }
+    final rawAudible = json['lastAudibleVolume'];
+    if (rawAudible is Map<String, dynamic>) {
+      for (final entry in rawAudible.entries.take(8)) {
+        final value = entry.value;
+        if (entry.key.isEmpty || entry.key.length > 128 || value is! num) {
+          continue;
+        }
+        final gain = value.toDouble();
+        if (gain.isFinite && gain > 0 && gain <= 1) audible[entry.key] = gain;
       }
     }
     return UiPreferences(
@@ -52,6 +69,7 @@ class UiPreferences {
       height: height is int && height >= 540 && height <= 4320 ? height : 720,
       maximized: json['maximized'] == true,
       searchHistory: Map.unmodifiable(histories),
+      lastAudibleVolume: Map.unmodifiable(audible),
     );
   }
 
@@ -61,6 +79,7 @@ class UiPreferences {
     'height': height,
     'maximized': maximized,
     if (searchHistory.isNotEmpty) 'searchHistory': searchHistory,
+    if (lastAudibleVolume.isNotEmpty) 'lastAudibleVolume': lastAudibleVolume,
   };
 }
 
@@ -105,15 +124,8 @@ class UiPreferencesStore {
     }
   }
 
-  Future<void> setTheme(String theme) => _save(
-    UiPreferences(
-      theme: theme,
-      width: value.width,
-      height: value.height,
-      maximized: value.maximized,
-      searchHistory: value.searchHistory,
-    ),
-  );
+  Future<void> setTheme(String theme) =>
+      _save(UiPreferences.fromJson({...value.toJson(), 'theme': theme}));
 
   Future<void> setWindow(Map<String, dynamic> window) => _save(
     UiPreferences.fromJson({
@@ -133,6 +145,25 @@ class UiPreferencesStore {
     };
     return _save(
       UiPreferences.fromJson({...value.toJson(), 'searchHistory': histories}),
+    );
+  }
+
+  /// Save only on a mute/zero-volume action, never while dragging the slider.
+  Future<void> setLastAudibleVolume(String profileId, double gain) {
+    if (profileId.isEmpty ||
+        profileId.length > 128 ||
+        !gain.isFinite ||
+        gain <= 0 ||
+        gain > 1) {
+      return Future.value();
+    }
+    final values = <String, double>{
+      profileId: gain,
+      for (final entry in value.lastAudibleVolume.entries)
+        if (entry.key != profileId) entry.key: entry.value,
+    };
+    return _save(
+      UiPreferences.fromJson({...value.toJson(), 'lastAudibleVolume': values}),
     );
   }
 

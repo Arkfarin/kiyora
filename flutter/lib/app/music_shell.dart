@@ -47,12 +47,16 @@ class MusicShell extends StatefulWidget {
     required this.onThemeChanged,
     this.searchHistory = const [],
     this.onSearchHistoryChanged,
+    this.lastAudibleVolume = 0.7,
+    this.onLastAudibleVolumeChanged,
   });
   final BackendController backend;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeChanged;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
+  final double lastAudibleVolume;
+  final ValueChanged<double>? onLastAudibleVolumeChanged;
   @override
   State<MusicShell> createState() => _MusicShellState();
 }
@@ -523,6 +527,8 @@ class _MusicShellState extends State<MusicShell> {
       final player = PlayerBar(
         backend: b,
         mobile: mobile,
+        lastAudibleVolume: widget.lastAudibleVolume,
+        onLastAudibleVolumeChanged: widget.onLastAudibleVolumeChanged,
         openPlayer: _openPlayer,
         openQueue: () => _openPanel(ContextPanel.queue),
         openLyrics: () => _openPanel(ContextPanel.lyrics),
