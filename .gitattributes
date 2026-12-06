@@ -1,0 +1,3 @@
+# Flutter Freezed codegen emits whitespace-only blank lines. Keep the generated
+# source byte-for-byte reproducible while still checking whitespace elsewhere.
+flutter/lib/core/bridge/generated/api/*.freezed.dart whitespace=-blank-at-eol

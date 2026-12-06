@@ -8,9 +8,11 @@ import '../frb_generated.dart';
 import 'auth.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
+import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
+part 'offline.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `bulk_download_id`, `download_request`, `select_download_source`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
+// These functions are ignored because they are not marked as `pub`: `admit_batch`, `bulk_download_id`, `check_cancel`, `collect_admissions`, `download_request`, `non_nil_id`, `select_download_source`, `selection_ids`, `stable_ids`, `stop_after_error`, `validate_collection`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`
 
 /// All active transfers plus a bounded recent history. Completed records are
 /// transfer receipts, not a guarantee that the underlying cache still exists.
@@ -33,6 +35,21 @@ Future<Download> download({
   operation: operation,
 );
 
+/// Captures the whole membership once, including rows not loaded by Flutter.
+/// A concurrent projection cursor change rejects the selection; local-only
+/// favorite edits are captured by the membership statement itself. No writes.
+/// Library means the search/sort context, not the cache-only view: that view's
+/// verified complete-key snapshot is not exposed by the public backend API.
+Future<CollectionDownloadSelection> downloadCollectionSelection({
+  required String sessionId,
+  required DownloadCollection collection,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiOfflineDownloadCollectionSelection(
+  sessionId: sessionId,
+  collection: collection,
+  operation: operation,
+);
+
 Future<BatchDownloadResult> downloadMany({
   required String sessionId,
   required String batchId,
@@ -40,6 +57,25 @@ Future<BatchDownloadResult> downloadMany({
   required Operation operation,
 }) => RustLib.instance.api.crateApiOfflineDownloadMany(
   sessionId: sessionId,
+  batchId: batchId,
+  trackIds: trackIds,
+  operation: operation,
+);
+
+/// Collection chunks carry the original selection's context, not just a
+/// session string. A vault binding can change within a session. Reopening
+/// a profile requires an explicit UI decision; never silently resume there.
+Future<BatchDownloadResult> downloadCollectionBatch({
+  required String sessionId,
+  required String profileId,
+  required String vaultId,
+  required String batchId,
+  required List<String> trackIds,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiOfflineDownloadCollectionBatch(
+  sessionId: sessionId,
+  profileId: profileId,
+  vaultId: vaultId,
   batchId: batchId,
   trackIds: trackIds,
   operation: operation,
@@ -229,6 +265,45 @@ class Cache {
           quotaBytes == other.quotaBytes;
 }
 
+class CollectionDownloadSelection {
+  final String sessionId;
+  final String profileId;
+  final String vaultId;
+  final String projectionCursor;
+  final int occurrenceCount;
+  final List<String> trackIds;
+
+  const CollectionDownloadSelection({
+    required this.sessionId,
+    required this.profileId,
+    required this.vaultId,
+    required this.projectionCursor,
+    required this.occurrenceCount,
+    required this.trackIds,
+  });
+
+  @override
+  int get hashCode =>
+      sessionId.hashCode ^
+      profileId.hashCode ^
+      vaultId.hashCode ^
+      projectionCursor.hashCode ^
+      occurrenceCount.hashCode ^
+      trackIds.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CollectionDownloadSelection &&
+          runtimeType == other.runtimeType &&
+          sessionId == other.sessionId &&
+          profileId == other.profileId &&
+          vaultId == other.vaultId &&
+          projectionCursor == other.projectionCursor &&
+          occurrenceCount == other.occurrenceCount &&
+          trackIds == other.trackIds;
+}
+
 class Download {
   final String id;
   final String trackId;
@@ -266,6 +341,24 @@ class Download {
           bytesDownloaded == other.bytesDownloaded &&
           totalBytes == other.totalBytes &&
           pinned == other.pinned;
+}
+
+@freezed
+sealed class DownloadCollection with _$DownloadCollection {
+  const DownloadCollection._();
+
+  const factory DownloadCollection.playlist({required String playlistId}) =
+      DownloadCollection_Playlist;
+  const factory DownloadCollection.catalog({
+    String? album,
+    required String artist,
+  }) = DownloadCollection_Catalog;
+  const factory DownloadCollection.favorites({required String setName}) =
+      DownloadCollection_Favorites;
+  const factory DownloadCollection.library_({
+    String? query,
+    required TrackSort sort,
+  }) = DownloadCollection_Library;
 }
 
 class DownloadList {

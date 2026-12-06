@@ -66,6 +66,12 @@ class _DownloadBatch {
   final BackendController backend;
   final api.Session session;
   final Set<String> remaining;
+  // For full-collection jobs the Rust snapshot verifies the profile/vault
+  // binding before every admitted chunk. A normal selected-row batch uses
+  // the original session-only bridge operation instead.
+  String? collectionProfileId;
+  String? collectionVaultId;
+  int? occurrenceCount;
   String? id;
   int accepted = 0;
   int rejected = 0;
@@ -326,6 +332,121 @@ class _LibraryViewState extends State<LibraryView> {
     await _submitDownloadBatch(batch);
   }
 
+  offline.DownloadCollection? _collectionDownloadSource() {
+    final location = widget.location;
+    return switch (location.destination) {
+      Destination.playlist =>
+        location.id == null
+            ? null
+            : offline.DownloadCollection.playlist(playlistId: location.id!),
+      Destination.album =>
+        location.title == null || location.artist == null
+            ? null
+            : offline.DownloadCollection.catalog(
+                album: location.title!,
+                artist: location.artist!,
+              ),
+      Destination.artist =>
+        location.artist == null
+            ? null
+            : offline.DownloadCollection.catalog(artist: location.artist!),
+      Destination.favorites => const offline.DownloadCollection.favorites(
+        setName: 'liked',
+      ),
+      // "Скачанные" has a different membership. The bridge cannot yet
+      // enumerate its complete verified cache-key snapshot; never offer a
+      // button here that would accidentally download the whole library.
+      _ =>
+        _filter == LibraryFilter.tracks
+            ? offline.DownloadCollection.library_(
+                query: _query.trim().isEmpty ? null : _query,
+                sort: _sort,
+              )
+            : null,
+    };
+  }
+
+  bool get _collectionDownloadAvailable =>
+      _collectionDownloadSource() != null &&
+      _selectionAvailable &&
+      _downloadBatch == null &&
+      b.hasLibrary &&
+      _page.items.isNotEmpty;
+
+  Future<void> _downloadCollection() async {
+    final session = _owner;
+    final collection = _collectionDownloadSource();
+    if (session == null ||
+        collection == null ||
+        !_collectionDownloadAvailable) {
+      return;
+    }
+    final batch = _DownloadBatch(b, session, []);
+    final version = _requestVersion;
+    setState(() {
+      // Whole-collection and selected-row downloads are distinct workflows.
+      // Discard the old row selection so it cannot accidentally be submitted
+      // a second time while the full collection is queued.
+      _clearSelection();
+      _downloadBatch = batch;
+      _downloadNotice = null;
+      _bulkBusy = true;
+    });
+    String? failure;
+    try {
+      final operation = await auth.Operation.newInstance();
+      batch.operation = operation;
+      try {
+        if (!_batchCurrent(batch)) return;
+        if (version != _requestVersion) {
+          failure = 'Коллекция изменилась. Повторите выбор.';
+          return;
+        }
+        final selection = await offline.downloadCollectionSelection(
+          sessionId: session.sessionId,
+          collection: collection,
+          operation: operation,
+        );
+        if (!_batchCurrent(batch)) return;
+        if (version != _requestVersion) {
+          failure = 'Коллекция изменилась. Повторите выбор.';
+          return;
+        }
+        if (selection.sessionId != session.sessionId ||
+            selection.profileId != session.profileId ||
+            selection.vaultId != session.vaultId ||
+            selection.occurrenceCount < selection.trackIds.length) {
+          throw StateError('Stale collection snapshot');
+        }
+        batch
+          ..collectionProfileId = selection.profileId
+          ..collectionVaultId = selection.vaultId
+          ..occurrenceCount = selection.occurrenceCount;
+        batch.remaining.addAll(selection.trackIds);
+      } finally {
+        batch.operation = null;
+        await operation.cancel();
+      }
+    } catch (error) {
+      failure =
+          'Не удалось получить полную коллекцию: '
+          '${userErrorMessage(error)}.';
+    } finally {
+      if (mounted && _batchCurrent(batch)) {
+        setState(() {
+          _bulkBusy = false;
+          if (failure != null || batch.remaining.isEmpty) {
+            _downloadNotice = failure ?? 'В этой коллекции нет композиций.';
+            _downloadBatch = null;
+          }
+        });
+      }
+    }
+    if (_batchCurrent(batch) && batch.remaining.isNotEmpty) {
+      await _submitDownloadBatch(batch);
+    }
+  }
+
   static bool _retryableAdmission(String? code) => !const {
     'MissingTrack',
     'NoSource',
@@ -361,12 +482,23 @@ class _LibraryViewState extends State<LibraryView> {
         for (var offset = 0; offset < snapshot.length; offset += 64) {
           if (!_batchCurrent(batch)) return;
           final slice = snapshot.skip(offset).take(64).toList();
-          final result = await offline.downloadMany(
-            sessionId: batch.session.sessionId,
-            batchId: batch.id!,
-            trackIds: slice,
-            operation: operation,
-          );
+          final result =
+              batch.collectionProfileId != null &&
+                  batch.collectionVaultId != null
+              ? await offline.downloadCollectionBatch(
+                  sessionId: batch.session.sessionId,
+                  profileId: batch.collectionProfileId!,
+                  vaultId: batch.collectionVaultId!,
+                  batchId: batch.id!,
+                  trackIds: slice,
+                  operation: operation,
+                )
+              : await offline.downloadMany(
+                  sessionId: batch.session.sessionId,
+                  batchId: batch.id!,
+                  trackIds: slice,
+                  operation: operation,
+                );
           if (!_batchCurrent(batch)) return;
           // Validate a reply before consuming any of its rows. Cancellation
           // can return a prefix; unreported rows remain pending, not accepted.
@@ -423,7 +555,11 @@ class _LibraryViewState extends State<LibraryView> {
           _bulkBusy = false;
           if (_batchCurrent(batch)) {
             final remaining = batch.remaining.length;
+            final membership = batch.occurrenceCount == null
+                ? ''
+                : 'Полная коллекция: ${batch.occurrenceCount} позиций. ';
             _downloadNotice =
+                '$membership'
                 'Принято: ${batch.accepted}. Не добавлено: ${batch.rejected}. '
                 'Завершённые с ошибкой или отменённые: ${batch.terminal}. '
                 'Ожидают подтверждения: $remaining. ${reason ?? ''} '
@@ -1170,15 +1306,32 @@ class _LibraryViewState extends State<LibraryView> {
                     ),
                   ],
                   if ((_detail || _trackFilter) && _page.items.isNotEmpty)
-                    TextButton.icon(
-                      onPressed: _selectionAvailable && !_selecting
-                          ? () => setState(() {
-                              _selecting = true;
-                              _bulkNotice = null;
-                            })
-                          : null,
-                      icon: const Icon(Icons.checklist),
-                      label: const Text('Выбрать композиции'),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        TextButton.icon(
+                          onPressed: _selectionAvailable && !_selecting
+                              ? () => setState(() {
+                                  _selecting = true;
+                                  _bulkNotice = null;
+                                })
+                              : null,
+                          icon: const Icon(Icons.checklist),
+                          label: const Text('Выбрать композиции'),
+                        ),
+                        if (_collectionDownloadSource() != null)
+                          TextButton.icon(
+                            onPressed: _collectionDownloadAvailable
+                                ? _downloadCollection
+                                : null,
+                            icon: const Icon(
+                              Icons.download_for_offline_outlined,
+                            ),
+                            label: const Text('Скачать всю коллекцию'),
+                          ),
+                      ],
                     ),
                   if (_page.loading)
                     const Padding(
@@ -1318,11 +1471,17 @@ class _LibraryViewState extends State<LibraryView> {
       size: narrow ? 156 : 190,
       round: widget.location.destination == Destination.artist,
     );
-    final art = playlist != null &&
+    final art =
+        playlist != null &&
             validPlaylistRevision(playlist.revision) &&
             playlist.artworkDigest != null
         ? _PlaylistCover(
-            key: ValueKey((b.sessionId, playlist.id, playlist.revision, playlist.artworkDigest)),
+            key: ValueKey((
+              b.sessionId,
+              playlist.id,
+              playlist.revision,
+              playlist.artworkDigest,
+            )),
             sessionId: b.sessionId,
             playlistId: playlist.id,
             size: narrow ? 156 : 190,

@@ -127,6 +127,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Download dco_decode_box_autoadd_download(dynamic raw);
 
   @protected
+  DownloadCollection dco_decode_box_autoadd_download_collection(dynamic raw);
+
+  @protected
   ImportReview dco_decode_box_autoadd_import_review(dynamic raw);
 
   @protected
@@ -190,6 +193,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Change dco_decode_change(dynamic raw);
 
   @protected
+  CollectionDownloadSelection dco_decode_collection_download_selection(
+    dynamic raw,
+  );
+
+  @protected
   Command dco_decode_command(dynamic raw);
 
   @protected
@@ -203,6 +211,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Download dco_decode_download(dynamic raw);
+
+  @protected
+  DownloadCollection dco_decode_download_collection(dynamic raw);
 
   @protected
   DownloadList dco_decode_download_list(dynamic raw);
@@ -537,6 +548,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Download sse_decode_box_autoadd_download(SseDeserializer deserializer);
 
   @protected
+  DownloadCollection sse_decode_box_autoadd_download_collection(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ImportReview sse_decode_box_autoadd_import_review(
     SseDeserializer deserializer,
   );
@@ -608,6 +624,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Change sse_decode_change(SseDeserializer deserializer);
 
   @protected
+  CollectionDownloadSelection sse_decode_collection_download_selection(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Command sse_decode_command(SseDeserializer deserializer);
 
   @protected
@@ -621,6 +642,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Download sse_decode_download(SseDeserializer deserializer);
+
+  @protected
+  DownloadCollection sse_decode_download_collection(
+    SseDeserializer deserializer,
+  );
 
   @protected
   DownloadList sse_decode_download_list(SseDeserializer deserializer);
@@ -991,6 +1017,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_download(Download self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_download_collection(
+    DownloadCollection self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_import_review(
     ImportReview self,
     SseSerializer serializer,
@@ -1078,6 +1110,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_change(Change self, SseSerializer serializer);
 
   @protected
+  void sse_encode_collection_download_selection(
+    CollectionDownloadSelection self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_command(Command self, SseSerializer serializer);
 
   @protected
@@ -1094,6 +1132,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_download(Download self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_download_collection(
+    DownloadCollection self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_download_list(DownloadList self, SseSerializer serializer);
