@@ -4,13 +4,11 @@ cd "$(dirname "$0")/../.."
 source rust/scripts/android-env.sh
 export KIYORA_ANDROID_ABIS="${KIYORA_ANDROID_ABIS:-arm64-v8a}"
 kiyora_mode=release
-kiyora_bundle=1
 for kiyora_option in "$@"; do
   case "$kiyora_option" in
-    --debug) kiyora_mode=debug; kiyora_bundle=0 ;;
-    --profile) kiyora_mode=profile; kiyora_bundle=0 ;;
-    --apk-only) kiyora_bundle=0 ;;
-    *) echo "Usage: $0 [--debug|--profile] [--apk-only]" >&2; exit 1 ;;
+    --debug) kiyora_mode=debug ;;
+    --profile) kiyora_mode=profile ;;
+    *) echo "Usage: $0 [--debug|--profile]" >&2; exit 1 ;;
   esac
 done
 IFS=',' read -ra kiyora_abis <<< "$KIYORA_ANDROID_ABIS"
@@ -37,8 +35,4 @@ if [[ "$kiyora_mode" != release || -f "${KIYORA_ANDROID_SIGNING_PROPERTIES:-$HOM
   "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$kiyora_apk"
 else
   echo 'Release signing is not configured. Use --profile for a performance-test APK.' >&2
-fi
-if [[ "$kiyora_bundle" == 1 ]]; then
-  flutter build appbundle --release --no-pub --target-platform "$kiyora_targets"
-  python3 tool/verify_android_package.py build/app/outputs/bundle/release/app-release.aab --abis "$KIYORA_ANDROID_ABIS"
 fi

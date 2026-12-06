@@ -14,14 +14,13 @@ widget screenshots. No personal Telegram account or music collection was used.
   x86_64, KVM acceleration, **4 KiB kernel page size**.
 - Installable debug APK: `flutter/build/app/outputs/flutter-apk/kiyora-arm64-debug.apk`
   (ARM64), and `kiyora-x86_64-debug.apk` (emulator x86_64).
-- Release-format AAB: `flutter/build/app/outputs/bundle/release/app-release.aab`
-  (ARM64 + x86_64); the release signing configuration was **not present**
-  on this build host. This AAB must be signed for distribution.
+
+The release signing configuration was **not present** on this build host;
+the debug APKs were only used for testing.
 
 The two debug APKs passed `apksigner verify`, `zipalign -c -P 16 -v 4`,
 and `verify_android_package.py` with no unexpected ABI and with 16 KiB
-ELF LOAD alignment in the packaged native libraries. The AAB passed the
-dual-ABI ELF/package verifier. ELF alignment is not equivalent to a test
+ELF LOAD alignment in the packaged native libraries. ELF alignment is not equivalent to a test
 on a device running 16 KiB pages.
 
 ## Automated checks
@@ -35,7 +34,6 @@ on a device running 16 KiB pages.
 | `python3 flutter/tool/test_native.py` | PASS, isolated Rust bridge seed/restore |
 | `python3 flutter/tool/test_auth.py` | PASS, isolated TDLib/Secret Service create, missing keyring, restore |
 | `flutter build apk --debug`, ARM64 and x86_64 | PASS, separately verified |
-| `flutter build appbundle --release`, both ABIs | PASS, native package verified; distribution signing pending |
 
 Existing Linux real-audio/MPRIS and host screenshots were tested on
 28 November; see [Android build and testing](ANDROID_BUILD_AND_TESTING.md)

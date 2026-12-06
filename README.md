@@ -23,7 +23,7 @@ A personal music player and library built around Telegram-backed storage.
 >
 > Kiyora is an unfinished project undergoing active development. Features, interfaces, and internal APIs are subject to change. Some functionality may be incomplete, unstable, or unavailable.
 >
-> **Version 0.2.0 is an early-development release.** Installable builds are available on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases), but compatibility and data integrity are still under active testing. Keep independent backups of important music and data.
+> **Version 0.2.2 is an early-development release.** Installable builds are available on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases), but compatibility and data integrity are still under active testing. Keep independent backups of important music and data.
 
 ## About Kiyora
 
@@ -81,7 +81,7 @@ Platform support and release timing are not guaranteed. A working source tree do
 
 ## Building from Source
 
-Kiyora is currently an early-development project. Version 0.2.0 provides an Android ARM64 APK and a Linux x64 archive on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases); neither package is a supported system installer.
+Kiyora is currently an early-development project. Version 0.2.2 provides a directly installable Android ARM64 APK and a Linux x64 archive on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases); the Linux archive is not a system installer.
 
 The Flutter application is located in [`flutter/`](flutter/). The native Cargo workspace is in [`rust/`](rust/); build and test scripts use that directory. Native integration, generated bindings, and platform-specific dependencies may be required to build and run it.
 
@@ -89,7 +89,7 @@ For technical context, see the [Flutter migration notes](docs/FLUTTER_LINUX_MIGR
 
 The [performance architecture and verification report (2026-12-05)](docs/PERFORMANCE_ARCHITECTURE_2026-12-05.md) documents benchmark methodology, database/audio/UI changes, unverified performance budgets, and reproducible Linux/Android acceptance steps.
 
-For Android prerequisites, APK/AAB packaging and the device verification checklist, see [Android build and testing](docs/ANDROID_BUILD_AND_TESTING.md).
+For Android prerequisites, APK-only packaging and the device verification checklist, see [Android build and testing](docs/ANDROID_BUILD_AND_TESTING.md).
 For automatically tested Android/Linux packages, artifact downloads and the required release signing secrets, see [GitHub Actions build guide](docs/CI_BUILD.md).
 For actual Android 15 emulator installation results, screenshots, and remaining acceptance items, see [Android emulator QA (2026-11-29)](docs/ANDROID_EMULATOR_QA_2026-11-29.md).
 

@@ -64,7 +64,7 @@ The resulting profile APK uses a development signing identity, includes
 Flutter profiling support, and can be measured with DevTools. An actual
 release APK still requires the private signing configuration below.
 
-For a release APK and AAB with both ABIs:
+For a release APK with both ABIs:
 
 ```sh
 KIYORA_ANDROID_ABIS=arm64-v8a,x86_64 bash flutter/tool/package_android.sh
@@ -76,11 +76,11 @@ Release signing uses the pre-existing private configuration at
 the properties directory), `storePassword`, `keyAlias`, `keyPassword`, and
 optionally `storeType`. Do not commit it or the keystore. Without this file,
 release output is unsigned and must not be treated as an installable release.
-Use `--apk-only` for release APK without bundle. Expected output paths:
+Android distribution uses APKs exclusively. Expected output paths:
 
 - `flutter/build/app/outputs/flutter-apk/app-debug.apk`
 - `flutter/build/app/outputs/flutter-apk/app-release.apk`
-- `flutter/build/app/outputs/bundle/release/app-release.aab`
+- `flutter/build/app/outputs/flutter-apk/app-profile.apk`
 
 The package script verifies expected native libraries, supported ABI, 16 KiB ELF
 alignment, APK ZIP alignment and the signature when configured. These checks
@@ -132,8 +132,7 @@ the host visual renders nor the Rust cross-check proves Android startup.
 
 ### Verification on 2026-11-29
 
-ARM64 and x86_64 debug APKs were built and verified independently, then an
-ARM64+x86_64 AAB was produced and checked. An isolated Android 15 x86_64
+ARM64 and x86_64 debug APKs were built and verified independently. An isolated Android 15 x86_64
 emulator installed and launched the real application, created a disposable
 profile, restored it after force-stop and displayed the native Telegram login
 entry. Automated Flutter/Rust/FRB regression checks also passed.

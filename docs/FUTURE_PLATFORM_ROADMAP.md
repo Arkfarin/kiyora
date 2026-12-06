@@ -12,6 +12,6 @@ Windows packaging, data compatibility and Windows-specific QA.
 ## Android — active development
 
 See [Android build and testing](ANDROID_BUILD_AND_TESTING.md) for prerequisites,
-verification scope, outstanding device acceptance and APK/AAB commands.
+verification scope, outstanding device acceptance and APK commands.
 
 This document is a roadmap only. Windows remains outside the current scope.

@@ -114,7 +114,6 @@ creates a GitHub Release. Assets are:
 
 - kiyora-v0.1.0-linux-x64.tar.gz
 - kiyora-v0.1.0-android-arm64.apk
-- kiyora-v0.1.0-android-arm64.aab
 - SHA256SUMS
 
 A missing secret or invalid signature fails the tag build. The release job

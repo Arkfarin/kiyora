@@ -196,10 +196,7 @@ jobs:
           mkdir -p dist
           if [[ "$RELEASE_BUILD" == true ]]; then
             bash flutter/tool/package_android.sh
-            jarsigner -verify flutter/build/app/outputs/bundle/release/app-release.aab | tee "$RUNNER_TEMP/aab-signature.txt"
-            grep -Fx 'jar verified.' "$RUNNER_TEMP/aab-signature.txt"
             cp flutter/build/app/outputs/flutter-apk/app-release.apk dist/kiyora-android-arm64.apk
-            cp flutter/build/app/outputs/bundle/release/app-release.aab dist/kiyora-android-arm64.aab
           else
             bash flutter/tool/package_android.sh --profile
             cp flutter/build/app/outputs/flutter-apk/app-profile.apk "dist/kiyora-$APP_VERSION-android-arm64-ci-profile.apk"
@@ -272,7 +269,6 @@ jobs:
           done
           cp incoming/kiyora-*-linux-x64/kiyora-linux-x64.tar.gz "dist/kiyora-$RELEASE_TAG-linux-x64.tar.gz"
           cp incoming/kiyora-*-android-arm64/kiyora-android-arm64.apk "dist/kiyora-$RELEASE_TAG-android-arm64.apk"
-          cp incoming/kiyora-*-android-arm64/kiyora-android-arm64.aab "dist/kiyora-$RELEASE_TAG-android-arm64.aab"
           (cd dist && sha256sum kiyora-* > SHA256SUMS)
           notes_file="docs/releases/$RELEASE_TAG.md"
           if [[ -f "$notes_file" ]]; then

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Verify native ABI coverage and 16 KiB ELF alignment in an APK or AAB."""
+"""Verify native ABI coverage and 16 KiB ELF alignment in an APK."""
 import argparse
+from pathlib import Path
 import struct
 import zipfile
 
@@ -26,18 +27,31 @@ def verify_elf(data, abi, name):
         )
         if kind == 1:  # PT_LOAD
             loads += 1
-            require(alignment >= 16384 and (offset - vaddr) % 16384 == 0,
+            require(alignment >= 16384 and alignment & (alignment - 1) == 0
+                    and (offset - vaddr) % alignment == 0,
                     "LOAD segment is incompatible with 16 KiB pages")
     require(loads > 0, "no LOAD segments")
 
 
 def verify(path, abis):
+    if Path(path).suffix.lower() != ".apk":
+        raise ValueError("Expected an .apk file")
+    if not abis or any(abi not in MACHINES for abi in abis) or len(set(abis)) != len(abis):
+        raise ValueError("Expected unique arm64-v8a and/or x86_64 ABIs")
     found = {abi: set() for abi in abis}
     with zipfile.ZipFile(path) as archive:
-        for name in archive.namelist():
+        names = archive.namelist()
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate ZIP entry")
+        if "AndroidManifest.xml" not in names or not archive.read("AndroidManifest.xml"):
+            raise ValueError("Missing APK root AndroidManifest.xml")
+        for name in names:
             parts = name.split("/")
-            # APK: lib/ABI/name.so; AAB: base/lib/ABI/name.so.
-            if len(parts) >= 3 and parts[-3] == "lib" and name.endswith(".so"):
+            if len(parts) > 3 and parts[-3] == "lib" and name.endswith(".so"):
+                raise ValueError(f"Invalid APK native library path: {name}")
+            if parts[0] == "lib" and name.endswith(".so"):
+                if len(parts) != 3 or not parts[2]:
+                    raise ValueError(f"Invalid APK native library path: {name}")
                 abi, library = parts[-2:]
                 if abi not in found:
                     raise ValueError(f"Unexpected native ABI: {abi}")
