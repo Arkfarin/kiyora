@@ -21,13 +21,16 @@ final testQueue = api.Queue(
 );
 
 class QueueApi extends TestApi {
+  final moves = <api.QueueEdit>[];
+  api.Queue currentQueue = testQueue;
+
   @override
   Future<api.QueuePage> crateApiQueue({
     required String sessionId,
     required int offset,
     required int limit,
   }) async => api.QueuePage(
-    queue: testQueue,
+    queue: currentQueue,
     offset: offset,
     trackIds: ['first', 'second', 'third'].skip(offset).take(limit).toList(),
     details: [
@@ -40,6 +43,26 @@ class QueueApi extends TestApi {
     required String sessionId,
     required String trackId,
   }) async => null;
+
+  @override
+  Future<api.Queue> crateApiEditQueue({
+    required String sessionId,
+    required String queueId,
+    required BigInt revision,
+    required api.QueueEdit edit,
+  }) async {
+    expect(queueId, currentQueue.id);
+    expect(revision, currentQueue.revision);
+    moves.add(edit);
+    currentQueue = api.Queue(
+      id: currentQueue.id,
+      revision: revision + BigInt.one,
+      total: currentQueue.total,
+      shuffle: false,
+      repeat: api.Repeat.off,
+    );
+    return currentQueue;
+  }
 }
 
 class RecordingController extends BackendController {
@@ -73,8 +96,10 @@ class RecordingController extends BackendController {
 
 void main() {
   late RecordingController backend;
+  late QueueApi native;
   setUp(() {
-    RustLib.initMock(api: QueueApi());
+    native = QueueApi();
+    RustLib.initMock(api: native);
     backend = RecordingController()..session = TestApi.session;
     backend.queue.value = testQueue;
   });
@@ -473,7 +498,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 120));
       await gesture.up();
       await tester.pumpAndSettle();
-      expect(backend.moves, [api.QueueEdit.move(from: from, to: to)]);
+      expect(native.moves, [api.QueueEdit.move(from: from, to: to)]);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });
