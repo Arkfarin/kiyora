@@ -351,7 +351,8 @@ void main() {
         session: backend.session!,
         mode: vault.Mode.authRequired,
       );
-      final previousRevision = backend.libraryRevision.value;
+      final previousLibraryRevision = backend.libraryRevision.value;
+      final previousRevision = backend.favoriteRevision.value;
       await _open(tester);
       expect(find.text('Добавить в любимые'), findsOneWidget);
       final favoriteTile = tester.widget<ListTile>(
@@ -374,7 +375,8 @@ void main() {
       );
       await _tap(tester, 'Добавить в любимые');
       expect(native.favoriteWrites, [true]);
-      expect(backend.libraryRevision.value, greaterThan(previousRevision));
+      expect(backend.favoriteRevision.value, greaterThan(previousRevision));
+      expect(backend.libraryRevision.value, previousLibraryRevision);
       await _open(tester);
       expect(find.text('Убрать из любимых'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());

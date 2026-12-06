@@ -30,13 +30,16 @@ class BackendController extends ChangeNotifier {
   final currentTrack = ValueNotifier<content.TrackDetail?>(null);
   final syncRunning = ValueNotifier<bool>(false);
   final libraryRevision = ValueNotifier<int>(0);
+  /// Heart/membership changes only invalidate favorite-related surfaces.
+  /// A local favorite toggle must not request every home/library section again.
+  final favoriteRevision = ValueNotifier<int>(0);
   final jobRevision = ValueNotifier<int>(0);
   final commandResults = ValueNotifier<edits.Command?>(null);
   api.EventFeed? _feed;
   auth.Operation? _operation;
   int _epoch = 0;
   int _trackRequest = 0;
-  (String, int)? _favoriteKey;
+  (String, int, int)? _favoriteKey;
   final _favoriteLookups = <String, Future<bool>>{};
   int _authRequest = 0;
   bool _closing = false;
@@ -403,7 +406,7 @@ class BackendController extends ChangeNotifier {
   /// A single indexed membership lookup is reused by the player and menus.
   /// Reading a heart never materializes an entire favorites list.
   Future<bool> isFavorite(String trackId) {
-    final key = (sessionId, libraryRevision.value);
+    final key = (sessionId, libraryRevision.value, favoriteRevision.value);
     if (_favoriteKey != key) {
       _favoriteKey = key;
       _favoriteLookups.clear();
@@ -418,6 +421,7 @@ class BackendController extends ChangeNotifier {
         if (_closing ||
             session?.sessionId != key.$1 ||
             libraryRevision.value != key.$2 ||
+            favoriteRevision.value != key.$3 ||
             result.length != 1) {
           throw StateError('Favorite state changed while reading it');
         }

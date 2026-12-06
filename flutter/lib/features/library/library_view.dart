@@ -87,6 +87,7 @@ class _LibraryViewState extends State<LibraryView> {
     _mobileScroll.addListener(_prefetchOnScroll);
     _lastSession = b.session?.sessionId;
     b.libraryRevision.addListener(_refresh);
+    b.favoriteRevision.addListener(_refreshFavoriteCollection);
   }
 
   void _prefetchOnScroll() {
@@ -178,6 +179,7 @@ class _LibraryViewState extends State<LibraryView> {
     _mobileScroll.removeListener(_prefetchOnScroll);
     _mobileScroll.dispose();
     b.libraryRevision.removeListener(_refresh);
+    b.favoriteRevision.removeListener(_refreshFavoriteCollection);
     _page.dispose();
     _search.dispose();
     super.dispose();
@@ -190,6 +192,10 @@ class _LibraryViewState extends State<LibraryView> {
     final sameSession = session != null && session == _lastSession;
     _lastSession = session;
     return _page.reset(preserveItems: preserveItems && sameSession);
+  }
+
+  void _refreshFavoriteCollection() {
+    if (widget.location.destination == Destination.favorites) _refresh();
   }
 
   Future<List<Object>> _fetch(int offset, int limit) async {

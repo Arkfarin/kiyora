@@ -39,11 +39,13 @@ class _HomeViewState extends State<HomeView> {
     super.initState();
     _refresh();
     widget.backend.libraryRevision.addListener(_refresh);
+    widget.backend.favoriteRevision.addListener(_retryLiked);
   }
 
   @override
   void dispose() {
     widget.backend.libraryRevision.removeListener(_refresh);
+    widget.backend.favoriteRevision.removeListener(_retryLiked);
     super.dispose();
   }
 

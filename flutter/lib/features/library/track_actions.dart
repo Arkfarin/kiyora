@@ -92,7 +92,7 @@ Future<void> setTrackFavorite(
     b.commandResults.value = result;
     if (result.state == edits.CommandState.applied ||
         result.state == edits.CommandState.created) {
-      b.libraryRevision.value++;
+      b.favoriteRevision.value++;
     }
   });
 }

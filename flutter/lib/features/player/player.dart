@@ -791,7 +791,11 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
               ),
             ),
             ListenableBuilder(
-              listenable: Listenable.merge([b, b.libraryRevision]),
+              listenable: Listenable.merge([
+                b,
+                b.libraryRevision,
+                b.favoriteRevision,
+              ]),
               builder: (context, _) => FutureBuilder<bool>(
                 future: track == null || !b.hasLibrary
                     ? null
