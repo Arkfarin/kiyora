@@ -25,8 +25,15 @@ class HomeView extends StatefulWidget {
   State<HomeView> createState() => _HomeViewState();
 }
 
+enum _HomeTracksContext { library, favorites, listeningHistory }
+
 class _HomeViewState extends State<HomeView> {
-  late Future<_HomeData> _data;
+  late Future<List<api.Track>> _tracksFuture;
+  late Future<List<content.Playlist>> _playlistsFuture;
+  late Future<List<api.Track>> _recentFuture;
+  late Future<List<api.Track>> _likedFuture;
+  late Future<List<content.Album>> _albumsFuture;
+  late Future<List<content.Artist>> _artistsFuture;
   @override
   void initState() {
     super.initState();
@@ -43,346 +50,522 @@ class _HomeViewState extends State<HomeView> {
   void _refresh() {
     final b = widget.backend;
     final id = b.sessionId;
-    final future = () async {
-      final results = await Future.wait<Object>([
-        api.library_(sessionId: id, query: null, offset: 0, limit: 12),
-        content.playlists(sessionId: id, query: null, offset: 0, limit: 6),
-        content.recentlyPlayed(sessionId: id, limit: 12),
-        edits.favorites(sessionId: id, setName: 'liked', offset: 0, limit: 12),
-        content.albums(sessionId: id, query: '', offset: 0, limit: 12),
-        content.artists(sessionId: id, query: '', offset: 0, limit: 12),
-      ]);
-      return _HomeData(
-        results[0] as List<api.Track>,
-        results[1] as List<content.Playlist>,
-        results[2] as List<api.Track>,
-        (results[3] as edits.TrackPage).tracks,
-        results[4] as List<content.Album>,
-        results[5] as List<content.Artist>,
-      );
-    }();
+    // Each section owns its own request and error state. A slow Telegram
+    // projection (or one broken catalogue) cannot blank the whole home page.
+    final tracks = api.library_(
+      sessionId: id,
+      query: null,
+      offset: 0,
+      limit: 12,
+    );
+    final playlists = content.playlists(
+      sessionId: id,
+      query: null,
+      offset: 0,
+      limit: 6,
+    );
+    final recent = content.recentlyPlayed(sessionId: id, limit: 12);
+    final liked = edits
+        .favorites(sessionId: id, setName: 'liked', offset: 0, limit: 12)
+        .then((page) => page.tracks);
+    final albums = content.albums(
+      sessionId: id,
+      query: '',
+      offset: 0,
+      limit: 12,
+    );
+    final artists = content.artists(
+      sessionId: id,
+      query: '',
+      offset: 0,
+      limit: 12,
+    );
+    void update() {
+      _tracksFuture = tracks;
+      _playlistsFuture = playlists;
+      _recentFuture = recent;
+      _likedFuture = liked;
+      _albumsFuture = albums;
+      _artistsFuture = artists;
+    }
+
     if (mounted) {
-      setState(() {
-        _data = future;
-      });
+      setState(update);
     } else {
-      _data = future;
+      update();
     }
   }
 
-  @override
-  Widget build(BuildContext context) => FutureBuilder(
-    future: _data,
-    builder: (context, snapshot) {
-      if (snapshot.hasError)
-        return Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(userErrorMessage(snapshot.error)),
-                TextButton(
-                  onPressed: _refresh,
-                  child: const Text('Повторить загрузку'),
-                ),
-              ],
-            ),
+  void _retryTracks() => setState(() {
+    _tracksFuture = api.library_(
+      sessionId: widget.backend.sessionId,
+      query: null,
+      offset: 0,
+      limit: 12,
+    );
+  });
+  void _retryPlaylists() => setState(() {
+    _playlistsFuture = content.playlists(
+      sessionId: widget.backend.sessionId,
+      query: null,
+      offset: 0,
+      limit: 6,
+    );
+  });
+  void _retryRecent() => setState(() {
+    _recentFuture = content.recentlyPlayed(
+      sessionId: widget.backend.sessionId,
+      limit: 12,
+    );
+  });
+  void _retryLiked() => setState(() {
+    _likedFuture = edits
+        .favorites(
+          sessionId: widget.backend.sessionId,
+          setName: 'liked',
+          offset: 0,
+          limit: 12,
+        )
+        .then((page) => page.tracks);
+  });
+  void _retryAlbums() => setState(() {
+    _albumsFuture = content.albums(
+      sessionId: widget.backend.sessionId,
+      query: '',
+      offset: 0,
+      limit: 12,
+    );
+  });
+  void _retryArtists() => setState(() {
+    _artistsFuture = content.artists(
+      sessionId: widget.backend.sessionId,
+      query: '',
+      offset: 0,
+      limit: 12,
+    );
+  });
+
+  Widget _loadingSection(String title) => SliverToBoxAdapter(
+    child: Padding(
+      padding: EdgeInsets.fromLTRB(widget.mobile ? 16 : 24, 16, 16, 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(title, style: Theme.of(context).textTheme.titleLarge),
+          const SizedBox(height: 12),
+          const LinearProgressIndicator(minHeight: 2),
+        ],
+      ),
+    ),
+  );
+
+  Widget _failedSection(String title, Object? error, VoidCallback retry) =>
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.mobile ? 16 : 24,
+            vertical: 12,
           ),
-        );
-      final data = snapshot.data;
-      if (data == null) return const Center(child: CircularProgressIndicator());
-      final nav = widget.navigation;
-      final hour = DateTime.now().hour;
-      final greeting = hour < 6
-          ? 'Доброй ночи'
-          : hour < 12
-          ? 'Доброе утро'
-          : hour < 18
-          ? 'Добрый день'
-          : 'Добрый вечер';
-      final scroll = CustomScrollView(
-        key: const PageStorageKey('home'),
-        physics: widget.mobile ? const AlwaysScrollableScrollPhysics() : null,
-        slivers: [
-          SliverPadding(
-            padding: widget.mobile
-                ? const EdgeInsets.fromLTRB(16, 12, 16, 16)
-                : const EdgeInsets.fromLTRB(24, 24, 24, 16),
-            sliver: SliverToBoxAdapter(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (widget.mobile) ...[
-                    Text(
-                      greeting,
-                      style: Theme.of(context).textTheme.headlineMedium
-                          ?.copyWith(fontWeight: FontWeight.w800),
-                    ),
-                    const SizedBox(height: 16),
-                    LayoutBuilder(
-                      builder: (context, constraints) {
-                        final width = constraints.maxWidth < 280
-                            ? constraints.maxWidth
-                            : (constraints.maxWidth - 8) / 2;
-                        return Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            _QuickLink(
-                              width: width,
-                              title: 'Любимое',
-                              icon: Icons.favorite,
-                              onTap: () => nav.go(
-                                const MusicLocation(Destination.favorites),
-                              ),
-                            ),
-                            _QuickLink(
-                              width: width,
-                              title: 'Добавить музыку',
-                              icon: Icons.add,
-                              onTap: () => nav.go(
-                                const MusicLocation(Destination.imports),
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    ),
-                    if (data.playlists.isNotEmpty) ...[
-                      const SizedBox(height: 20),
-                      Text(
-                        'Ваши плейлисты',
-                        style: Theme.of(context).textTheme.titleLarge
-                            ?.copyWith(fontWeight: FontWeight.w800),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                  ] else ...[
-                    Wrap(
-                      spacing: 8,
-                      children: [
-                        const Chip(label: Text('Музыка')),
-                        ActionChip(
-                          label: const Text('Любимые композиции'),
-                          onPressed: () => nav.go(
-                            const MusicLocation(Destination.favorites),
-                          ),
-                        ),
-                        ActionChip(
-                          label: const Text('Добавить музыку'),
-                          onPressed: () =>
-                              nav.go(const MusicLocation(Destination.imports)),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 24),
-                    Text(
-                      greeting,
-                      style: Theme.of(context).textTheme.headlineMedium
-                          ?.copyWith(fontWeight: FontWeight.w800),
-                    ),
-                    const SizedBox(height: 20),
-                  ],
+          child: Row(
+            children: [
+              Expanded(child: Text('$title: ${userErrorMessage(error)}')),
+              TextButton(onPressed: retry, child: const Text('Повторить')),
+            ],
+          ),
+        ),
+      );
+
+  Widget _section<T>({
+    required String title,
+    required Future<List<T>> future,
+    required Widget Function(List<T>) buildSection,
+    required VoidCallback retry,
+  }) => FutureBuilder<List<T>>(
+    future: future,
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        return _failedSection(title, snapshot.error, retry);
+      }
+      final items = snapshot.data;
+      if (items == null) return _loadingSection(title);
+      if (items.isEmpty)
+        return const SliverToBoxAdapter(child: SizedBox.shrink());
+      return buildSection(items);
+    },
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final nav = widget.navigation;
+    final hour = DateTime.now().hour;
+    final greeting = hour < 6
+        ? 'Доброй ночи'
+        : hour < 12
+        ? 'Доброе утро'
+        : hour < 18
+        ? 'Добрый день'
+        : 'Добрый вечер';
+    final scroll = CustomScrollView(
+      key: const PageStorageKey('home'),
+      physics: widget.mobile ? const AlwaysScrollableScrollPhysics() : null,
+      slivers: [
+        SliverPadding(
+          padding: widget.mobile
+              ? const EdgeInsets.fromLTRB(16, 12, 16, 16)
+              : const EdgeInsets.fromLTRB(24, 24, 24, 16),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (widget.mobile) ...[
+                  Text(
+                    greeting,
+                    style: Theme.of(context).textTheme.headlineMedium
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 16),
                   LayoutBuilder(
                     builder: (context, constraints) {
-                      final columns =
-                          widget.mobile && constraints.maxWidth < 280
-                          ? 1
-                          : constraints.maxWidth > 750
-                          ? 3
-                          : 2;
-                      final width =
-                          (constraints.maxWidth - 8 * (columns - 1)) / columns;
+                      final width = constraints.maxWidth < 280
+                          ? constraints.maxWidth
+                          : (constraints.maxWidth - 8) / 2;
                       return Wrap(
                         spacing: 8,
                         runSpacing: 8,
                         children: [
-                          for (final playlist in data.playlists)
-                            SizedBox(
-                              width: width,
-                              height: 64,
-                              child: Material(
-                                color: Theme.of(context)
-                                    .colorScheme
-                                    .surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(
-                                  widget.mobile ? 12 : 4,
-                                ),
-                                clipBehavior: Clip.antiAlias,
-                                child: InkWell(
-                                  onTap: () => nav.go(
-                                    MusicLocation(
-                                      Destination.playlist,
-                                      id: playlist.id,
-                                      title: playlist.title,
-                                    ),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      SizedBox.square(
-                                        dimension: widget.mobile ? 48 : 64,
-                                        child: const Icon(
-                                          Icons.playlist_play,
-                                          size: 28,
-                                        ),
-                                      ),
-                                      Expanded(
-                                        child: Padding(
-                                          padding: const EdgeInsets.only(
-                                            right: 8,
-                                          ),
-                                          child: Text(
-                                            playlist.title,
-                                            maxLines: 2,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                              fontWeight: FontWeight.bold,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
+                          _QuickLink(
+                            width: width,
+                            title: 'Любимое',
+                            icon: Icons.favorite,
+                            onTap: () => nav.go(
+                              const MusicLocation(Destination.favorites),
                             ),
+                          ),
+                          _QuickLink(
+                            width: width,
+                            title: 'Добавить музыку',
+                            icon: Icons.add,
+                            onTap: () => nav.go(
+                              const MusicLocation(Destination.imports),
+                            ),
+                          ),
                         ],
                       );
                     },
                   ),
-                ],
-              ),
-            ),
-          ),
-          if (data.recent.isNotEmpty)
-            _tracks('Недавно прослушанное', data.recent),
-          if (data.liked.isNotEmpty)
-            _tracks(
-              'Любимые композиции',
-              data.liked,
-              open: () => nav.go(const MusicLocation(Destination.favorites)),
-            ),
-          if (data.tracks.isNotEmpty)
-            _tracks(
-              'В вашей медиатеке',
-              data.tracks,
-              open:
-                  widget.onOpenLibraryTracks ??
-                  () => nav.go(const MusicLocation(Destination.library)),
-            ),
-          if (data.albums.isNotEmpty)
-            _collection(
-              'Альбомы',
-              data.albums
-                  .map(
-                    (album) => _CatalogCard(
-                      title: album.title,
-                      subtitle: album.artist,
-                      icon: Icons.album_outlined,
-                      mobile: widget.mobile,
-                      onTap: () => nav.go(
-                        MusicLocation(
-                          Destination.album,
-                          title: album.title,
-                          artist: album.artist,
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          if (data.artists.isNotEmpty)
-            _collection(
-              'Исполнители',
-              data.artists
-                  .map(
-                    (artist) => _CatalogCard(
-                      title: artist.name,
-                      subtitle: 'Исполнитель',
-                      icon: Icons.person_outline,
-                      mobile: widget.mobile,
-                      round: true,
-                      onTap: () => nav.go(
-                        MusicLocation(
-                          Destination.artist,
-                          title: artist.name,
-                          artist: artist.name,
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          if (data.tracks.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+                ] else ...[
+                  Wrap(
+                    spacing: 8,
                     children: [
-                      const Text(
-                        'Начните со своей любимой музыки',
-                        style: TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        textAlign: TextAlign.center,
+                      const Chip(label: Text('Музыка')),
+                      ActionChip(
+                        label: const Text('Любимые композиции'),
+                        onPressed: () =>
+                            nav.go(const MusicLocation(Destination.favorites)),
                       ),
-                      const SizedBox(height: 12),
-                      const Text(
-                        'Добавьте файлы — KIYORA сохранит их в вашей библиотеке Telegram.',
-                        textAlign: TextAlign.center,
-                      ),
-                      const SizedBox(height: 24),
-                      FilledButton.icon(
+                      ActionChip(
+                        label: const Text('Добавить музыку'),
                         onPressed: () =>
                             nav.go(const MusicLocation(Destination.imports)),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Добавить музыку'),
                       ),
                     ],
                   ),
-                ),
-              ),
-            ),
-          const SliverToBoxAdapter(child: SizedBox(height: 24)),
-        ],
-      );
-      return widget.mobile
-          ? RefreshIndicator(
-              onRefresh: () async {
-                _refresh();
-                try {
-                  await _data;
-                } catch (_) {
-                  // FutureBuilder presents a retry action for this failure.
-                }
-              },
-              child: scroll,
-            )
-          : scroll;
-    },
-  );
-  Widget _tracks(String title, List<api.Track> tracks, {VoidCallback? open}) =>
-      _collection(title, [
-        for (var i = 0; i < tracks.length; i++)
-          _TrackCard(
-            backend: widget.backend,
-            track: tracks[i],
-            mobile: widget.mobile,
-            onTap: () =>
-                widget.backend.play(tracks.map((t) => t.id).toList(), i),
-            onMenu: () => showTrackActions(
-              context,
-              widget.backend,
-              widget.navigation,
-              tracks[i],
+                  const SizedBox(height: 24),
+                  Text(
+                    greeting,
+                    style: Theme.of(context).textTheme.headlineMedium
+                        ?.copyWith(fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(height: 20),
+                ],
+                _playlistTiles(nav),
+              ],
             ),
           ),
-      ], open: open);
+        ),
+        _section<api.Track>(
+          title: 'Недавно прослушанное',
+          future: _recentFuture,
+          retry: _retryRecent,
+          buildSection: (items) => _tracks(
+            'Недавно прослушанное',
+            items,
+            playbackContext: _HomeTracksContext.listeningHistory,
+          ),
+        ),
+        _section<api.Track>(
+          title: 'Любимые композиции',
+          future: _likedFuture,
+          retry: _retryLiked,
+          buildSection: (items) => _tracks(
+            'Любимые композиции',
+            items,
+            playbackContext: _HomeTracksContext.favorites,
+            open: () => nav.go(const MusicLocation(Destination.favorites)),
+          ),
+        ),
+        FutureBuilder<List<api.Track>>(
+          future: _tracksFuture,
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return _failedSection(
+                'Моя медиатека',
+                snapshot.error,
+                _retryTracks,
+              );
+            }
+            final tracks = snapshot.data;
+            if (tracks == null) return _loadingSection('Моя медиатека');
+            if (tracks.isEmpty) return _emptyLibrary(nav);
+            return _tracks(
+              'В вашей медиатеке',
+              tracks,
+              open:
+                  widget.onOpenLibraryTracks ??
+                  () => nav.go(const MusicLocation(Destination.library)),
+            );
+          },
+        ),
+        _section<content.Album>(
+          title: 'Альбомы',
+          future: _albumsFuture,
+          retry: _retryAlbums,
+          buildSection: (albums) => _collection(
+            'Альбомы',
+            albums
+                .map(
+                  (album) => _CatalogCard(
+                    title: album.title,
+                    subtitle: album.artist,
+                    icon: Icons.album_outlined,
+                    mobile: widget.mobile,
+                    onTap: () => nav.go(
+                      MusicLocation(
+                        Destination.album,
+                        title: album.title,
+                        artist: album.artist,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+        ),
+        _section<content.Artist>(
+          title: 'Исполнители',
+          future: _artistsFuture,
+          retry: _retryArtists,
+          buildSection: (artists) => _collection(
+            'Исполнители',
+            artists
+                .map(
+                  (artist) => _CatalogCard(
+                    title: artist.name,
+                    subtitle: 'Исполнитель',
+                    icon: Icons.person_outline,
+                    mobile: widget.mobile,
+                    round: true,
+                    onTap: () => nav.go(
+                      MusicLocation(
+                        Destination.artist,
+                        title: artist.name,
+                        artist: artist.name,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(),
+          ),
+        ),
+        const SliverToBoxAdapter(child: SizedBox(height: 24)),
+      ],
+    );
+    return widget.mobile
+        ? RefreshIndicator(
+            onRefresh: () async {
+              // The independent sections continue loading after the gesture.
+              _refresh();
+            },
+            child: scroll,
+          )
+        : scroll;
+  }
+
+  Widget _playlistTiles(MusicNavigation nav) =>
+      FutureBuilder<List<content.Playlist>>(
+        future: _playlistsFuture,
+        builder: (context, snapshot) {
+          if (snapshot.hasError) {
+            return Row(
+              children: [
+                Expanded(child: Text(userErrorMessage(snapshot.error))),
+                TextButton(
+                  onPressed: _retryPlaylists,
+                  child: const Text('Повторить'),
+                ),
+              ],
+            );
+          }
+          final playlists = snapshot.data;
+          if (playlists == null) {
+            return const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: LinearProgressIndicator(minHeight: 2),
+            );
+          }
+          if (playlists.isEmpty) return const SizedBox.shrink();
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (widget.mobile) ...[
+                const SizedBox(height: 20),
+                Text(
+                  'Ваши плейлисты',
+                  style: Theme.of(context).textTheme.titleLarge
+                      ?.copyWith(fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 12),
+              ],
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final columns = widget.mobile && constraints.maxWidth < 280
+                      ? 1
+                      : constraints.maxWidth > 750
+                      ? 3
+                      : 2;
+                  final width =
+                      (constraints.maxWidth - 8 * (columns - 1)) / columns;
+                  return Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final playlist in playlists)
+                        SizedBox(
+                          width: width,
+                          height: 64,
+                          child: Material(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(
+                              widget.mobile ? 12 : 4,
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: InkWell(
+                              onTap: () => nav.go(
+                                MusicLocation(
+                                  Destination.playlist,
+                                  id: playlist.id,
+                                  title: playlist.title,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  SizedBox.square(
+                                    dimension: widget.mobile ? 48 : 64,
+                                    child: const Icon(
+                                      Icons.playlist_play,
+                                      size: 28,
+                                    ),
+                                  ),
+                                  Expanded(
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(right: 8),
+                                      child: Text(
+                                        playlist.title,
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ],
+          );
+        },
+      );
+
+  Widget _emptyLibrary(MusicNavigation nav) => SliverToBoxAdapter(
+    child: Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Начните со своей любимой музыки',
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Добавьте файлы — KIYORA сохранит их в вашей библиотеке Telegram.',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 24),
+            FilledButton.icon(
+              onPressed: () => nav.go(const MusicLocation(Destination.imports)),
+              icon: const Icon(Icons.add),
+              label: const Text('Добавить музыку'),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+  Future<void> _playFromContext(
+    _HomeTracksContext collection,
+    api.Track selected,
+  ) {
+    final b = widget.backend;
+    return b.playContext(
+      (session) => switch (collection) {
+        _HomeTracksContext.library => content.playLibraryContext(
+          sessionId: session,
+          downloadedOnly: false,
+          sort: api.TrackSort.existing,
+          selectedTrackId: selected.id,
+        ),
+        _HomeTracksContext.favorites => content.playFavoritesContext(
+          sessionId: session,
+          setName: 'liked',
+          selectedTrackId: selected.id,
+        ),
+        _HomeTracksContext.listeningHistory =>
+          content.playListeningHistoryContext(
+            sessionId: session,
+            selectedTrackId: selected.id,
+          ),
+      },
+    );
+  }
+
+  Widget _tracks(
+    String title,
+    List<api.Track> tracks, {
+    VoidCallback? open,
+    _HomeTracksContext playbackContext = _HomeTracksContext.library,
+  }) => _collection(title, [
+    for (final track in tracks)
+      _TrackCard(
+        backend: widget.backend,
+        track: track,
+        mobile: widget.mobile,
+        onTap: () => _playFromContext(playbackContext, track),
+        onMenu: () =>
+            showTrackActions(context, widget.backend, widget.navigation, track),
+      ),
+  ], open: open);
   Widget _collection(String title, List<Widget> cards, {VoidCallback? open}) =>
       SliverToBoxAdapter(
         child: Padding(
@@ -476,21 +659,6 @@ class _QuickLink extends StatelessWidget {
       ),
     );
   }
-}
-
-class _HomeData {
-  _HomeData(
-    this.tracks,
-    this.playlists,
-    this.recent,
-    this.liked,
-    this.albums,
-    this.artists,
-  );
-  final List<api.Track> tracks, recent, liked;
-  final List<content.Playlist> playlists;
-  final List<content.Album> albums;
-  final List<content.Artist> artists;
 }
 
 class _TrackCard extends StatefulWidget {

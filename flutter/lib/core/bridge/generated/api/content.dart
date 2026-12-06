@@ -72,6 +72,14 @@ Future<Queue> playFavoritesContext({
   selectedTrackId: selectedTrackId,
 );
 
+Future<Queue> playListeningHistoryContext({
+  required String sessionId,
+  String? selectedTrackId,
+}) => RustLib.instance.api.crateApiContentPlayListeningHistoryContext(
+  sessionId: sessionId,
+  selectedTrackId: selectedTrackId,
+);
+
 /// Device-local, real completed listens; no generated recommendations.
 Future<List<Track>> recentlyPlayed({
   required String sessionId,

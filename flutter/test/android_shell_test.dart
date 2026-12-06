@@ -206,9 +206,10 @@ void main() {
     expect(find.byTooltip('Действия с композицией'), findsOneWidget);
     await tester.tap(title);
     await tester.pumpAndSettle();
-    expect(native.plays.length, 1);
-    expect(native.plays.single.$1, ['track-one']);
-    expect(native.plays.single.$2, 0);
+    expect(native.plays, isEmpty);
+    expect(native.contextPlays, [
+      (null, false, api.TrackSort.existing, 'track-one'),
+    ]);
     await tester.tap(_tab('Поиск'));
     await tester.pumpAndSettle();
     await tester.enterText(
@@ -218,8 +219,9 @@ void main() {
     await tester.pumpAndSettle(const Duration(milliseconds: 250));
     await tester.tap(title);
     await tester.pumpAndSettle();
-    expect(native.plays.length, 1);
+    expect(native.plays, isEmpty);
     expect(native.contextPlays, [
+      (null, false, api.TrackSort.existing, 'track-one'),
       ('Track', false, api.TrackSort.existing, 'track-one'),
     ]);
     expect(tester.takeException(), isNull);

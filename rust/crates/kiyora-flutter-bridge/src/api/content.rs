@@ -108,6 +108,22 @@ pub async fn play_favorites_context(
         .into())
 }
 
+pub async fn play_listening_history_context(
+    session_id: String,
+    selected_track_id: Option<String>,
+) -> Result<super::Queue, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .queue_listening_history(
+            id(&session_id)?,
+            selected_track_id.as_deref().map(id).transpose()?,
+            true,
+        )
+        .await?
+        .into())
+}
+
 /// Device-local, real completed listens; no generated recommendations.
 pub async fn recently_played(
     session_id: String,
@@ -117,12 +133,23 @@ pub async fn recently_played(
     let runtime = runtime().await?;
     let reader = runtime.backend.local_reader(id(&session_id)?).await?;
     let history = reader.listening_history().await.map_err(ApiError::from)?;
+    // Fetch rows in indexed batches so a home section never issues one
+    // SQLite/FRB roundtrip per listening-history entry. Ignore tracks removed
+    // from the library and preserve recency among the surviving entries.
     let mut tracks = Vec::new();
-    for entry in history {
-        if let Some(track) = reader.track(entry.track_id).await.map_err(ApiError::from)? {
+    let ids = history
+        .into_iter()
+        .map(|entry| entry.track_id)
+        .collect::<Vec<_>>();
+    for window in ids.chunks(64) {
+        let details = reader
+            .tracks_by_ids(window.to_vec())
+            .await
+            .map_err(ApiError::from)?;
+        for track in details.into_iter().flatten() {
             tracks.push(track.into());
             if tracks.len() >= limit as usize {
-                break;
+                return Ok(tracks);
             }
         }
     }
