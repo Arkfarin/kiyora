@@ -10,14 +10,18 @@ and control density with original KIYORA identity and blue accent.
 | [Before Linux](images/before-linux-local.png) | Local earlier KIYORA screenshot, 1280×580 physical pixels | Historic actual local screenshot; not comparable pixel-for-pixel to the new 1280×720 fixture |
 | [After Linux 900×620](images/after-linux-900x620.png) | Rebuilt Flutter widget harness, Linux target, mocked library | Compact navigation; player retained |
 | [After Linux 1440×900](images/after-linux-1440x900.png) | Rebuilt Flutter widget harness, Linux target, mocked library | Full sidebar, content shelves, player |
+| [After Linux native onboarding](images/after-linux-native-onboarding.png) | **Actual Linux release app**, GTK/X11-on-Wayland window at 1280×720, isolated empty data directory | Real launch, OLED canvas, profile creation and native rendering |
 | [After Android 393×873](images/after-android-home-393x873.png) | Flutter Android target, DPR 2, mocked library | Home with mini-player and navigation |
 | [After Android library 360×800](images/after-android-library-360x800.png) | Flutter Android target, DPR 2, mocked library | Scrolling filters, compact actions and rows |
 | [After Android player 393×873](images/after-android-player-393x873.png) | Flutter Android target, DPR 2, mocked library | Phone fullscreen player |
 | [After Android portrait tablet](images/after-android-tablet-800x1280.png) | Flutter Android target, DPR 2, mocked library | Stacked player composition |
+| [After Android native authorization](images/after-android-native-onboarding-redacted.png) | **Actual emulator app** x86_64, 1080×2400 physical px, light system theme | Authentication UI and system bars; temporary Telegram login QR fully redacted |
 
-The after images are **test fixtures**, not captured from a production Spotify
-binary or a logged-in physical Android device. Album covers shown are
-placeholders supplied by the test fixture and do not prove live artwork parity.
+The home/library/player after images are **test fixtures**, not captured from
+a production Spotify binary or a logged-in physical Android device. The two
+explicitly labeled native onboarding images are real captures. Album covers
+shown in fixture images are placeholders supplied by the test fixture and do
+not prove live artwork parity.
 Likewise, a standalone widget test does not prove GTK window placement, actual
 MediaSession audio or input-method behavior.
 
