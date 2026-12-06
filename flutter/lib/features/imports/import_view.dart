@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
 import '../../core/notifications/user_error.dart';
 import '../../core/state/backend_controller.dart';
@@ -127,11 +128,16 @@ class _ImportViewState extends State<ImportView> {
         for (final draft in drafts)
           draft.id: draft.fields['title'] ?? draft.filename,
       };
+      final inset =
+          MediaQuery.sizeOf(context).width < KiyoraMetrics.mobileBreakpoint
+          ? KiyoraMetrics.space16
+          : KiyoraMetrics.space24;
       return CustomScrollView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
         slivers: [
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.all(24),
+              padding: EdgeInsets.all(inset),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -140,11 +146,11 @@ class _ImportViewState extends State<ImportView> {
                     style: Theme.of(context).textTheme.headlineMedium
                         ?.copyWith(fontWeight: FontWeight.w800),
                   ),
-                  const SizedBox(height: 12),
+                  const SizedBox(height: KiyoraMetrics.space12),
                   const Text(
                     'Выберите файлы. Загрузка продолжится, пока приложение открыто; состояние операций сохраняет KIYORA.',
                   ),
-                  const SizedBox(height: 16),
+                  const SizedBox(height: KiyoraMetrics.space16),
                   if (b.error != null) Text(userErrorMessage(b.error)),
                   if (!canWriteSharedLibrary(b))
                     const Padding(
@@ -161,8 +167,8 @@ class _ImportViewState extends State<ImportView> {
                     ),
                   ],
                   Wrap(
-                    spacing: 12,
-                    runSpacing: 8,
+                    spacing: KiyoraMetrics.space12,
+                    runSpacing: KiyoraMetrics.space8,
                     children: [
                       TextButton.icon(
                         onPressed: b.busy ? null : _selection.restore,
@@ -181,7 +187,7 @@ class _ImportViewState extends State<ImportView> {
                     ],
                   ),
                   if (b.busy) const LinearProgressIndicator(),
-                  const SizedBox(height: 24),
+                  const SizedBox(height: KiyoraMetrics.space24),
                   FilledButton.icon(
                     onPressed:
                         _selecting ||
@@ -195,12 +201,12 @@ class _ImportViewState extends State<ImportView> {
                   ),
                   if (_selecting) const LinearProgressIndicator(),
                   if (files.isNotEmpty) ...[
-                    const SizedBox(height: 20),
+                    const SizedBox(height: KiyoraMetrics.space20),
                     Text('Выбрано файлов: ${files.length}'),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: KiyoraMetrics.space12),
                     Wrap(
-                      spacing: 12,
-                      runSpacing: 8,
+                      spacing: KiyoraMetrics.space12,
+                      runSpacing: KiyoraMetrics.space8,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         FilledButton(
@@ -231,6 +237,8 @@ class _ImportViewState extends State<ImportView> {
             itemBuilder: (context, index) {
               final file = files[index];
               return ListTile(
+                leading: const Icon(Icons.audio_file_outlined),
+                contentPadding: EdgeInsets.symmetric(horizontal: inset),
                 title: Text(
                   file.path.split('/').last,
                   maxLines: 2,
@@ -252,11 +260,21 @@ class _ImportViewState extends State<ImportView> {
             },
           ),
           if (drafts.isNotEmpty)
-            const SliverToBoxAdapter(
+            SliverToBoxAdapter(
               child: Padding(
-                padding: EdgeInsets.all(24),
-                child: Text(
-                  'Подготовленные файлы · черновики сохраняются на этом устройстве',
+                padding: EdgeInsets.all(inset),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Подготовленные файлы',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                    Text(
+                      'Черновики сохраняются на этом устройстве',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
                 ),
               ),
             ),
@@ -273,7 +291,7 @@ class _ImportViewState extends State<ImportView> {
           ),
           SliverToBoxAdapter(
             child: Padding(
-              padding: const EdgeInsets.all(24),
+              padding: EdgeInsets.all(inset),
               child: Text(
                 'Загрузки и операции',
                 style: Theme.of(context).textTheme.titleLarge,
@@ -298,7 +316,7 @@ class _ImportViewState extends State<ImportView> {
               if (items.isEmpty)
                 return const SliverToBoxAdapter(
                   child: Padding(
-                    padding: EdgeInsets.all(24),
+                    padding: EdgeInsets.all(KiyoraMetrics.space24),
                     child: Text('Здесь появится прогресс импорта'),
                   ),
                 );
@@ -325,6 +343,10 @@ class _ImportViewState extends State<ImportView> {
           };
     return ExpansionTile(
       key: PageStorageKey('import-job:${job.id}'),
+      tilePadding: const EdgeInsets.symmetric(
+        horizontal: KiyoraMetrics.space16,
+      ),
+      childrenPadding: const EdgeInsets.only(bottom: KiyoraMetrics.space8),
       title: Text(state),
       subtitle: Text('${job.completed} из ${job.total}'),
       children: [
@@ -367,8 +389,8 @@ class _ImportViewState extends State<ImportView> {
         ),
         Wrap(
           alignment: WrapAlignment.end,
-          spacing: 12,
-          runSpacing: 8,
+          spacing: KiyoraMetrics.space12,
+          runSpacing: KiyoraMetrics.space8,
           children: [
             if (job.state == jobs.JobState.running)
               TextButton(

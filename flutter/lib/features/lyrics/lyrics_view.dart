@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
+import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api.dart' as api;
@@ -164,8 +165,8 @@ class _LyricsViewState extends State<LyricsView> {
         _scroll.scrollTo(
           index: _active,
           alignment: .3,
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOut,
+          duration: KiyoraMetrics.transition,
+          curve: KiyoraMetrics.motionCurve,
         );
       }
     });
@@ -177,13 +178,19 @@ class _LyricsViewState extends State<LyricsView> {
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.all(20),
+          padding: const EdgeInsets.symmetric(
+            horizontal: KiyoraMetrics.space16,
+            vertical: KiyoraMetrics.space8,
+          ),
           child: Row(
             children: [
               Expanded(
-                child: Text(
-                  'Текст песни',
-                  style: Theme.of(context).textTheme.titleLarge,
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    'Текст песни',
+                    style: Theme.of(context).textTheme.titleLarge,
+                  ),
                 ),
               ),
               if (!_follow && _active >= 0)
@@ -215,7 +222,7 @@ class _LyricsViewState extends State<LyricsView> {
               : lines.isEmpty
               ? Center(
                   child: Padding(
-                    padding: const EdgeInsets.all(24),
+                    padding: const EdgeInsets.all(KiyoraMetrics.space24),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -232,13 +239,13 @@ class _LyricsViewState extends State<LyricsView> {
                         if (!_loading &&
                             _track != null &&
                             !_readingEmbedded) ...[
-                          const SizedBox(height: 16),
+                          const SizedBox(height: KiyoraMetrics.space16),
                           OutlinedButton.icon(
                             onPressed: () => _load(readEmbedded: true),
                             icon: const Icon(Icons.audio_file_outlined),
                             label: const Text('Проверить текст в аудиофайле'),
                           ),
-                          const SizedBox(height: 8),
+                          const SizedBox(height: KiyoraMetrics.space8),
                           Text(
                             'При необходимости загрузим аудиофайл из Telegram.',
                             textAlign: TextAlign.center,
@@ -258,7 +265,12 @@ class _LyricsViewState extends State<LyricsView> {
                   },
                   child: ScrollablePositionedList.builder(
                     itemScrollController: _scroll,
-                    padding: const EdgeInsets.fromLTRB(24, 12, 24, 100),
+                    padding: const EdgeInsets.fromLTRB(
+                      KiyoraMetrics.space16,
+                      KiyoraMetrics.space12,
+                      KiyoraMetrics.space16,
+                      KiyoraMetrics.space48,
+                    ),
                     itemCount: lines.length,
                     itemBuilder: (context, i) => Semantics(
                       selected: i == _active,
@@ -273,24 +285,33 @@ class _LyricsViewState extends State<LyricsView> {
                                   ),
                                 );
                               },
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 12),
-                          child: AnimatedDefaultTextStyle(
-                            duration: MediaQuery.disableAnimationsOf(context)
-                                ? Duration.zero
-                                : const Duration(milliseconds: 160),
-                            style: Theme.of(context).textTheme.headlineSmall!
-                                .copyWith(
-                                  fontWeight: FontWeight.w800,
-                                  height: 1.4,
-                                  color:
-                                      i == _active || lines[i].startMs == null
-                                      ? Theme.of(context).colorScheme.onSurface
-                                      : Theme.of(context)
-                                            .colorScheme
-                                            .onSurfaceVariant,
-                                ),
-                            child: Text(lines[i].text),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minHeight: KiyoraMetrics.interactiveTarget,
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              vertical: KiyoraMetrics.space12,
+                            ),
+                            child: AnimatedDefaultTextStyle(
+                              duration: MediaQuery.disableAnimationsOf(context)
+                                  ? Duration.zero
+                                  : KiyoraMetrics.fast,
+                              style: Theme.of(context).textTheme.titleLarge!
+                                  .copyWith(
+                                    fontWeight: FontWeight.w700,
+                                    height: 1.4,
+                                    color:
+                                        i == _active || lines[i].startMs == null
+                                        ? Theme.of(context)
+                                              .colorScheme
+                                              .onSurface
+                                        : Theme.of(context)
+                                              .colorScheme
+                                              .onSurfaceVariant,
+                                  ),
+                              child: Text(lines[i].text),
+                            ),
                           ),
                         ),
                       ),

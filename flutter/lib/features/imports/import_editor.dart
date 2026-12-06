@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/theme/kiyora_theme.dart';
 import '../library/track_actions.dart';
 import 'import_draft.dart';
 import 'import_selection.dart';
@@ -93,12 +94,20 @@ class ImportEditor extends StatelessWidget {
             ? 'Результат отправки пока не подтверждён'
             : 'Черновик · ${draft.filename}',
       ),
-      childrenPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+      tilePadding: const EdgeInsets.symmetric(
+        horizontal: KiyoraMetrics.space16,
+      ),
+      childrenPadding: const EdgeInsets.fromLTRB(
+        KiyoraMetrics.space16,
+        0,
+        KiyoraMetrics.space16,
+        KiyoraMetrics.space16,
+      ),
       expandedCrossAxisAlignment: CrossAxisAlignment.start,
       children: [
         if (draft.locked && !draft.applied)
           const Padding(
-            padding: EdgeInsets.only(bottom: 12),
+            padding: EdgeInsets.only(bottom: KiyoraMetrics.space12),
             child: Text(
               'Редактирование заблокировано после начала отправки. Повтор использует сохранённые данные. Отмена ожидания не отменяет уже принятый импорт.',
             ),
@@ -115,15 +124,17 @@ class ImportEditor extends StatelessWidget {
           for (final warning in preview.warnings) Text(warning),
         ],
         if (draft.fields.isNotEmpty) ...[
-          const SizedBox(height: 16),
+          const SizedBox(height: KiyoraMetrics.space16),
+          Text('Метаданные', style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: KiyoraMetrics.space12),
           LayoutBuilder(
             builder: (context, constraints) {
               final width = constraints.maxWidth >= 600
                   ? (constraints.maxWidth - 16) / 2
                   : constraints.maxWidth;
               return Wrap(
-                spacing: 16,
-                runSpacing: 16,
+                spacing: KiyoraMetrics.space16,
+                runSpacing: KiyoraMetrics.space16,
                 children: [
                   for (final field in const {
                     'title': 'Название',
@@ -153,7 +164,7 @@ class ImportEditor extends StatelessWidget {
               );
             },
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: KiyoraMetrics.space20),
           Text('Обложка', style: Theme.of(context).textTheme.titleMedium),
           if (cover != null)
             Padding(
@@ -172,8 +183,8 @@ class ImportEditor extends StatelessWidget {
           else
             Text(draft.clearArtwork ? 'Обложка будет удалена' : 'Нет обложки'),
           Wrap(
-            spacing: 8,
-            runSpacing: 8,
+            spacing: KiyoraMetrics.space8,
+            runSpacing: KiyoraMetrics.space8,
             children: [
               TextButton(
                 onPressed: editable ? _artwork : null,
@@ -199,9 +210,9 @@ class ImportEditor extends StatelessWidget {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          const SizedBox(height: KiyoraMetrics.space16),
           Text('Текст песни', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           DropdownButtonFormField<String>(
             isExpanded: true,
             key: ValueKey(
@@ -228,7 +239,7 @@ class ImportEditor extends StatelessWidget {
                   })
                 : null,
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           if (!draft.replaceLyrics && !draft.clearLyrics)
             Text(
               preview?.lyrics == null
@@ -240,11 +251,16 @@ class ImportEditor extends StatelessWidget {
               preview?.lyrics != null)
             Container(
               width: double.infinity,
-              margin: const EdgeInsets.only(top: 8, bottom: 8),
-              padding: const EdgeInsets.all(16),
+              margin: const EdgeInsets.only(
+                top: 8,
+                bottom: KiyoraMetrics.space8,
+              ),
+              padding: const EdgeInsets.all(KiyoraMetrics.space16),
               decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(8),
+                color: KiyoraColors.of(context).raised,
+                borderRadius: BorderRadius.circular(
+                  KiyoraMetrics.controlRadius,
+                ),
               ),
               child: Text(
                 preview!.lyrics!.lines
@@ -252,7 +268,8 @@ class ImportEditor extends StatelessWidget {
                     .take(6)
                     .map((line) => line.text)
                     .join('\n'),
-                style: const TextStyle(height: 1.5),
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(height: 1.5),
                 maxLines: 6,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -263,7 +280,7 @@ class ImportEditor extends StatelessWidget {
             label: const Text('Загрузить LRC / SRT / VTT / TXT'),
           ),
           if (draft.replaceLyrics && !draft.clearLyrics) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: KiyoraMetrics.space12),
             DropdownButtonFormField<String>(
               isExpanded: true,
               key: ValueKey('lyrics-format-${draft.id}-${draft.lyricsFormat}'),
@@ -280,11 +297,11 @@ class ImportEditor extends StatelessWidget {
                   ? (value) => change((d) => d.lyricsFormat = value!)
                   : null,
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: KiyoraMetrics.space16),
             // Importing a file must replace a mounted form's old text too.
             _LyricsInput(selection: selection, draft: draft),
           ],
-          const SizedBox(height: 20),
+          const SizedBox(height: KiyoraMetrics.space20),
           SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Записать теги в загружаемую копию'),
@@ -298,16 +315,16 @@ class ImportEditor extends StatelessWidget {
           ),
         ],
         if (draft.review != null) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           Text(
             'Найдены дубликаты: ${draft.review!.duplicateTrackIds.length}; похожие треки: ${draft.review!.possibleDuplicateTrackIds.length}.',
           ),
           const Text('Добавить отдельную копию с подготовленными изменениями?'),
         ],
-        const SizedBox(height: 16),
+        const SizedBox(height: KiyoraMetrics.space16),
         Wrap(
-          spacing: 12,
-          runSpacing: 8,
+          spacing: KiyoraMetrics.space12,
+          runSpacing: KiyoraMetrics.space8,
           children: [
             if (!draft.applied && (draft.preview != null || draft.locked))
               FilledButton(

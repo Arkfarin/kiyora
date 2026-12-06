@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
@@ -60,7 +61,11 @@ class _OnboardingState extends State<Onboarding> {
           constraints: const BoxConstraints(maxWidth: 460),
           child: ListView(
             shrinkWrap: true,
-            padding: const EdgeInsets.all(28),
+            padding: const EdgeInsets.symmetric(
+              horizontal: KiyoraMetrics.space24,
+              vertical: KiyoraMetrics.space16,
+            ),
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             children: [
               Row(
                 children: [
@@ -74,15 +79,15 @@ class _OnboardingState extends State<Onboarding> {
                   ProfileMenuButton(backend: b, showName: false),
                 ],
               ),
-              const SizedBox(height: 40),
+              const SizedBox(height: KiyoraMetrics.space24),
               if (b.starting) ...[
                 const LinearProgressIndicator(),
-                const SizedBox(height: 20),
+                const SizedBox(height: KiyoraMetrics.space20),
                 const Text('Открываем вашу музыку…'),
               ] else
                 ..._step(context),
               if (b.busy && !b.starting) ...[
-                const SizedBox(height: 20),
+                const SizedBox(height: KiyoraMetrics.space20),
                 const LinearProgressIndicator(),
                 if (b.canCancel)
                   TextButton(
@@ -91,14 +96,13 @@ class _OnboardingState extends State<Onboarding> {
                   ),
               ],
               if (b.error != null && !isSilentError(b.error)) ...[
-                const SizedBox(height: 20),
+                const SizedBox(height: KiyoraMetrics.space20),
                 Semantics(
                   liveRegion: true,
                   child: Text(
                     userErrorMessage(b.error),
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
+                    style: Theme.of(context).textTheme.bodyMedium
+                        ?.copyWith(color: Theme.of(context).colorScheme.error),
                   ),
                 ),
                 if (b.session == null)
@@ -223,7 +227,7 @@ class _OnboardingState extends State<Onboarding> {
               const Text(
                 'Укажите числовой ID Telegram-чата, в котором хранится ваша медиатека.',
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: KiyoraMetrics.space16),
               TextField(
                 keyboardType: const TextInputType.numberWithOptions(
                   signed: true,
@@ -286,7 +290,7 @@ class _OnboardingState extends State<Onboarding> {
       return [
         _heading('Ваша музыка. Всегда рядом.'),
         const Text('Создайте профиль или откройте существующую коллекцию.'),
-        const SizedBox(height: 24),
+        const SizedBox(height: KiyoraMetrics.space24),
         for (final profile in b.profiles)
           ListTile(
             leading: const Icon(Icons.person_outline),
@@ -298,7 +302,7 @@ class _OnboardingState extends State<Onboarding> {
           decoration: const InputDecoration(labelText: 'Название профиля'),
           onSubmitted: (_) => _createProfile(),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: KiyoraMetrics.space16),
         FilledButton(
           onPressed: b.busy ? null : _createProfile,
           child: const Text('Создать профиль'),
@@ -314,7 +318,7 @@ class _OnboardingState extends State<Onboarding> {
       return [
         _heading('Ваша музыка в Telegram'),
         const Text('Войдите в свой аккаунт, чтобы открыть коллекцию.'),
-        const SizedBox(height: 20),
+        const SizedBox(height: KiyoraMetrics.space20),
         FilledButton(
           onPressed: b.busy ? null : b.connect,
           child: const Text('Войти в Telegram'),
@@ -325,7 +329,7 @@ class _OnboardingState extends State<Onboarding> {
       return [
         _heading('Telegram подключён'),
         const Text('Ваш профиль снова готов к синхронизации.'),
-        const SizedBox(height: 24),
+        const SizedBox(height: KiyoraMetrics.space24),
         if (widget.onConnected != null)
           FilledButton(
             onPressed: widget.onConnected,
@@ -379,7 +383,7 @@ class _OnboardingState extends State<Onboarding> {
           const Text(
             'Могут существовать другие хранилища. Можно расширить поиск.',
           ),
-        const SizedBox(height: 24),
+        const SizedBox(height: KiyoraMetrics.space24),
         if (b.details?.creation?.chatId case final String chatId)
           FilledButton(
             onPressed: b.busy
@@ -397,7 +401,7 @@ class _OnboardingState extends State<Onboarding> {
         if (found && b.details?.creation == null)
           for (final candidate in _candidates!)
             Padding(
-              padding: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.only(bottom: KiyoraMetrics.space12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
@@ -405,6 +409,7 @@ class _OnboardingState extends State<Onboarding> {
                     leading: const Icon(Icons.library_music_outlined),
                     title: Text(candidate.title),
                     contentPadding: EdgeInsets.zero,
+                    minTileHeight: KiyoraMetrics.interactiveTarget,
                   ),
                   FilledButton(
                     onPressed: b.busy
@@ -435,7 +440,7 @@ class _OnboardingState extends State<Onboarding> {
         if (b.details?.creation == null &&
             !pending &&
             (noneFound || incomplete)) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           OutlinedButton(
             onPressed: b.busy ? null : () => _discover(),
             child: const Text('Повторить поиск'),
@@ -444,13 +449,13 @@ class _OnboardingState extends State<Onboarding> {
         if (b.details?.creation == null &&
             !pending &&
             (incomplete || found)) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           OutlinedButton(
             onPressed: b.busy ? null : () => _discover(extended: true),
             child: Text(found ? 'Найти другие хранилища' : 'Расширенный поиск'),
           ),
           if (incomplete && _candidates != null) ...[
-            const SizedBox(height: 12),
+            const SizedBox(height: KiyoraMetrics.space12),
             TextButton(
               onPressed: b.busy ? null : _confirmSeparateVault,
               child: Text(
@@ -460,7 +465,7 @@ class _OnboardingState extends State<Onboarding> {
           ],
         ],
         if (b.details?.creation == null && !pending) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: KiyoraMetrics.space12),
           TextButton.icon(
             onPressed: b.busy ? null : _attachByChatId,
             icon: const Icon(Icons.link),
@@ -475,7 +480,7 @@ class _OnboardingState extends State<Onboarding> {
         const Text(
           'В Telegram откройте Настройки → Устройства → Подключить устройство.',
         ),
-        const SizedBox(height: 24),
+        const SizedBox(height: KiyoraMetrics.space24),
         Center(
           child: ColoredBox(
             color: Colors.white,
@@ -489,17 +494,17 @@ class _OnboardingState extends State<Onboarding> {
                     MediaQuery.sizeOf(context).height * .3,
                   ),
                 ),
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.all(KiyoraMetrics.space16),
               ),
             ),
           ),
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: KiyoraMetrics.space20),
         const Text(
           'QR-код обновляется автоматически.',
           textAlign: TextAlign.center,
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: KiyoraMetrics.space16),
         OutlinedButton.icon(
           onPressed: b.busy ? null : b.restartLogin,
           icon: const Icon(Icons.phone_outlined),
@@ -562,7 +567,7 @@ class _OnboardingState extends State<Onboarding> {
       _heading(title),
       if (authorization is auth.Authorization_CodeRequired)
         Text(_codeHelp(authorization.delivery)),
-      const SizedBox(height: 20),
+      const SizedBox(height: KiyoraMetrics.space20),
       TextField(
         controller: _input,
         obscureText: secret,
@@ -578,7 +583,7 @@ class _OnboardingState extends State<Onboarding> {
         ),
         onSubmitted: (_) => _submit(authorization),
       ),
-      const SizedBox(height: 20),
+      const SizedBox(height: KiyoraMetrics.space20),
       FilledButton(
         onPressed: b.busy ? null : () => _submit(authorization),
         child: const Text('Продолжить'),
@@ -588,7 +593,7 @@ class _OnboardingState extends State<Onboarding> {
           authorization is auth.Authorization_PasswordRequired ||
           authorization is auth.Authorization_EmailRequired ||
           authorization is auth.Authorization_EmailCodeRequired) ...[
-        const SizedBox(height: 12),
+        const SizedBox(height: KiyoraMetrics.space12),
         OutlinedButton.icon(
           onPressed: b.busy ? null : () => b.login(const auth.Login.qr()),
           icon: const Icon(Icons.qr_code),
@@ -598,7 +603,7 @@ class _OnboardingState extends State<Onboarding> {
       if (authorization is auth.Authorization_CodeRequired)
         _ResendCodeButton(backend: b, authorization: authorization),
       if (authorization is auth.Authorization_EmailCodeRequired) ...[
-        const SizedBox(height: 12),
+        const SizedBox(height: KiyoraMetrics.space12),
         TextButton(
           onPressed: b.busy
               ? null
@@ -610,7 +615,7 @@ class _OnboardingState extends State<Onboarding> {
           authorization is auth.Authorization_PasswordRequired ||
           authorization is auth.Authorization_EmailRequired ||
           authorization is auth.Authorization_EmailCodeRequired) ...[
-        const SizedBox(height: 8),
+        const SizedBox(height: KiyoraMetrics.space8),
         TextButton(
           onPressed: b.busy
               ? null
@@ -622,7 +627,7 @@ class _OnboardingState extends State<Onboarding> {
         ),
       ],
       if (_editingPhone) ...[
-        const SizedBox(height: 8),
+        const SizedBox(height: KiyoraMetrics.space8),
         TextButton(
           onPressed: b.busy
               ? null
@@ -637,12 +642,8 @@ class _OnboardingState extends State<Onboarding> {
   }
 
   Widget _heading(String text) => Padding(
-    padding: const EdgeInsets.only(bottom: 16),
-    child: Text(
-      text,
-      style: Theme.of(context).textTheme.headlineMedium
-          ?.copyWith(fontWeight: FontWeight.bold),
-    ),
+    padding: const EdgeInsets.only(bottom: KiyoraMetrics.space16),
+    child: Text(text, style: Theme.of(context).textTheme.headlineSmall),
   );
   void _createProfile() {
     if (_profileName.text.trim().isNotEmpty) b.createProfile(_profileName.text);

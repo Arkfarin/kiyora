@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
@@ -19,7 +20,7 @@ class QueueView extends StatefulWidget {
 }
 
 class _QueueViewState extends State<QueueView> {
-  static const double _itemExtent = 76;
+  static const double _itemExtent = KiyoraMetrics.playlistRowHeight;
   final ScrollController _scroll = ScrollController();
   late final PagedQuery<(int, String, content.TrackDetail?)> _page;
   api.Queue? _revision;
@@ -352,16 +353,32 @@ class _QueueViewState extends State<QueueView> {
       return Column(
         children: [
           Padding(
-            padding: const EdgeInsets.all(20),
-            child: Align(
-              alignment: Alignment.centerLeft,
-              child: Text(
-                'Очередь',
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
+            padding: const EdgeInsets.symmetric(
+              horizontal: KiyoraMetrics.space16,
+              vertical: KiyoraMetrics.space8,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Semantics(
+                    header: true,
+                    child: Text(
+                      'Очередь',
+                      style: Theme.of(context).textTheme.titleLarge,
+                    ),
+                  ),
+                ),
+                if (revision != null)
+                  Flexible(
+                    child: Text(
+                      'Всего: ${revision.total}',
+                      textAlign: TextAlign.end,
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ),
+              ],
             ),
           ),
-          if (revision != null) Text('Всего: ${revision.total}'),
           if (_page.loading) const LinearProgressIndicator(),
           if (_page.error != null)
             TextButton(
@@ -373,7 +390,15 @@ class _QueueViewState extends State<QueueView> {
               !_page.loading &&
               _page.error == null)
             const Expanded(
-              child: Center(child: Text('Добавьте музыку в очередь')),
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(KiyoraMetrics.space16),
+                  child: Text(
+                    'Добавьте музыку в очередь',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
             )
           else
             Expanded(
@@ -385,7 +410,9 @@ class _QueueViewState extends State<QueueView> {
                 header: _page.firstOffset > 0
                     ? SizedBox(height: _page.firstOffset * _itemExtent)
                     : null,
-                footer: _hasMore ? const SizedBox(height: 16) : null,
+                footer: _hasMore
+                    ? const SizedBox(height: KiyoraMetrics.space16)
+                    : null,
                 itemCount: items.length,
                 onReorderItem: (from, to) {
                   if (!identical(items, _page.items) || from == to) return;
@@ -435,15 +462,15 @@ class _QueueViewState extends State<QueueView> {
                                 ? () => _toggleFavorite(id)
                                 : null,
                             constraints: const BoxConstraints(
-                              minWidth: 36,
-                              minHeight: 36,
+                              minWidth: KiyoraMetrics.interactiveTarget,
+                              minHeight: KiyoraMetrics.interactiveTarget,
                             ),
                             padding: EdgeInsets.zero,
                             icon: Icon(
                               _favoriteStates[id] == true
                                   ? Icons.favorite
                                   : Icons.favorite_border,
-                              size: 20,
+                              size: KiyoraMetrics.iconNormal,
                             ),
                           ),
                           PopupMenuButton<String>(
@@ -482,7 +509,7 @@ class _QueueViewState extends State<QueueView> {
                             enabled: editable,
                             index: i,
                             child: const Padding(
-                              padding: EdgeInsets.all(12),
+                              padding: EdgeInsets.all(KiyoraMetrics.space12),
                               child: Tooltip(
                                 message: 'Перетащить',
                                 child: Icon(Icons.drag_handle),
@@ -523,12 +550,19 @@ class _QueueRow extends StatelessWidget {
   final Widget trailing;
   @override
   Widget build(BuildContext context) => ListTile(
+    contentPadding: const EdgeInsets.symmetric(
+      horizontal: KiyoraMetrics.space8,
+    ),
+    horizontalTitleGap: KiyoraMetrics.space8,
+    minLeadingWidth: KiyoraMetrics.artworkSmall,
     selected: selected,
+    selectedTileColor: KiyoraColors.of(context).raised,
+    selectedColor: Theme.of(context).colorScheme.onSurface,
     leading: MusicArtwork(
       sessionId: backend.sessionId,
       trackId: track?.id,
       digest: track?.metadata.artworkDigest,
-      size: 40,
+      size: KiyoraMetrics.artworkSmall,
     ),
     title: Text(
       track?.metadata.title ?? 'Композиция недоступна',
