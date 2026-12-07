@@ -10,6 +10,8 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/paged_query.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
+import '../../core/widgets/equalizer_indicator.dart';
+import '../../core/widgets/selected_builder.dart';
 import '../library/track_actions.dart' show setTrackFavorite;
 import '../library/track_details.dart';
 
@@ -595,10 +597,25 @@ class _QueueRow extends StatelessWidget {
       digest: track?.metadata.artworkDigest,
       size: KiyoraMetrics.artworkSmall,
     ),
-    title: Text(
-      track?.metadata.title ?? 'Композиция недоступна',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
+    title: Row(
+      children: [
+        if (selected) ...[
+          SelectedBuilder(
+            listenable: backend.playback,
+            select: () => playbackWantsAudio(backend.playback.value),
+            builder: (context, active) =>
+                KiyoraEqualizerIndicator(active: active),
+          ),
+          const SizedBox(width: KiyoraMetrics.space8),
+        ],
+        Expanded(
+          child: Text(
+            track?.metadata.title ?? 'Композиция недоступна',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
     ),
     subtitle: Text(
       status == null

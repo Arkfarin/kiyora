@@ -5,6 +5,7 @@ import 'package:flutter/rendering.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 
 import '../../core/theme/kiyora_theme.dart';
+import '../../core/theme/kiyora_motion.dart';
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api.dart' as api;
@@ -159,14 +160,16 @@ class _LyricsViewState extends State<LyricsView> {
     if (!_follow || _active < 0) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.isAttached || !_follow || _active < 0) return;
-      if (MediaQuery.disableAnimationsOf(context)) {
+      final motion = KiyoraMotion.of(context);
+      final duration = motion.duration(context, KiyoraMotionRole.sharedAxis);
+      if (duration == Duration.zero) {
         _scroll.jumpTo(index: _active, alignment: .3);
       } else {
         _scroll.scrollTo(
           index: _active,
           alignment: .3,
-          duration: KiyoraMetrics.transition,
-          curve: KiyoraMetrics.motionCurve,
+          duration: duration,
+          curve: motion.curve(KiyoraMotionRole.sharedAxis),
         );
       }
     });
