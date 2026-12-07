@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show AppExitType;
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../core/bridge/generated/api.dart' as api;
 import '../core/bridge/generated/api/edits.dart' as edits;
 import '../core/routing/navigation.dart';
+import '../core/shortcuts/music_shortcuts.dart';
 import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
@@ -24,6 +26,7 @@ import '../features/onboarding/onboarding.dart';
 import '../features/player/player.dart';
 import '../features/queue/queue_view.dart';
 import '../features/settings/settings_view.dart';
+import '../features/settings/shortcut_settings.dart';
 import '../features/settings/profile_menu.dart';
 
 enum ContextPanel { playing, queue, lyrics }
@@ -54,6 +57,8 @@ class MusicShell extends StatefulWidget {
     this.onLastAudibleVolumeChanged,
     this.desktopLayout = const DesktopLayout(),
     this.onDesktopLayoutChanged,
+    this.shortcutOverrides = const {},
+    this.onShortcutOverridesChanged,
   });
   final BackendController backend;
   final ThemeMode themeMode;
@@ -62,6 +67,8 @@ class MusicShell extends StatefulWidget {
   final ValueChanged<List<String>>? onSearchHistoryChanged;
   final DesktopLayout desktopLayout;
   final ValueChanged<DesktopLayout>? onDesktopLayoutChanged;
+  final Map<String, String> shortcutOverrides;
+  final ValueChanged<Map<String, String>>? onShortcutOverridesChanged;
   final double lastAudibleVolume;
   final ValueChanged<double>? onLastAudibleVolumeChanged;
   @override
@@ -87,12 +94,16 @@ class _MusicShellState extends State<MusicShell> {
   LibraryFilter _sidebarFilter = LibraryFilter.playlists;
   String _mobileLibraryQuery = '';
   late List<String> _searchHistory;
+  late MusicShortcutRegistry _shortcuts;
+  late double _lastAudibleVolume;
   BackendController get b => widget.backend;
   late final ImportSelection _imports;
   @override
   void initState() {
     super.initState();
     _searchHistory = List.of(widget.searchHistory);
+    _shortcuts = MusicShortcutRegistry(widget.shortcutOverrides);
+    _lastAudibleVolume = widget.lastAudibleVolume;
     _imports = ImportSelection(b);
     if (defaultTargetPlatform == TargetPlatform.linux) {
       final layout = widget.desktopLayout;
@@ -400,6 +411,8 @@ class _MusicShellState extends State<MusicShell> {
         themeMode: widget.themeMode,
         onThemeChanged: widget.onThemeChanged,
         onLogin: _openLogin,
+        shortcutRegistry: _shortcuts,
+        onShortcutOverridesChanged: _setShortcutOverrides,
       ),
       _ => LibraryView(
         key: key,
@@ -439,6 +452,137 @@ class _MusicShellState extends State<MusicShell> {
 
   void _go(Destination destination) =>
       _navigation.go(MusicLocation(destination));
+
+  void _setShortcutOverrides(Map<String, String> bindings) {
+    setState(() => _shortcuts = MusicShortcutRegistry(bindings));
+    widget.onShortcutOverridesChanged?.call(_shortcuts.overrides);
+  }
+
+  void _openShortcuts() => showDialog<void>(
+    context: context,
+    builder: (_) => ShortcutSettingsDialog(
+      registry: _shortcuts,
+      onChanged: _setShortcutOverrides,
+    ),
+  );
+
+  KeyEventResult _handleShortcut(KeyEvent event, {required bool mobile}) {
+    final chord = MusicShortcutRegistry.chordFromEvent(event);
+    if (chord == null) return KeyEventResult.ignored;
+    final command = _shortcuts.commandFor(chord);
+    if (command == null) return KeyEventResult.ignored;
+    if (mobile && command != MusicShortcutCommand.search) {
+      return KeyEventResult.ignored;
+    }
+    final editing =
+        FocusManager.instance.primaryFocus?.context
+            ?.findAncestorStateOfType<EditableTextState>() !=
+        null;
+    // Editing takes precedence over desktop commands, especially Ctrl+arrows,
+    // Space, backspace and custom combinations. Search remains explicit.
+    if (editing &&
+        command != MusicShortcutCommand.search &&
+        command != MusicShortcutCommand.back &&
+        command != MusicShortcutCommand.forward &&
+        command != MusicShortcutCommand.escape) {
+      return KeyEventResult.ignored;
+    }
+    _runShortcut(command, mobile: mobile);
+    return KeyEventResult.handled;
+  }
+
+  void _runShortcut(MusicShortcutCommand command, {required bool mobile}) {
+    final queue = b.queue.value;
+    final ready = !b.switchingProfile && b.session != null;
+    final hasQueue = ready && queue != null && queue.total > BigInt.zero;
+    switch (command) {
+      case MusicShortcutCommand.playPause:
+        if (hasQueue) unawaited(b.togglePlayback());
+      case MusicShortcutCommand.next:
+        if (hasQueue) unawaited(b.transport(const api.Transport.next()));
+      case MusicShortcutCommand.previous:
+        if (hasQueue) unawaited(b.transport(const api.Transport.previous()));
+      case MusicShortcutCommand.volumeUp:
+        if (ready)
+          unawaited(b.setVolume((b.playbackVolume.value + 0.05).clamp(0, 1)));
+      case MusicShortcutCommand.volumeDown:
+        if (ready)
+          unawaited(b.setVolume((b.playbackVolume.value - 0.05).clamp(0, 1)));
+      case MusicShortcutCommand.mute:
+        if (!ready) return;
+        final volume = b.playbackVolume.value;
+        if (volume > 0.001) {
+          _lastAudibleVolume = volume;
+          widget.onLastAudibleVolumeChanged?.call(volume);
+          unawaited(b.setVolume(0));
+        } else {
+          unawaited(b.setVolume(_lastAudibleVolume.clamp(0.01, 1)));
+        }
+      case MusicShortcutCommand.search:
+        if (mobile) {
+          _selectMobileTab(1, focusSearch: true);
+        } else {
+          _go(Destination.search);
+          _searchFocus.requestFocus();
+        }
+      case MusicShortcutCommand.library:
+        _go(Destination.library);
+      case MusicShortcutCommand.home:
+        _go(Destination.home);
+      case MusicShortcutCommand.favorite:
+        final track = b.currentTrack.value;
+        final session = b.session?.sessionId;
+        if (track == null || session == null || !b.hasLibrary) return;
+        unawaited(() async {
+          try {
+            final current = await b.isFavorite(track.id);
+            if (b.session?.sessionId == session && !b.switchingProfile) {
+              await setTrackFavorite(b, track.id, !current);
+            }
+          } catch (error) {
+            if (b.session?.sessionId == session) b.reportError(error);
+          }
+        }());
+      case MusicShortcutCommand.shuffle:
+        if (hasQueue)
+          unawaited(
+            b.editQueue(api.QueueEdit.shuffle(enabled: !queue.shuffle)),
+          );
+      case MusicShortcutCommand.repeat:
+        if (hasQueue) {
+          unawaited(
+            b.editQueue(
+              api.QueueEdit.repeat(
+                mode: switch (queue.repeat) {
+                  api.Repeat.off => api.Repeat.all,
+                  api.Repeat.all => api.Repeat.one,
+                  api.Repeat.one => api.Repeat.off,
+                },
+              ),
+            ),
+          );
+        }
+      case MusicShortcutCommand.quit:
+        unawaited(
+          ServicesBinding.instance.exitApplication(AppExitType.required),
+        );
+      case MusicShortcutCommand.settings:
+        _go(Destination.settings);
+      case MusicShortcutCommand.shortcuts:
+        _openShortcuts();
+      case MusicShortcutCommand.back:
+        _navigation.back();
+      case MusicShortcutCommand.forward:
+        _navigation.forward();
+      case MusicShortcutCommand.escape:
+        if (Navigator.of(context).canPop()) {
+          unawaited(Navigator.of(context).maybePop());
+        } else if (_panel != null) {
+          setState(() => _panel = null);
+          _saveDesktopLayout();
+        }
+    }
+  }
 
   void _selectMobileTab(int index, {bool focusSearch = false}) {
     final destination = [
@@ -624,70 +768,7 @@ class _MusicShellState extends State<MusicShell> {
         },
         child: Focus(
           autofocus: !mobile,
-          onKeyEvent: (node, event) {
-            if (event is! KeyDownEvent) return KeyEventResult.ignored;
-            if (HardwareKeyboard.instance.isControlPressed &&
-                event.logicalKey == LogicalKeyboardKey.keyK) {
-              if (mobile) {
-                _selectMobileTab(1, focusSearch: true);
-              } else {
-                _go(Destination.search);
-                _searchFocus.requestFocus();
-              }
-              return KeyEventResult.handled;
-            }
-            if (HardwareKeyboard.instance.isAltPressed &&
-                event.logicalKey == LogicalKeyboardKey.arrowLeft) {
-              _navigation.back();
-              return KeyEventResult.handled;
-            }
-            if (HardwareKeyboard.instance.isAltPressed &&
-                event.logicalKey == LogicalKeyboardKey.arrowRight) {
-              _navigation.forward();
-              return KeyEventResult.handled;
-            }
-            if (FocusManager.instance.primaryFocus?.context
-                    ?.findAncestorStateOfType<EditableTextState>() !=
-                null)
-              return KeyEventResult.ignored;
-            // Desktop shortcuts operate on the active queue, never on a
-            // text editor or an in-flight profile switch. Keep Ctrl+arrows
-            // available to editable fields for word-by-word navigation.
-            if (!mobile &&
-                HardwareKeyboard.instance.isControlPressed &&
-                !HardwareKeyboard.instance.isAltPressed &&
-                !HardwareKeyboard.instance.isMetaPressed) {
-              if (event.logicalKey == LogicalKeyboardKey.keyL) {
-                _go(Destination.library);
-                return KeyEventResult.handled;
-              }
-              if (event.logicalKey == LogicalKeyboardKey.comma) {
-                _go(Destination.settings);
-                return KeyEventResult.handled;
-              }
-              if (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
-                  event.logicalKey == LogicalKeyboardKey.arrowRight) {
-                final queue = b.queue.value;
-                if (queue != null &&
-                    queue.total > BigInt.zero &&
-                    !b.switchingProfile) {
-                  unawaited(
-                    b.transport(
-                      event.logicalKey == LogicalKeyboardKey.arrowLeft
-                          ? const api.Transport.previous()
-                          : const api.Transport.next(),
-                    ),
-                  );
-                }
-                return KeyEventResult.handled;
-              }
-            }
-            if (event.logicalKey == LogicalKeyboardKey.space) {
-              b.togglePlayback();
-              return KeyEventResult.handled;
-            }
-            return KeyEventResult.ignored;
-          },
+          onKeyEvent: (_, event) => _handleShortcut(event, mobile: mobile),
           child: Scaffold(
             appBar: mobile
                 ? AppBar(

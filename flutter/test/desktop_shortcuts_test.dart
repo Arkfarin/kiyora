@@ -26,6 +26,44 @@ Future<void> _shortcut(WidgetTester tester, LogicalKeyboardKey key) async {
 }
 
 void main() {
+  testWidgets(
+    'remapped shortcut operates the queue without keeping old binding',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      RustLib.initMock(api: EmptyLibrary());
+      final backend = _ShortcutController()..session = TestApi.session;
+      addTearDown(() async {
+        await backend.close();
+        RustLib.dispose();
+      });
+      backend.queue.value = api.Queue(
+        id: 'queue',
+        revision: BigInt.one,
+        total: BigInt.one,
+        shuffle: false,
+        repeat: api.Repeat.off,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: kiyoraTheme(Brightness.dark),
+          home: MusicShell(
+            backend: backend,
+            themeMode: ThemeMode.dark,
+            onThemeChanged: (_) {},
+            shortcutOverrides: const {'next': 'Ctrl+J'},
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _shortcut(tester, LogicalKeyboardKey.keyJ);
+      expect(backend.commands, [const api.Transport.next()]);
+      await _shortcut(tester, LogicalKeyboardKey.arrowRight);
+      expect(backend.commands, hasLength(1));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('desktop queue shortcuts honor focus and disabled queue', (
     tester,
   ) async {

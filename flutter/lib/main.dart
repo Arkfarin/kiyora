@@ -324,6 +324,17 @@ class _KiyoraAppState extends State<KiyoraApp> {
     }
   }
 
+  Future<void> _changeShortcuts(Map<String, String> bindings) async {
+    try {
+      final store = _preferences;
+      if (store == null)
+        throw const FileSystemException('Preferences unavailable');
+      await store.setShortcutOverrides(bindings);
+    } catch (_) {
+      _reportPreferencesError('Не удалось сохранить горячие клавиши.');
+    }
+  }
+
   Future<void> _rememberLastAudibleVolume(String profileId, double gain) async {
     try {
       final store = _preferences;
@@ -435,6 +446,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
                         if (profileId != null)
                           unawaited(_changeSearchHistory(profileId, queries));
                       },
+                      shortcutOverrides:
+                          _preferences?.value.shortcutOverrides ?? const {},
+                      onShortcutOverridesChanged: (bindings) =>
+                          unawaited(_changeShortcuts(bindings)),
                     )
                   : Scaffold(
                       body: SafeArea(

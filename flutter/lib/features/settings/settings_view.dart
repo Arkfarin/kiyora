@@ -9,6 +9,8 @@ import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
+import '../../core/shortcuts/music_shortcuts.dart';
+import 'shortcut_settings.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
 import 'downloads_view.dart';
@@ -24,12 +26,16 @@ class SettingsView extends StatefulWidget {
     required this.onThemeChanged,
     this.onLogin,
     this.mobile = false,
+    this.shortcutRegistry,
+    this.onShortcutOverridesChanged,
   });
   final BackendController backend;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeChanged;
   final VoidCallback? onLogin;
   final bool mobile;
+  final MusicShortcutRegistry? shortcutRegistry;
+  final ValueChanged<Map<String, String>>? onShortcutOverridesChanged;
   @override
   State<SettingsView> createState() => _SettingsViewState();
 }
@@ -415,6 +421,24 @@ class _SettingsViewState extends State<SettingsView> {
                   if (value != null) widget.onThemeChanged(value);
                 },
               ),
+              if (!widget.mobile) ...[
+                ListTile(
+                  leading: const Icon(Icons.keyboard_outlined),
+                  title: const Text('Горячие клавиши'),
+                  subtitle: const Text(
+                    'Настроить сочетания и открыть шпаргалку (Ctrl+/)',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => showDialog<void>(
+                    context: context,
+                    builder: (_) => ShortcutSettingsDialog(
+                      registry:
+                          widget.shortcutRegistry ?? MusicShortcutRegistry(),
+                      onChanged: widget.onShortcutOverridesChanged ?? (_) {},
+                    ),
+                  ),
+                ),
+              ],
               const Divider(height: KiyoraMetrics.space32),
               _title('Воспроизведение'),
               DropdownButtonFormField<int>(

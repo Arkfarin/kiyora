@@ -102,6 +102,7 @@ class UiPreferences {
     this.desktopLayouts = const {},
     this.searchHistory = const {},
     this.lastAudibleVolume = const {},
+    this.shortcutOverrides = const {},
   });
 
   final String theme;
@@ -110,6 +111,9 @@ class UiPreferences {
   final bool maximized, fullscreen, minimized;
   final Map<String, DesktopLayout> desktopLayouts;
   final Map<String, List<String>> searchHistory;
+
+  /// Linux UI bindings only. Parsed by the central shortcut registry.
+  final Map<String, String> shortcutOverrides;
 
   /// UI-only memory of the gain immediately before a desktop mute. The actual
   /// muted volume remains persisted by the Rust playback queue per profile.
@@ -135,6 +139,17 @@ class UiPreferences {
     final height = json['height'];
     final histories = <String, List<String>>{};
     final audible = <String, double>{};
+    final shortcuts = <String, String>{};
+    final rawShortcuts = json['shortcutOverrides'];
+    if (rawShortcuts is Map<String, dynamic>) {
+      for (final entry in rawShortcuts.entries.take(32)) {
+        if (entry.key.length <= 48 &&
+            entry.value is String &&
+            (entry.value as String).length <= 32) {
+          shortcuts[entry.key] = entry.value as String;
+        }
+      }
+    }
     final rawHistory = json['searchHistory'];
     if (rawHistory is Map<String, dynamic>) {
       for (final entry in rawHistory.entries.take(8)) {
@@ -180,6 +195,7 @@ class UiPreferences {
       desktopLayouts: Map.unmodifiable(layouts),
       searchHistory: Map.unmodifiable(histories),
       lastAudibleVolume: Map.unmodifiable(audible),
+      shortcutOverrides: Map.unmodifiable(shortcuts),
     );
   }
 
@@ -197,6 +213,7 @@ class UiPreferences {
       },
     if (searchHistory.isNotEmpty) 'searchHistory': searchHistory,
     if (lastAudibleVolume.isNotEmpty) 'lastAudibleVolume': lastAudibleVolume,
+    if (shortcutOverrides.isNotEmpty) 'shortcutOverrides': shortcutOverrides,
   };
 }
 
@@ -284,6 +301,10 @@ class UiPreferencesStore {
       UiPreferences.fromJson({...value.toJson(), 'searchHistory': histories}),
     );
   }
+
+  Future<void> setShortcutOverrides(Map<String, String> bindings) => _save(
+    UiPreferences.fromJson({...value.toJson(), 'shortcutOverrides': bindings}),
+  );
 
   /// Save only on a mute/zero-volume action, never while dragging the slider.
   Future<void> setLastAudibleVolume(String profileId, double gain) {
