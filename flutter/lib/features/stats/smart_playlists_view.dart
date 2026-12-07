@@ -51,6 +51,62 @@ class SmartPlaylistPageUi {
   final bool playHistoryBounded, scanLimitReached;
 }
 
+class SmartPlaylistPlaybackException implements Exception {
+  const SmartPlaylistPlaybackException(this.message);
+  final String message;
+}
+
+/// Scan raw cursors, including empty matching pages. Never install a partial
+/// queue when the backend cannot prove the end of the collection.
+Future<List<String>> collectSmartPlaylistIds(
+  Future<SmartPlaylistPageUi> Function(int offset, int limit) load,
+  bool Function() current,
+) async {
+  const limit = 256;
+  const maxOffset = 100000;
+  final ids = <String>{};
+  var offset = 0;
+  while (true) {
+    if (!current())
+      throw const SmartPlaylistPlaybackException(
+        'Коллекция изменилась. Повторите запуск.',
+      );
+    // At the boundary use a one-row probe to distinguish exactly 100k
+    // catalogue rows from an unscannable tail.
+    final size = (maxOffset - offset).clamp(1, limit).toInt();
+    final page = await load(offset, size).timeout(const Duration(seconds: 30));
+    if (!current())
+      throw const SmartPlaylistPlaybackException(
+        'Коллекция изменилась. Повторите запуск.',
+      );
+    final next = page.nextOffset;
+    if (page.tracks.length > size || (next != null && next != offset + size)) {
+      throw const SmartPlaylistPlaybackException(
+        'Не удалось проверить всю коллекцию.',
+      );
+    }
+    if (page.scanLimitReached || (next != null && next > maxOffset)) {
+      throw const SmartPlaylistPlaybackException(
+        'Предел сканирования: 100 000 треков медиатеки. Полный состав неизвестен, очередь не изменена.',
+      );
+    }
+    for (final track in page.tracks) {
+      if (!ids.add(track.id)) {
+        throw const SmartPlaylistPlaybackException(
+          'Коллекция изменилась во время поиска. Повторите запуск.',
+        );
+      }
+    }
+    if (ids.length > maxOffset) {
+      throw const SmartPlaylistPlaybackException(
+        'Предел очереди: 100 000 треков. Очередь не изменена.',
+      );
+    }
+    if (next == null) return ids.toList();
+    offset = next;
+  }
+}
+
 /// Pure presentation: the parent supplies an authorized, session-bound loader.
 class SmartPlaylistsView extends StatefulWidget {
   const SmartPlaylistsView({
@@ -58,6 +114,7 @@ class SmartPlaylistsView extends StatefulWidget {
     required this.sessionKey,
     required this.load,
     this.onTrackTap,
+    this.onPlayCollection,
     this.definitions,
   });
 
@@ -69,6 +126,13 @@ class SmartPlaylistsView extends StatefulWidget {
   )
   load;
   final ValueChanged<String>? onTrackTap;
+  final Future<int> Function(
+    SmartPlaylistRulesUi rules,
+    bool shuffle,
+    bool Function() current,
+    VoidCallback installing,
+  )?
+  onPlayCollection;
   final SmartPlaylistDefinitionsStore? definitions;
 
   @override
@@ -103,6 +167,55 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
   bool _definitionsBusy = false;
   bool _definitionsFailed = false;
   int _definitionsEpoch = 0;
+  int _playEpoch = 0;
+  bool _preparing = false;
+  bool _installing = false;
+  String? _playMessage;
+
+  void _cancelPlaybackPreparation() {
+    _playEpoch++;
+    _preparing = false;
+    _installing = false;
+    _playMessage = null;
+  }
+
+  Future<void> _playCollection(bool shuffle) async {
+    final play = widget.onPlayCollection;
+    final rules = _applied;
+    if (play == null || rules == null || _dirty || _preparing) return;
+    final epoch = ++_playEpoch;
+    final session = widget.sessionKey;
+    bool current() =>
+        mounted && epoch == _playEpoch && session == widget.sessionKey;
+    setState(() {
+      _preparing = true;
+      _playMessage = null;
+    });
+    try {
+      final count = await play(rules, shuffle, current, () {
+        if (current()) setState(() => _installing = true);
+      });
+      if (!current()) return;
+      setState(
+        () => _playMessage = count == 0
+            ? 'Подходящих треков нет. Очередь не изменена.'
+            : 'Запущена коллекция: $count треков.',
+      );
+    } catch (error) {
+      if (!current()) return;
+      setState(
+        () => _playMessage = error is SmartPlaylistPlaybackException
+            ? error.message
+            : 'Не удалось подготовить коллекцию. Повторите попытку.',
+      );
+    } finally {
+      if (current())
+        setState(() {
+          _preparing = false;
+          _installing = false;
+        });
+    }
+  }
 
   @override
   void initState() {
@@ -132,6 +245,7 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
 
   @override
   void dispose() {
+    _playEpoch++;
     _epoch++;
     _definitionsEpoch++;
     for (final controller in [
@@ -165,6 +279,7 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
 
   void _edited() {
     setState(() {
+      _cancelPlaybackPreparation();
       _epoch++;
       _dirty = true;
       _loading = false;
@@ -396,6 +511,7 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
   }
 
   void _start(SmartPlaylistRulesUi rules) {
+    _cancelPlaybackPreparation();
     _epoch++;
     _applied = rules;
     _dirty = false;
@@ -747,6 +863,59 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                           style: theme.textTheme.titleLarge,
                         ),
                       ),
+                      if (widget.onPlayCollection != null) ...[
+                        const SizedBox(height: KiyoraMetrics.space12),
+                        Wrap(
+                          spacing: KiyoraMetrics.space8,
+                          runSpacing: KiyoraMetrics.space8,
+                          children: [
+                            FilledButton.icon(
+                              onPressed: _dirty || _preparing
+                                  ? null
+                                  : () => _playCollection(false),
+                              icon: const Icon(Icons.play_arrow),
+                              label: const Text('Слушать всё'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: _dirty || _preparing
+                                  ? null
+                                  : () => _playCollection(true),
+                              icon: const Icon(Icons.shuffle),
+                              label: const Text('Перемешать'),
+                            ),
+                            if (_preparing && !_installing)
+                              TextButton(
+                                onPressed: () {
+                                  if (!_installing)
+                                    setState(_cancelPlaybackPreparation);
+                                },
+                                child: const Text('Отмена'),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: KiyoraMetrics.space8),
+                        Text(
+                          'Поиск по всей медиатеке (до 100 000 исходных треков). Перемешивание меняет порядок этой очереди; глобальный режим сохраняется.',
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.secondary,
+                          ),
+                        ),
+                        if (_preparing) ...[
+                          const SizedBox(height: KiyoraMetrics.space8),
+                          Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              _installing
+                                  ? 'Запускаем очередь…'
+                                  : 'Подготавливаем всю коллекцию…',
+                            ),
+                          ),
+                          if (!MediaQuery.disableAnimationsOf(context))
+                            const LinearProgressIndicator(),
+                        ],
+                        if (_playMessage case final message?)
+                          Semantics(liveRegion: true, child: Text(message)),
+                      ],
                       if (_bounded) ...[
                         const SizedBox(height: KiyoraMetrics.space8),
                         Text(
@@ -782,7 +951,10 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                     trailing: Text(_duration(track.durationMs)),
                     onTap: widget.onTrackTap == null
                         ? null
-                        : () => widget.onTrackTap!(track.id),
+                        : () {
+                            setState(_cancelPlaybackPreparation);
+                            widget.onTrackTap!(track.id);
+                          },
                   );
                 },
               ),

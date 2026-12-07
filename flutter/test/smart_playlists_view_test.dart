@@ -25,6 +25,13 @@ Widget _app(
   _Loader load, {
   String session = 'a',
   ValueChanged<String>? onTap,
+  Future<int> Function(
+    SmartPlaylistRulesUi,
+    bool,
+    bool Function(),
+    VoidCallback,
+  )?
+  onPlay,
   SmartPlaylistDefinitionsStore? definitions,
 }) => MaterialApp(
   theme: kiyoraTheme(Brightness.dark),
@@ -33,6 +40,7 @@ Widget _app(
       sessionKey: session,
       load: load,
       onTrackTap: onTap,
+      onPlayCollection: onPlay,
       definitions: definitions,
     ),
   ),
@@ -103,6 +111,147 @@ Future<void> _enter(WidgetTester tester, String label, String value) async {
 }
 
 void main() {
+  test(
+    'collection scans all raw pages including empty matching pages',
+    () async {
+      final offsets = <int>[];
+      final ids = await collectSmartPlaylistIds((offset, limit) async {
+        offsets.add(offset);
+        expect(limit, 256);
+        if (offset == 0)
+          return const SmartPlaylistPageUi(tracks: [_song], nextOffset: 256);
+        if (offset == 256)
+          return const SmartPlaylistPageUi(tracks: [], nextOffset: 512);
+        return const SmartPlaylistPageUi(
+          tracks: [
+            SmartPlaylistTrackUi(
+              id: 'later',
+              title: 'Later',
+              artist: '',
+              album: '',
+              durationMs: 1,
+            ),
+          ],
+        );
+      }, () => true);
+      expect(offsets, [0, 256, 512]);
+      expect(ids, ['song', 'later']);
+    },
+  );
+
+  test('100k rows accepted only after an exhausted boundary probe', () async {
+    var calls = 0;
+    final ids = await collectSmartPlaylistIds((offset, limit) async {
+      calls++;
+      if (offset == 100000) {
+        expect(limit, 1);
+        return const SmartPlaylistPageUi(tracks: []);
+      }
+      return SmartPlaylistPageUi(
+        tracks: [
+          for (var i = 0; i < limit; i++)
+            SmartPlaylistTrackUi(
+              id: '${offset + i}',
+              title: '',
+              artist: '',
+              album: '',
+              durationMs: 1,
+            ),
+        ],
+        nextOffset: offset + limit,
+      );
+    }, () => true);
+    expect(ids.length, 100000);
+    expect(ids.last, '99999');
+    expect(calls, 392);
+    await expectLater(
+      collectSmartPlaylistIds(
+        (offset, limit) async => SmartPlaylistPageUi(
+          tracks: const [],
+          nextOffset: offset == 100000 ? null : offset + limit,
+          scanLimitReached: offset == 100000,
+        ),
+        () => true,
+      ),
+      throwsA(isA<SmartPlaylistPlaybackException>()),
+    );
+  });
+
+  test('failed or invalidated scan cannot return partial IDs', () async {
+    var current = true;
+    final pending = Completer<SmartPlaylistPageUi>();
+    final future = collectSmartPlaylistIds(
+      (_, _) => pending.future,
+      () => current,
+    );
+    current = false;
+    pending.complete(const SmartPlaylistPageUi(tracks: [_song]));
+    await expectLater(future, throwsA(isA<SmartPlaylistPlaybackException>()));
+    await expectLater(
+      collectSmartPlaylistIds((offset, limit) async {
+        if (offset != 0) throw StateError('read failed');
+        return SmartPlaylistPageUi(tracks: const [_song], nextOffset: limit);
+      }, () => true),
+      throwsStateError,
+    );
+  });
+
+  testWidgets(
+    'play and shuffle use applied collection rules and cancel stale preparation',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1100, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final flags = <bool>[];
+      final guards = <bool Function()>[];
+      final pending = <Completer<int>>[];
+      final store = _Definitions('11111111-1111-4111-8111-111111111111');
+      store.items.add(
+        const SmartPlaylistDefinition(
+          id: 'a',
+          name: 'Rock collection',
+          genre: 'Rock',
+        ),
+      );
+      Future<SmartPlaylistPageUi> load(
+        SmartPlaylistRulesUi rules,
+        int offset,
+        int limit,
+      ) async => const SmartPlaylistPageUi(tracks: [_song]);
+      Future<int> play(
+        SmartPlaylistRulesUi rules,
+        bool shuffle,
+        bool Function() current,
+        VoidCallback installing,
+      ) {
+        expect(rules.genre, 'Rock');
+        flags.add(shuffle);
+        guards.add(current);
+        final result = Completer<int>();
+        pending.add(result);
+        return result.future;
+      }
+
+      await tester.pumpWidget(_app(load, definitions: store, onPlay: play));
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Rock collection');
+      await tester.pumpAndSettle();
+      await _tap(tester, 'Слушать всё');
+      expect(flags, [false]);
+      expect(guards.first(), isTrue);
+      await _tap(tester, 'Отмена');
+      expect(guards.first(), isFalse);
+      pending.first.complete(999);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('999'), findsNothing);
+      await _tap(tester, 'Перемешать');
+      expect(flags, [false, true]);
+      await tester.pumpWidget(_app(load, session: 'b', onPlay: play));
+      expect(guards.last(), isFalse);
+      pending.last.complete(1000);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Запущена коллекция:'), findsNothing);
+    },
+  );
   testWidgets(
     'save reopen update rename and confirm deletion of automatic collection',
     (tester) async {

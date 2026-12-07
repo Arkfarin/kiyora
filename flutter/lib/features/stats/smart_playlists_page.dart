@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/intelligence_stats.dart' as stats;
 import '../../core/state/backend_controller.dart';
 import 'smart_playlist_definitions_store.dart';
@@ -51,6 +52,8 @@ class SmartPlaylistsPage extends StatelessWidget {
               : null,
           load: (rules, offset, limit) =>
               _load(sessionId, rules, offset, limit),
+          onPlayCollection: (rules, shuffle, current, installing) =>
+              _playCollection(sessionId, rules, shuffle, current, installing),
           onTrackTap: (trackId) {
             if (backend.session?.sessionId != sessionId ||
                 !backend.hasLibrary ||
@@ -105,5 +108,61 @@ class SmartPlaylistsPage extends StatelessWidget {
       playHistoryBounded: page.playHistoryBounded,
       scanLimitReached: page.scanLimitReached,
     );
+  }
+
+  Future<int> _playCollection(
+    String sessionId,
+    SmartPlaylistRulesUi rules,
+    bool shuffle,
+    bool Function() current,
+    VoidCallback installing,
+  ) async {
+    final queue = backend.queue.value;
+    final playback = backend.playback.value;
+    final libraryRevision = backend.libraryRevision.value;
+    final favoriteRevision = backend.favoriteRevision.value;
+    bool valid() =>
+        current() &&
+        backend.session?.sessionId == sessionId &&
+        backend.hasLibrary &&
+        !backend.switchingProfile &&
+        backend.queue.value?.id == queue?.id &&
+        backend.queue.value?.revision == queue?.revision &&
+        playbackTrackId(backend.playback.value) == playbackTrackId(playback) &&
+        playbackWantsAudio(backend.playback.value) ==
+            playbackWantsAudio(playback) &&
+        backend.libraryRevision.value == libraryRevision &&
+        backend.favoriteRevision.value == favoriteRevision;
+    final ids = await collectSmartPlaylistIds(
+      (offset, limit) => _load(sessionId, rules, offset, limit),
+      valid,
+    );
+    if (!valid())
+      throw const SmartPlaylistPlaybackException(
+        'Коллекция или очередь изменилась. Повторите запуск.',
+      );
+    if (ids.isEmpty) return 0;
+    if (shuffle) ids.shuffle();
+    var installed = false;
+    await backend.playContext((activeSession) async {
+      if (activeSession != sessionId || !valid()) {
+        throw const SmartPlaylistPlaybackException(
+          'Коллекция или очередь изменилась. Повторите запуск.',
+        );
+      }
+      installing();
+      final result = await api.play(
+        sessionId: sessionId,
+        trackIds: ids,
+        position: 0,
+      );
+      installed = true;
+      return result;
+    });
+    if (!installed)
+      throw const SmartPlaylistPlaybackException(
+        'Не удалось запустить коллекцию. Повторите попытку.',
+      );
+    return ids.length;
   }
 }
