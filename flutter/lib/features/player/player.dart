@@ -14,6 +14,7 @@ import '../../core/widgets/selected_builder.dart';
 import '../../core/theme/kiyora_motion.dart';
 import '../library/track_actions.dart';
 import '../library/track_details.dart';
+import 'external_track_art.dart';
 
 String musicTime(int milliseconds) {
   final seconds = math.max(0, milliseconds ~/ 1000);
@@ -528,20 +529,24 @@ class PlayerBar extends StatelessWidget {
           if (mobile && track != null)
             Hero(
               tag: 'kiyora-artwork:${backend.sessionId}:${track.id}',
-              child: MusicArtwork(
-                sessionId: backend.sessionId,
-                trackId: track.id,
-                digest: track.metadata.artworkDigest,
+              child: CurrentTrackArtwork(
+                backend: backend,
+                track: track,
                 size: 40,
               ),
             )
           else
-            MusicArtwork(
-              sessionId: backend.sessionId,
-              trackId: track?.id,
-              digest: track?.metadata.artworkDigest,
-              size: mobile ? 40 : 54,
-            ),
+            track == null
+                ? MusicArtwork(
+                    sessionId: backend.sessionId,
+                    trackId: null,
+                    size: mobile ? 40 : 54,
+                  )
+                : CurrentTrackArtwork(
+                    backend: backend,
+                    track: track,
+                    size: mobile ? 40 : 54,
+                  ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -841,10 +846,9 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
               ? MusicArtwork(sessionId: b.sessionId, trackId: null, size: size)
               : Hero(
                   tag: 'kiyora-artwork:${b.sessionId}:${track.id}',
-                  child: MusicArtwork(
-                    sessionId: b.sessionId,
-                    trackId: track.id,
-                    digest: track.metadata.artworkDigest,
+                  child: CurrentTrackArtwork(
+                    backend: b,
+                    track: track,
                     size: size,
                   ),
                 ),

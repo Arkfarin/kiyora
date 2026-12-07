@@ -20,6 +20,7 @@ import '../../core/widgets/kiyora_controls.dart';
 import '../player/player.dart';
 import '../stats/smart_playlists_page.dart';
 import 'track_actions.dart';
+import 'track_enrichment.dart';
 
 enum LibraryFilter { tracks, playlists, albums, artists, downloaded }
 
@@ -1520,13 +1521,22 @@ class _LibraryViewState extends State<LibraryView> {
         ),
       ],
     );
-    final fallback = MusicArtwork(
-      sessionId: b.sessionId,
-      trackId: track?.id,
-      digest: track?.artworkDigest,
-      size: narrow ? 156 : 190,
-      round: widget.location.destination == Destination.artist,
-    );
+    final fallback = widget.location.destination == Destination.artist
+        ? Container(
+            width: narrow ? 156 : 190,
+            height: narrow ? 156 : 190,
+            decoration: BoxDecoration(
+              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+              shape: BoxShape.circle,
+            ),
+            child: Icon(Icons.person_outline, size: narrow ? 74 : 88),
+          )
+        : MusicArtwork(
+            sessionId: b.sessionId,
+            trackId: track?.id,
+            digest: track?.artworkDigest,
+            size: narrow ? 156 : 190,
+          );
     final art =
         playlist != null &&
             validPlaylistRevision(playlist.revision) &&
@@ -1544,7 +1554,7 @@ class _LibraryViewState extends State<LibraryView> {
             fallback: fallback,
           )
         : fallback;
-    return narrow
+    final header = narrow
         ? Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1561,6 +1571,27 @@ class _LibraryViewState extends State<LibraryView> {
               Expanded(child: title),
             ],
           );
+    final preferences = MusicDataScope.maybeOf(context)?.preferences;
+    if (widget.location.destination != Destination.artist ||
+        track == null ||
+        preferences == null ||
+        (!preferences.artistPhotos && !preferences.extraInfo)) {
+      return header;
+    }
+    // This indexed read is only admitted when an artist detail is open. It
+    // reuses the track's normal details enrichment, never scanning artist rows.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        header,
+        _ArtistDetailsEnrichment(
+          key: ValueKey((b.sessionId, track.id)),
+          backend: b,
+          sessionId: b.sessionId,
+          trackId: track.id,
+        ),
+      ],
+    );
   }
 
   void _play([int? index]) {
@@ -1812,6 +1843,60 @@ class _LibraryViewState extends State<LibraryView> {
       onTap: () => widget.navigation.go(destination),
     );
   }
+}
+
+class _ArtistDetailsEnrichment extends StatefulWidget {
+  const _ArtistDetailsEnrichment({
+    super.key,
+    required this.backend,
+    required this.sessionId,
+    required this.trackId,
+  });
+
+  final BackendController backend;
+  final String sessionId, trackId;
+
+  @override
+  State<_ArtistDetailsEnrichment> createState() =>
+      _ArtistDetailsEnrichmentState();
+}
+
+class _ArtistDetailsEnrichmentState extends State<_ArtistDetailsEnrichment> {
+  late Future<content.TrackDetail?> _detail;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ArtistDetailsEnrichment oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.sessionId != widget.sessionId ||
+        oldWidget.trackId != widget.trackId) {
+      _load();
+    }
+  }
+
+  void _load() => _detail = content.track(
+    sessionId: widget.sessionId,
+    trackId: widget.trackId,
+  );
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder<content.TrackDetail?>(
+    future: _detail,
+    builder: (context, snapshot) {
+      if (snapshot.connectionState != ConnectionState.done ||
+          snapshot.hasError ||
+          snapshot.data == null ||
+          widget.backend.sessionId != widget.sessionId) {
+        return const SizedBox.shrink();
+      }
+      return TrackEnrichment(backend: widget.backend, track: snapshot.data!);
+    },
+  );
 }
 
 // The bridge exposes a single indexed playlist artwork read. Load only on

@@ -62,8 +62,10 @@ KIYORA retains the highest-priority user-edited lyrics. A delayed network
 response cannot overwrite a manual text edit, and the local lyrics cache
 evicts automatic entries before manual edits. Lyrics saved by the user and
 already fetched lyrics stay available offline in the local profile-scoped
-cache. The public metadata/image provider cache is currently memory-only;
-it must not be presented as a durable offline artist biography archive.
+cache. Provider-fetched public artist, recording and artwork data for opened
+tracks is saved in a separately bounded per-profile device cache with source,
+attribution, license information and a seven-day expiry. It is never
+uploaded to Telegram.
 
 ## Known limitations
 
@@ -76,9 +78,8 @@ it must not be presented as a durable offline artist biography archive.
 - The UI exposes source and attribution; license URLs and attribution can
   also require a clickable link in future enrichment detail views.
 - Settings provide an on-demand entry point to the current song's enrichment
-  panel. The cache-clear action deletes downloaded **external lyrics only**
-  for the active profile, preserving manually edited lyrics; artist and cover
-  lookups are currently memory-cached and expire with their Rust session.
+  panel. The cache-clear action deletes downloaded external lyrics and public
+  music enrichment for the active profile, preserving manually edited lyrics.
 - No audio duration for actual time spent listening is recorded in the
   `QualifiedListening` receipt. Wrapped does **not** synthesize total minutes
   from song durations. Historical receipts lacking a timestamp are excluded

@@ -108,8 +108,8 @@ void main() {
       await tester.pump();
       expect(opened, 1);
 
-      await tester.ensureVisible(find.text('Очистить кеш внешних текстов'));
-      await tester.tap(find.text('Очистить кеш внешних текстов'));
+      await tester.ensureVisible(find.text('Очистить кеш внешних данных'));
+      await tester.tap(find.text('Очистить кеш внешних данных'));
       await tester.pump();
       expect(cleared, 1);
     },

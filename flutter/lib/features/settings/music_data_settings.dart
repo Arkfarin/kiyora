@@ -178,7 +178,7 @@ class _MusicDataSettingsState extends State<MusicDataSettings> {
                 OutlinedButton.icon(
                   onPressed: widget.onClearCache,
                   icon: const Icon(Icons.delete_outline),
-                  label: const Text('Очистить кеш внешних текстов'),
+                  label: const Text('Очистить кеш внешних данных'),
                 ),
             ],
           ),

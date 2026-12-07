@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/music_intelligence.dart' as mi;
 import '../../core/state/backend_controller.dart';
+import '../../core/state/enrichment_cache.dart';
 import '../../core/state/music_data_preferences.dart';
 import '../../core/state/music_data_scope.dart';
 import '../../core/state/music_network_policy.dart';
@@ -26,30 +31,33 @@ class TrackEnrichment extends StatefulWidget {
   State<TrackEnrichment> createState() => _TrackEnrichmentState();
 }
 
-class _EnrichmentResult {
-  const _EnrichmentResult({this.artist, this.artwork, this.recording});
-  final mi.ExternalArtist? artist;
-  final mi.ExternalArtwork? artwork;
-  final mi.ExternalRecording? recording;
-
-  bool get empty => artist == null && artwork == null && recording == null;
-}
-
 class _TrackEnrichmentState extends State<TrackEnrichment> {
   String? _requestKey;
-  String? _requestSession;
+  (String?, String?, String?)? _requestSession;
+  (String?, String?)? _trackOwner;
   int _requestEpoch = 0;
-  Future<_EnrichmentResult?>? _future;
+  Future<CachedEnrichment?>? _future;
   MusicDataPreferences? _currentPreferences;
+
+  (String?, String?, String?) get _sessionIdentity {
+    final session = widget.backend.session;
+    return (session?.sessionId, session?.profileId, session?.vaultId);
+  }
+
+  (String?, String?) get _owner {
+    final session = widget.backend.session;
+    return (session?.profileId, session?.vaultId);
+  }
 
   @override
   void initState() {
     super.initState();
     widget.backend.addListener(_backendChanged);
+    _trackOwner = _owner;
   }
 
   void _backendChanged() {
-    if (!mounted || _requestSession == widget.backend.session?.sessionId) {
+    if (!mounted || _requestSession == _sessionIdentity) {
       return;
     }
     // The same details route can outlive a profile switch. Never display
@@ -77,18 +85,25 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
     if (oldWidget.backend != widget.backend) {
       oldWidget.backend.removeListener(_backendChanged);
       widget.backend.addListener(_backendChanged);
+      _requestKey = null;
+    }
+    if (!identical(oldWidget.track, widget.track) ||
+        oldWidget.backend != widget.backend) {
+      _trackOwner = _owner;
     }
     _configure();
   }
 
   void _configure() {
-    final prefs = MusicDataScope.maybeOf(context)?.preferences;
+    final scope = MusicDataScope.maybeOf(context);
+    final prefs = scope?.preferences;
     _currentPreferences = prefs;
-    final session = widget.backend.session?.sessionId;
-    _requestSession = session;
+    final active = widget.backend.session;
+    final session = active?.sessionId;
+    _requestSession = _sessionIdentity;
     final wantArtist =
         prefs != null &&
-        prefs.artistPhotos &&
+        (prefs.artistPhotos || prefs.extraInfo) &&
         prefs.providerEnabled(MusicDataProvider.musicBrainz);
     final wantRecording =
         prefs != null &&
@@ -101,6 +116,7 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
         prefs.providerEnabled(MusicDataProvider.coverArtArchive) &&
         (widget.track.metadata.artworkDigest?.isEmpty ?? true);
     if (session == null ||
+        _trackOwner != _owner ||
         prefs == null ||
         (!wantArtist && !wantCover && !wantRecording)) {
       _requestEpoch++;
@@ -108,11 +124,35 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
       _future = null;
       return;
     }
-    final key =
-        '$session/${widget.track.id}/${widget.track.revision}/'
-        '$wantArtist/$wantCover/$wantRecording/'
-        '${prefs.artistPhotos}/${prefs.extraInfo}/${prefs.allowMobileData}/'
-        '${prefs.disabledProviders.join(',')}';
+    final cacheKey = EnrichmentCacheKey(
+      vaultId: active?.vaultId ?? '',
+      track: widget.track,
+      wikidata: prefs.providerEnabled(MusicDataProvider.wikidata),
+      commons:
+          prefs.artistPhotos &&
+          prefs.providerEnabled(MusicDataProvider.commons),
+    );
+    final root = scope?.cacheDirectory;
+    final candidate = root != null && active != null
+        ? EnrichmentCacheStore(directory: root, profileId: active.profileId)
+        : null;
+    final cache = candidate != null && candidate.supports(cacheKey)
+        ? candidate
+        : null;
+    final key = jsonEncode([
+      session,
+      active?.profileId,
+      cacheKey.identity,
+      root,
+      wantArtist,
+      wantCover,
+      wantRecording,
+      prefs.extraInfo,
+      prefs.allowMobileData,
+      cacheKey.wikidata,
+      cacheKey.commons,
+      prefs.disabledProviders.map((provider) => provider.name).toList()..sort(),
+    ]);
     if (_requestKey == key) return;
     _requestKey = key;
     final epoch = ++_requestEpoch;
@@ -121,6 +161,9 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
       track: widget.track.id,
       requestKey: key,
       requestEpoch: epoch,
+      sessionIdentity: _sessionIdentity,
+      cacheKey: cacheKey,
+      cache: cache,
       preferences: prefs,
       wantArtist: wantArtist,
       wantCover: wantCover,
@@ -128,34 +171,74 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
     );
   }
 
-  Future<_EnrichmentResult?> _lookup({
+  Future<CachedEnrichment?> _lookup({
     required String session,
     required String track,
     required String requestKey,
     required int requestEpoch,
+    required (String?, String?, String?) sessionIdentity,
+    required EnrichmentCacheKey cacheKey,
+    required EnrichmentCacheStore? cache,
     required MusicDataPreferences preferences,
     required bool wantArtist,
     required bool wantCover,
     required bool wantRecording,
   }) async {
-    if (!await MusicNetworkPolicy.allowsExternalLookup(preferences))
-      return null;
     bool current() =>
         mounted &&
         _requestEpoch == requestEpoch &&
         _requestKey == requestKey &&
-        widget.backend.session?.sessionId == session &&
+        _sessionIdentity == sessionIdentity &&
+        _trackOwner == _owner &&
         widget.track.id == track;
-    // Mobile connectivity/policy checks can await Android platform channels.
-    // If the user disabled a provider or changed profile meanwhile, no
-    // request should leave the device after that await.
+
+    // Rust looks up its current projected metadata, including optimistic local
+    // edits. Verify that it still matches this details panel before consuming
+    // disk data or associating a successful remote response with a cache key.
+    Future<bool> matchesRust() async {
+      if (cache == null) return current();
+      if (!current()) return false;
+      try {
+        final actual = await content.track(sessionId: session, trackId: track);
+        return current() &&
+            actual != null &&
+            EnrichmentCacheKey(
+                  vaultId: cacheKey.vaultId,
+                  track: actual,
+                  wikidata: cacheKey.wikidata,
+                  commons: cacheKey.commons,
+                ).identity ==
+                cacheKey.identity;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    final cached = cache == null
+        ? const CachedEnrichment()
+        : await cache.read(
+            cacheKey,
+            artist: wantArtist,
+            artwork: wantCover,
+            recording: wantRecording,
+          );
+    if (!await matchesRust()) return null;
+    final fetchArtist = wantArtist && cached.artist == null;
+    final fetchCover = wantCover && cached.artwork == null;
+    final fetchRecording = wantRecording && cached.recording == null;
+    if (!fetchArtist && !fetchCover && !fetchRecording) return cached;
+    // A local hit can be shown without mobile data consent or a live provider.
+    // Only the missing components can cause an HTTP request.
+    if (!await MusicNetworkPolicy.allowsExternalLookup(preferences)) {
+      return current() ? cached : null;
+    }
     if (!current()) return null;
     mi.ExternalArtist? artist;
     mi.ExternalArtwork? artwork;
     mi.ExternalRecording? recording;
     Object? failure;
     await Future.wait<void>([
-      if (wantArtist)
+      if (fetchArtist)
         () async {
           try {
             if (!current()) return;
@@ -168,7 +251,7 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
             failure = error;
           }
         }(),
-      if (wantCover)
+      if (fetchCover)
         () async {
           try {
             if (!current()) return;
@@ -181,7 +264,7 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
             failure = error;
           }
         }(),
-      if (wantRecording)
+      if (fetchRecording)
         () async {
           try {
             if (!current()) return;
@@ -195,20 +278,80 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
           }
         }(),
     ]);
-    // One provider can fail while another succeeds. Report errors only when
-    // neither source could supply trustworthy information.
-    if (!current()) return null;
-    if (artist == null &&
-        artwork == null &&
-        recording == null &&
-        failure != null) {
-      throw StateError('External enrichment is unavailable');
-    }
-    return _EnrichmentResult(
-      artist: artist,
+    if (!await matchesRust()) return null;
+    final fresh = CachedEnrichment(
+      artist: artist == null ? null : _filterArtist(artist!, cacheKey),
       artwork: artwork,
       recording: recording,
     );
+    if (cache != null && !fresh.empty) {
+      try {
+        await cache.put(cacheKey, fresh, isCurrent: current);
+      } catch (_) {
+        // A read-only disk or failed cache write never hides a Rust result.
+      }
+    }
+    if (!current()) return null;
+    final result = CachedEnrichment(
+      artist: fresh.artist ?? cached.artist,
+      artwork: fresh.artwork ?? cached.artwork,
+      recording: fresh.recording ?? cached.recording,
+    );
+    // One provider can fail while another succeeds, including a local hit.
+    if (result.empty && failure != null) {
+      throw StateError('External enrichment is unavailable');
+    }
+    return result;
+  }
+
+  mi.ExternalArtist _filterArtist(
+    mi.ExternalArtist artist,
+    EnrichmentCacheKey key,
+  ) {
+    final allowImage = key.wikidata && key.commons;
+    return mi.ExternalArtist(
+      name: artist.name,
+      country: artist.country,
+      disambiguation: artist.disambiguation,
+      description: key.wikidata ? artist.description : null,
+      image: allowImage ? artist.image : null,
+      imageMime: allowImage ? artist.imageMime : null,
+      imageAuthor: allowImage ? artist.imageAuthor : null,
+      imageLicense: allowImage ? artist.imageLicense : null,
+      imageLicenseUrl: allowImage ? artist.imageLicenseUrl : null,
+      source: artist.source,
+    );
+  }
+
+  Future<void> _openPublicLink(Uri uri) async {
+    // Both callers supply a URI already checked against the public provider
+    // allowlist; no URL is launched automatically.
+    try {
+      if (Platform.isLinux) {
+        final result = await Process.run('xdg-open', [uri.toString()]);
+        if (result.exitCode == 0) return;
+      } else if (Platform.isAndroid) {
+        await const MethodChannel('io.github.arkfarin.kiyora/host')
+            .invokeMethod<void>('openMusicDataUrl', uri.toString());
+        return;
+      }
+    } catch (_) {
+      // The browser or platform opener may be unavailable.
+    }
+    if (!mounted) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: uri.toString()));
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(const SnackBar(content: Text('Ссылка скопирована')));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('Не удалось открыть ссылку')),
+        );
+      }
+    }
   }
 
   Widget _source(BuildContext context, mi.EnrichmentSource source) {
@@ -220,10 +363,21 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
       if (source.license case final license? when license.trim().isNotEmpty)
         license.trim(),
     ];
-    return Text(
-      'Источник: ${parts.join(' · ')}',
-      style: Theme.of(context).textTheme.bodySmall
-          ?.copyWith(color: KiyoraColors.of(context).muted),
+    final uri = publicEnrichmentSourceUri(source);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'Источник: ${parts.join(' · ')}',
+          style: Theme.of(context).textTheme.bodySmall
+              ?.copyWith(color: KiyoraColors.of(context).muted),
+        ),
+        if (uri != null)
+          TextButton(
+            onPressed: () => unawaited(_openPublicLink(uri)),
+            child: const Text('Открыть источник'),
+          ),
+      ],
     );
   }
 
@@ -239,7 +393,7 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
   Widget build(BuildContext context) {
     final future = _future;
     if (future == null) return const SizedBox.shrink();
-    return FutureBuilder<_EnrichmentResult?>(
+    return FutureBuilder<CachedEnrichment?>(
       future: future,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done) {
@@ -290,6 +444,9 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
         final artist = info.artist;
         final artwork = info.artwork;
         final recording = info.recording;
+        final imageLicenseUri = publicEnrichmentLicenseUri(
+          artist?.imageLicenseUrl,
+        );
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -337,10 +494,19 @@ class _TrackEnrichmentState extends State<TrackEnrichment> {
               const SizedBox(height: KiyoraMetrics.space8),
               _source(context, artist.source),
               if (artist.imageLicense case final license?
-                  when prefs.artistPhotos && license.trim().isNotEmpty)
+                  when prefs.artistPhotos &&
+                      artist.image != null &&
+                      license.trim().isNotEmpty)
                 Text(
                   'Изображение: ${artist.imageAuthor ?? 'Wikimedia Commons'} · $license',
                   style: Theme.of(context).textTheme.bodySmall,
+                ),
+              if (artist.image != null &&
+                  prefs.artistPhotos &&
+                  imageLicenseUri != null)
+                TextButton(
+                  onPressed: () => unawaited(_openPublicLink(imageLicenseUri)),
+                  child: const Text('Открыть лицензию изображения'),
                 ),
             ],
             if (recording != null && prefs.extraInfo) ...[

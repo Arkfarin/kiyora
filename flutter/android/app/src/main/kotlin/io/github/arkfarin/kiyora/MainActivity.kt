@@ -106,6 +106,21 @@ class MainActivity : FlutterActivity() {
                             }
                         }
                     }
+                    "openMusicDataUrl" -> {
+                        val target = call.arguments as? String
+                        if (!MusicDataLinkPolicy.allowed(target)) {
+                            result.error("INVALID_URL", "Only trusted public music metadata links may be opened", null)
+                        } else {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                                result.success(null)
+                            } catch (_: ActivityNotFoundException) {
+                                result.error("NO_BROWSER", "No browser available", null)
+                            } catch (_: SecurityException) {
+                                result.error("NO_BROWSER", "Browser cannot be opened", null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }

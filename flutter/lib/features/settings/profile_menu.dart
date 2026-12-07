@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/state/backend_controller.dart';
+import '../../core/state/enrichment_cache.dart';
+import '../../core/state/music_data_scope.dart';
 import '../../core/theme/kiyora_theme.dart';
 
 /// A single place to find account switching, a new local profile and logout.
@@ -332,6 +334,7 @@ Future<void> confirmDeleteProfile(
   String id,
   String name,
 ) async {
+  final cacheDirectory = MusicDataScope.maybeOf(context)?.cacheDirectory;
   final confirmed = await showDialog<bool>(
     context: context,
     builder: (context) => AlertDialog(
@@ -355,5 +358,21 @@ Future<void> confirmDeleteProfile(
       ],
     ),
   );
-  if (confirmed == true && !backend.busy) await backend.deleteProfile(id);
+  if (confirmed == true && !backend.busy) {
+    await backend.deleteProfile(id);
+    // BackendController.action catches API failures and refreshes the profile
+    // list. Only a confirmed deletion may erase this profile's local public
+    // metadata, which lives outside the Rust profile directory.
+    if (cacheDirectory != null &&
+        !backend.profiles.any((profile) => profile.id == id)) {
+      try {
+        await EnrichmentCacheStore(
+          directory: cacheDirectory,
+          profileId: id,
+        ).clear();
+      } catch (_) {
+        // Failure to clear a disposable cache must not undo profile deletion.
+      }
+    }
+  }
 }

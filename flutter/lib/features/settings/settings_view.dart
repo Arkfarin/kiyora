@@ -12,6 +12,7 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/music_data_preferences.dart';
 import '../../core/state/music_data_scope.dart';
 import '../../core/state/lyrics_cache.dart';
+import '../../core/state/enrichment_cache.dart';
 import '../../core/shortcuts/music_shortcuts.dart';
 import 'shortcut_settings.dart';
 import 'audio_controls_page.dart';
@@ -292,9 +293,9 @@ class _SettingsViewState extends State<SettingsView> {
     }
   }
 
-  /// Remove provider-fetched lyrics for the active profile only. Lyrics the
-  /// listener edited manually are preserved by the cache store.
-  Future<void> _clearExternalLyrics() async {
+  /// Remove provider-fetched public information for this profile. Lyrics the
+  /// listener edited manually are preserved by the separate lyrics store.
+  Future<void> _clearExternalDataCache() async {
     final session = b.session?.sessionId;
     final profile = b.session?.profileId;
     final root = MusicDataScope.maybeOf(context)?.cacheDirectory;
@@ -305,15 +306,16 @@ class _SettingsViewState extends State<SettingsView> {
       return;
     }
     try {
-      await LyricsCacheStore(
-        directory: root,
-        profileId: profile,
-      ).clearExternalOnly();
+      await Future.wait<void>([
+        LyricsCacheStore(directory: root, profileId: profile)
+            .clearExternalOnly(),
+        EnrichmentCacheStore(directory: root, profileId: profile).clear(),
+      ]);
       if (mounted && b.session?.sessionId == session) {
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           const SnackBar(
             content: Text(
-              'Сохранённые тексты из внешних источников очищены. Ваши правки сохранены.',
+              'Кеш внешних музыкальных данных очищен. Ваши тексты и правки сохранены.',
             ),
           ),
         );
@@ -725,7 +727,7 @@ class _SettingsViewState extends State<SettingsView> {
                     b.hasLibrary &&
                         !b.switchingProfile &&
                         MusicDataScope.maybeOf(context)?.cacheDirectory != null
-                    ? () => unawaited(_clearExternalLyrics())
+                    ? () => unawaited(_clearExternalDataCache())
                     : null,
                 onRefreshMissing:
                     b.hasLibrary &&
