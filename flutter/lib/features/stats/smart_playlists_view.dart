@@ -2,7 +2,8 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/theme/kiyora_theme.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
+
 import 'smart_playlist_definitions_store.dart';
 
 @immutable
@@ -619,9 +620,9 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
           ),
           Align(
             alignment: Alignment.centerLeft,
-            child: TextButton(
+            child: ObsidianButton(
               onPressed: _definitionsBusy ? null : _readDefinitions,
-              child: const Text('Повторить загрузку коллекций'),
+              label: 'Повторить загрузку коллекций',
             ),
           ),
         ],
@@ -631,20 +632,13 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
             child: Text('Нет сохранённых коллекций.'),
           ),
         for (final definition in _definitions)
-          ListTile(
-            contentPadding: EdgeInsets.zero,
+          SettingsTile(
             selected: definition.id == _selectedDefinition,
-            leading: const Icon(Icons.auto_awesome_outlined),
-            title: Text(
-              definition.name,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Text(
-              definition.id == _selectedDefinition
-                  ? 'Открытая коллекция'
-                  : 'Открыть и обновить подборку',
-            ),
+            icon: Icons.auto_awesome_outlined,
+            title: definition.name,
+            description: definition.id == _selectedDefinition
+                ? 'Открытая коллекция'
+                : 'Открыть и обновить подборку',
             onTap: _definitionsBusy ? null : () => _openDefinition(definition),
             trailing: PopupMenuButton<String>(
               tooltip: 'Действия: ${definition.name}',
@@ -789,9 +783,9 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                             _field('Название списка избранного', _favorite),
                           ),
                           field(
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Только скачанные'),
+                            SettingsSwitchTile(
+                              icon: Icons.download_outlined,
+                              title: 'Только скачанные',
                               value: _offline,
                               onChanged: (value) {
                                 _offline = value;
@@ -809,15 +803,15 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                         ),
                       ),
                       const SizedBox(height: KiyoraMetrics.space16),
-                      Wrap(
-                        spacing: KiyoraMetrics.space12,
-                        runSpacing: KiyoraMetrics.space8,
+                      ActionGroup(
+                        minActionWidth: 160,
                         children: [
-                          FilledButton(
+                          ObsidianButton(
                             onPressed: _apply,
-                            child: const Text('Применить'),
+                            label: 'Применить',
+                            variant: ObsidianButtonVariant.primary,
                           ),
-                          OutlinedButton(
+                          ObsidianButton(
                             onPressed: () {
                               setState(() {
                                 _clearFields();
@@ -825,10 +819,10 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                                 _start(const SmartPlaylistRulesUi());
                               });
                             },
-                            child: const Text('Сбросить'),
+                            label: 'Сбросить',
                           ),
                           if (widget.definitions != null) ...[
-                            OutlinedButton.icon(
+                            ObsidianButton(
                               onPressed:
                                   _definitionsBusy ||
                                       _definitionsFailed ||
@@ -837,11 +831,11 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                                               .maxDefinitions
                                   ? null
                                   : () => _saveDefinition(),
-                              icon: const Icon(Icons.save_outlined),
-                              label: const Text('Сохранить текущие правила'),
+                              icon: Icons.save_outlined,
+                              label: 'Сохранить текущие правила',
                             ),
                             if (_selectedDefinition != null)
-                              OutlinedButton(
+                              ObsidianButton(
                                 onPressed:
                                     _definitionsBusy || _definitionsFailed
                                     ? null
@@ -850,7 +844,7 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                                           (d) => d.id == _selectedDefinition,
                                         ),
                                       ),
-                                child: const Text('Обновить правила коллекции'),
+                                label: 'Обновить правила коллекции',
                               ),
                           ],
                         ],
@@ -865,31 +859,32 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                       ),
                       if (widget.onPlayCollection != null) ...[
                         const SizedBox(height: KiyoraMetrics.space12),
-                        Wrap(
-                          spacing: KiyoraMetrics.space8,
-                          runSpacing: KiyoraMetrics.space8,
+                        ActionGroup(
+                          minActionWidth: 156,
                           children: [
-                            FilledButton.icon(
+                            ObsidianButton(
+                              variant: ObsidianButtonVariant.primary,
                               onPressed: _dirty || _preparing
                                   ? null
                                   : () => _playCollection(false),
-                              icon: const Icon(Icons.play_arrow),
-                              label: const Text('Слушать всё'),
+                              icon: Icons.play_arrow,
+                              label: 'Слушать всё',
                             ),
-                            OutlinedButton.icon(
+                            ObsidianButton(
                               onPressed: _dirty || _preparing
                                   ? null
                                   : () => _playCollection(true),
-                              icon: const Icon(Icons.shuffle),
-                              label: const Text('Перемешать'),
+                              icon: Icons.shuffle,
+                              label: 'Перемешать',
                             ),
                             if (_preparing && !_installing)
-                              TextButton(
+                              ObsidianButton(
+                                variant: ObsidianButtonVariant.subtle,
                                 onPressed: () {
                                   if (!_installing)
                                     setState(_cancelPlaybackPreparation);
                                 },
-                                child: const Text('Отмена'),
+                                label: 'Отмена',
                               ),
                           ],
                         ),
@@ -936,18 +931,13 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                 itemCount: _tracks.length,
                 itemBuilder: (context, index) {
                   final track = _tracks[index];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: const Icon(Icons.music_note),
-                    title: Text(
-                      track.title.isEmpty ? 'Без названия' : track.title,
-                    ),
-                    subtitle: Text(
-                      [
-                        track.artist,
-                        track.album,
-                      ].where((value) => value.isNotEmpty).join(' · '),
-                    ),
+                  return KiyoraTrackRow(
+                    artwork: const ObsidianArtwork(),
+                    title: track.title.isEmpty ? 'Без названия' : track.title,
+                    artist: [
+                      track.artist,
+                      track.album,
+                    ].where((value) => value.isNotEmpty).join(' · '),
                     trailing: Text(_duration(track.durationMs)),
                     onTap: widget.onTrackTap == null
                         ? null
@@ -983,9 +973,9 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                         liveRegion: true,
                         child: const Text('Не удалось загрузить треки.'),
                       ),
-                      TextButton(
+                      ObsidianButton(
                         onPressed: () => setState(() => _fetch(_retryOffset)),
-                        child: const Text('Повторить'),
+                        label: 'Повторить',
                       ),
                     ] else ...[
                       if (_tracks.isEmpty)
@@ -1004,9 +994,9 @@ class _SmartPlaylistsViewState extends State<SmartPlaylistsView> {
                           'Достигнут предел сканирования. Результаты могут быть неполными.',
                         ),
                       if (_next != null)
-                        OutlinedButton(
+                        ObsidianButton(
                           onPressed: () => setState(() => _fetch(_next!)),
-                          child: const Text('Продолжить поиск'),
+                          label: 'Продолжить поиск',
                         ),
                     ],
                   ],

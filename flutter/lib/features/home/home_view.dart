@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
@@ -7,8 +8,6 @@ import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/widgets/artwork.dart';
-import '../../core/widgets/kiyora_controls.dart';
-import '../../core/theme/kiyora_theme.dart';
 import '../library/track_actions.dart';
 
 class HomeView extends StatefulWidget {
@@ -203,7 +202,7 @@ class _HomeViewState extends State<HomeView> {
           child: Row(
             children: [
               Expanded(child: Text('$title: ${userErrorMessage(error)}')),
-              TextButton(onPressed: retry, child: const Text('Повторить')),
+              ObsidianButton(onPressed: retry, label: 'Повторить'),
             ],
           ),
         ),
@@ -253,67 +252,27 @@ class _HomeViewState extends State<HomeView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (widget.mobile) ...[
-                  Text(
-                    greeting,
-                    style: Theme.of(context).textTheme.headlineMedium
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 16),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final width = constraints.maxWidth < 280
-                          ? constraints.maxWidth
-                          : (constraints.maxWidth - 8) / 2;
-                      return Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          _QuickLink(
-                            width: width,
-                            title: 'Любимое',
-                            icon: Icons.favorite,
-                            onTap: () => nav.go(
-                              const MusicLocation(Destination.favorites),
-                            ),
-                          ),
-                          _QuickLink(
-                            width: width,
-                            title: 'Добавить музыку',
-                            icon: Icons.add,
-                            onTap: () => nav.go(
-                              const MusicLocation(Destination.imports),
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-                ] else ...[
-                  Wrap(
-                    spacing: 8,
-                    children: [
-                      const Chip(label: Text('Музыка')),
-                      ActionChip(
-                        label: const Text('Любимые композиции'),
-                        onPressed: () =>
-                            nav.go(const MusicLocation(Destination.favorites)),
-                      ),
-                      ActionChip(
-                        label: const Text('Добавить музыку'),
-                        onPressed: () =>
-                            nav.go(const MusicLocation(Destination.imports)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                  Text(
-                    greeting,
-                    style: Theme.of(context).textTheme.headlineMedium
-                        ?.copyWith(fontWeight: FontWeight.w800),
-                  ),
-                  const SizedBox(height: 20),
-                ],
+                AdaptiveToolbar(title: greeting),
+                const SizedBox(height: KiyoraMetrics.space16),
+                ActionGroup(
+                  minActionWidth: 160,
+                  children: [
+                    ObsidianButton(
+                      label: widget.mobile ? 'Любимое' : 'Любимые композиции',
+                      icon: Icons.favorite,
+                      onPressed: () =>
+                          nav.go(const MusicLocation(Destination.favorites)),
+                    ),
+                    ObsidianButton(
+                      label: 'Добавить музыку',
+                      icon: Icons.add,
+                      variant: ObsidianButtonVariant.primary,
+                      onPressed: () =>
+                          nav.go(const MusicLocation(Destination.imports)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: KiyoraMetrics.space20),
                 _playlistTiles(nav),
               ],
             ),
@@ -440,10 +399,7 @@ class _HomeViewState extends State<HomeView> {
             return Row(
               children: [
                 Expanded(child: Text(userErrorMessage(snapshot.error))),
-                TextButton(
-                  onPressed: _retryPlaylists,
-                  child: const Text('Повторить'),
-                ),
+                ObsidianButton(onPressed: _retryPlaylists, label: 'Повторить'),
               ],
             );
           }
@@ -458,78 +414,35 @@ class _HomeViewState extends State<HomeView> {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (widget.mobile) ...[
-                const SizedBox(height: 20),
-                Text(
-                  'Ваши плейлисты',
-                  style: Theme.of(context).textTheme.titleLarge
-                      ?.copyWith(fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 12),
-              ],
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final columns = widget.mobile && constraints.maxWidth < 280
-                      ? 1
-                      : constraints.maxWidth > 750
-                      ? 3
-                      : 2;
-                  final width =
-                      (constraints.maxWidth - 8 * (columns - 1)) / columns;
-                  return Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final playlist in playlists)
-                        SizedBox(
-                          width: width,
-                          height: 64,
-                          child: Material(
-                            color: KiyoraColors.of(context).card,
-                            borderRadius: BorderRadius.circular(
-                              KiyoraMetrics.surfaceRadius,
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: InkWell(
-                              onTap: () => nav.go(
-                                MusicLocation(
-                                  Destination.playlist,
-                                  id: playlist.id,
-                                  title: playlist.title,
-                                ),
-                              ),
-                              child: Row(
-                                children: [
-                                  SizedBox.square(
-                                    dimension: widget.mobile
-                                        ? KiyoraMetrics.artworkRow
-                                        : KiyoraMetrics.playlistRowHeight,
-                                    child: const Icon(
-                                      Icons.playlist_play,
-                                      size: 28,
-                                    ),
-                                  ),
-                                  Expanded(
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(right: 8),
-                                      child: Text(
-                                        playlist.title,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
+              const KiyoraSectionHeader(title: 'Ваши плейлисты'),
+              const SizedBox(height: KiyoraMetrics.space12),
+              ResponsiveGrid(
+                minItemWidth:
+                    180 *
+                    MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.5),
+                maxColumns: 3,
+                children: [
+                  for (final playlist in playlists)
+                    Material(
+                      color: KiyoraColors.of(context).card,
+                      borderRadius: BorderRadius.circular(
+                        KiyoraMetrics.surfaceRadius,
+                      ),
+                      child: KiyoraPlaylistRow(
+                        title: playlist.title,
+                        artwork: const ObsidianArtwork(
+                          child: Icon(Icons.playlist_play),
+                        ),
+                        onTap: () => nav.go(
+                          MusicLocation(
+                            Destination.playlist,
+                            id: playlist.id,
+                            title: playlist.title,
                           ),
                         ),
-                    ],
-                  );
-                },
+                      ),
+                    ),
+                ],
               ),
             ],
           );
@@ -626,9 +539,12 @@ class _HomeViewState extends State<HomeView> {
               ),
               const SizedBox(height: 12),
               SizedBox(
-                height: widget.mobile
-                    ? 164 + MediaQuery.textScalerOf(context).scale(38)
-                    : 236,
+                height:
+                    (widget.mobile
+                        ? KiyoraMetrics.artworkGridMobile
+                        : KiyoraMetrics.artworkGridDesktop) +
+                    KiyoraMetrics.space24 +
+                    MediaQuery.textScalerOf(context).scale(82),
                 child: ListView.separated(
                   key: PageStorageKey((
                     'home-collection',
@@ -647,53 +563,6 @@ class _HomeViewState extends State<HomeView> {
           ),
         ),
       );
-}
-
-class _QuickLink extends StatelessWidget {
-  const _QuickLink({
-    required this.width,
-    required this.title,
-    required this.icon,
-    required this.onTap,
-  });
-  final double width;
-  final String title;
-  final IconData icon;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    return SizedBox(
-      width: width,
-      child: Material(
-        color: colors.surfaceContainerHighest,
-        borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: onTap,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 64),
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Row(
-                children: [
-                  Icon(icon, color: colors.onSurface),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      title,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _TrackCard extends StatefulWidget {
@@ -719,68 +588,43 @@ class _TrackCardState extends State<_TrackCard> {
   Widget build(BuildContext context) => MouseRegion(
     onEnter: (_) => setState(() => _hover = true),
     onExit: (_) => setState(() => _hover = false),
-    child: SizedBox(
-      width: widget.mobile ? 144 : 176,
-      child: Material(
-        color: _hover ? KiyoraColors.of(context).hover : Colors.transparent,
-        borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
-        child: InkWell(
-          onTap: widget.onTap,
-          onLongPress: widget.onMenu,
-          borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
-          child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Stack(
-                  children: [
-                    MusicArtwork(
-                      sessionId: widget.sessionId,
-                      trackId: widget.track.id,
-                      digest: widget.track.artworkDigest,
-                      size: widget.mobile
-                          ? KiyoraMetrics.artworkGridMobile
-                          : KiyoraMetrics.artworkGridDesktop,
-                    ),
-                    if (widget.mobile)
-                      Positioned(
-                        right: 2,
-                        bottom: 2,
-                        child: IconButton.filledTonal(
-                          tooltip: 'Действия с композицией',
-                          onPressed: widget.onMenu,
-                          icon: const Icon(Icons.more_horiz),
-                        ),
-                      )
-                    else if (_hover)
-                      Positioned(
-                        right: 8,
-                        bottom: 8,
-                        child: IconButton.filled(
-                          tooltip: 'Воспроизвести',
-                          onPressed: widget.onTap,
-                          icon: const Icon(Icons.play_arrow),
-                        ),
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  widget.track.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600),
-                ),
-                Text(
-                  widget.track.artist,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
+    child: GestureDetector(
+      onLongPress: widget.onMenu,
+      child: KiyoraMediaCard(
+        width: widget.mobile ? 144 : 176,
+        title: widget.track.title,
+        subtitle: widget.track.artist,
+        onTap: widget.onTap,
+        artwork: Stack(
+          fit: StackFit.expand,
+          children: [
+            MusicArtwork(
+              sessionId: widget.sessionId,
+              trackId: widget.track.id,
+              digest: widget.track.artworkDigest,
+              size: widget.mobile
+                  ? KiyoraMetrics.artworkGridMobile
+                  : KiyoraMetrics.artworkGridDesktop,
             ),
-          ),
+            if (widget.mobile || _hover)
+              Positioned(
+                right: KiyoraMetrics.space4,
+                bottom: KiyoraMetrics.space4,
+                child: Material(
+                  color: KiyoraColors.of(context).panel,
+                  borderRadius: BorderRadius.circular(
+                    KiyoraMetrics.controlRadius,
+                  ),
+                  child: KiyoraIconButton(
+                    tooltip: widget.mobile
+                        ? 'Действия с композицией'
+                        : 'Воспроизвести',
+                    onPressed: widget.mobile ? widget.onMenu : widget.onTap,
+                    icon: widget.mobile ? Icons.more_horiz : Icons.play_arrow,
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     ),
@@ -801,43 +645,20 @@ class _CatalogCard extends StatelessWidget {
   final VoidCallback onTap;
   final bool round, mobile;
   @override
-  Widget build(BuildContext context) => SizedBox(
+  Widget build(BuildContext context) => KiyoraMediaCard(
     width: mobile ? 144 : 176,
-    child: InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: mobile ? 128 : 160,
-              height: mobile ? 128 : 160,
-              decoration: BoxDecoration(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                shape: round ? BoxShape.circle : BoxShape.rectangle,
-                borderRadius: round
-                    ? null
-                    : BorderRadius.circular(mobile ? 12 : 0),
-              ),
-              child: Icon(icon, size: 64),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-        ),
+    title: title,
+    subtitle: subtitle,
+    onTap: onTap,
+    artwork: Container(
+      decoration: BoxDecoration(
+        color: KiyoraColors.of(context).card,
+        shape: round ? BoxShape.circle : BoxShape.rectangle,
+        borderRadius: round
+            ? null
+            : BorderRadius.circular(KiyoraMetrics.surfaceRadius),
       ),
+      child: Icon(icon, size: KiyoraMetrics.space48),
     ),
   );
 }

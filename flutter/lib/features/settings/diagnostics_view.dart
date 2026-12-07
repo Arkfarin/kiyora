@@ -3,9 +3,9 @@ import 'dart:convert';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../../core/notifications/diagnostics.dart';
-import '../../core/theme/kiyora_theme.dart';
 
 /// Safe, bounded local diagnostics. Entries contain only application-owned
 /// event codes, never exception messages or Telegram session details.
@@ -101,37 +101,25 @@ class _DiagnosticsViewState extends State<DiagnosticsView> {
             style: textTheme.bodySmall,
           ),
           const SizedBox(height: KiyoraMetrics.space12),
-          Wrap(
-            spacing: KiyoraMetrics.space8,
-            runSpacing: KiyoraMetrics.space8,
+          ActionGroup(
+            minActionWidth: 160,
             children: [
-              OutlinedButton.icon(
+              ObsidianButton(
+                label: 'Скопировать',
                 onPressed: events.isEmpty ? null : _copy,
-                icon: const Icon(
-                  Icons.copy_outlined,
-                  size: KiyoraMetrics.iconNormal,
-                ),
-                label: const Text('Скопировать'),
+                icon: Icons.copy_outlined,
               ),
-              OutlinedButton.icon(
+              ObsidianButton(
+                label: 'Экспорт',
                 onPressed: events.isEmpty || _exporting ? null : _export,
-                icon: const Icon(
-                  Icons.save_alt_outlined,
-                  size: KiyoraMetrics.iconNormal,
-                ),
-                label: const Text('Экспорт'),
+                loading: _exporting,
+                icon: Icons.save_alt_outlined,
               ),
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: Theme.of(context).colorScheme.error,
-                  minimumSize: const Size(0, KiyoraMetrics.interactiveTarget),
-                ),
+              ObsidianButton(
+                label: 'Очистить',
+                variant: ObsidianButtonVariant.destructive,
                 onPressed: events.isEmpty ? null : _clear,
-                icon: const Icon(
-                  Icons.delete_outline,
-                  size: KiyoraMetrics.iconNormal,
-                ),
-                label: const Text('Очистить'),
+                icon: Icons.delete_outline,
               ),
             ],
           ),

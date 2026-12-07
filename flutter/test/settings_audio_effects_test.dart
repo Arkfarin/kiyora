@@ -106,6 +106,20 @@ void main() {
     await tester.pump();
   }
 
+  Future<void> openPlayback(WidgetTester tester) async {
+    final category = find.byKey(const ValueKey('settings-category-playback'));
+    await tester.scrollUntilVisible(
+      category,
+      250,
+      scrollable: find.descendant(
+        of: find.byKey(const PageStorageKey('settings-directory')),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.tap(category);
+    await tester.pump();
+  }
+
   testWidgets('audio effects update profile without blocking global player', (
     tester,
   ) async {
@@ -115,16 +129,14 @@ void main() {
       const api.AudioEffects(crossfadeMs: 0, normalization: false),
     );
     await tester.pump();
-    await tester.scrollUntilVisible(find.text('Crossfade между треками'), 330);
-    await tester.pump();
-    await tester.tap(find.text('Выключен (Gapless)'));
+    await openPlayback(tester);
+    await tester.tap(find.text('Crossfade между треками'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('2 секунды').last);
     await tester.pumpAndSettle();
     expect(native.saves, [
       (session: 'first-session', crossfade: 2000, normalization: false),
     ]);
-    await tester.scrollUntilVisible(find.text('Нормализация громкости'), 240);
     await tester.tap(find.text('Нормализация громкости'));
     await tester.pumpAndSettle();
     expect(native.saves.last, (
@@ -153,12 +165,36 @@ void main() {
       const api.AudioEffects(crossfadeMs: 500, normalization: false),
     );
     await tester.pump();
-    await tester.scrollUntilVisible(find.text('Crossfade между треками'), 330);
-    await tester.pump();
+    await openPlayback(tester);
     expect(find.text('0,5 секунды'), findsOneWidget);
     expect(find.text('5 секунд'), findsNothing);
     expect(native.saves, isEmpty);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('selection opened for old profile cannot save to new profile', (
+    tester,
+  ) async {
+    await mount(tester);
+    native.reads.single.$2.complete(
+      const api.AudioEffects(crossfadeMs: 0, normalization: false),
+    );
+    await tester.pump();
+    await openPlayback(tester);
+    await tester.tap(find.text('Crossfade между треками'));
+    await tester.pumpAndSettle();
+    backend.session = _second;
+    backend.clearError();
+    await tester.pump();
+    native.reads.last.$2.complete(
+      const api.AudioEffects(crossfadeMs: 500, normalization: false),
+    );
+    await tester.pump();
+    await tester.tap(find.text('2 секунды'));
+    await tester.pumpAndSettle();
+    expect(native.saves, isEmpty);
+    expect(find.text('0,5 секунды'), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 }

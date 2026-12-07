@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show ObsidianButton;
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/audio_controls.dart' as audio;
@@ -299,8 +300,8 @@ void main() {
       await mount(tester);
       expect(
         tester
-            .widget<OutlinedButton>(
-              find.widgetWithText(OutlinedButton, '5 мин'),
+            .widget<ObsidianButton>(
+              find.widgetWithText(ObsidianButton, '5 мин'),
             )
             .onPressed,
         isNull,

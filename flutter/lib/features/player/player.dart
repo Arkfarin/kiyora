@@ -1,6 +1,8 @@
 import 'dart:math' as math;
+import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
@@ -11,7 +13,8 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/widgets/selected_builder.dart';
-import '../../core/theme/kiyora_motion.dart';
+import '../../core/bridge/generated/api/auth.dart' as auth;
+import '../settings/audio_controls_page.dart';
 import '../library/track_actions.dart';
 import '../library/track_details.dart';
 import 'external_track_art.dart';
@@ -27,10 +30,12 @@ class PlaybackProgress extends StatefulWidget {
     required this.backend,
     this.compact = false,
     this.showRemaining = false,
+    this.waveform = const [],
   });
   final BackendController backend;
   final bool compact;
   final bool showRemaining;
+  final List<double> waveform;
   @override
   State<PlaybackProgress> createState() => _PlaybackProgressState();
 }
@@ -212,7 +217,11 @@ class _PlaybackProgressState extends State<PlaybackProgress>
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            slider,
+            ObsidianWaveformTrack(
+              samples: widget.waveform,
+              progress: duration > 0 ? (value / duration).clamp(0.0, 1.0) : 0,
+              slider: slider,
+            ),
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               child: Row(
@@ -261,6 +270,50 @@ class TransportControls extends StatelessWidget {
       final state = backend.playback.value;
       final enabled = q != null && q.total > BigInt.zero;
       final accent = Theme.of(context).colorScheme.primary;
+      if (large)
+        return ObsidianTransport(
+          playing: playbackWantsAudio(state),
+          buffering: state is api.Playback_Buffering,
+          shuffle: q?.shuffle == true,
+          repeat: q?.repeat != null && q?.repeat != api.Repeat.off,
+          repeatOne: q?.repeat == api.Repeat.one,
+          shuffleTooltip: q?.shuffle == true
+              ? 'Выключить перемешивание'
+              : 'Перемешать',
+          repeatTooltip: switch (q?.repeat) {
+            api.Repeat.off => 'Включить повтор очереди',
+            api.Repeat.all => 'Повторять композицию',
+            _ => 'Выключить повтор',
+          },
+          onToggle: !enabled
+              ? null
+              : () {
+                  HapticFeedback.selectionClick();
+                  backend.togglePlayback();
+                },
+          onPrevious: !enabled
+              ? null
+              : () => backend.transport(const api.Transport.previous()),
+          onNext: !enabled
+              ? null
+              : () => backend.transport(const api.Transport.next()),
+          onShuffle: !enabled
+              ? null
+              : () => backend.editQueue(
+                  api.QueueEdit.shuffle(enabled: !q.shuffle),
+                ),
+          onRepeat: !enabled
+              ? null
+              : () => backend.editQueue(
+                  api.QueueEdit.repeat(
+                    mode: switch (q.repeat) {
+                      api.Repeat.off => api.Repeat.all,
+                      api.Repeat.all => api.Repeat.one,
+                      api.Repeat.one => api.Repeat.off,
+                    },
+                  ),
+                ),
+        );
       final controls = <Widget>[
         IconButton(
           tooltip: q?.shuffle == true
@@ -289,7 +342,7 @@ class TransportControls extends StatelessWidget {
             tooltip: playbackWantsAudio(state) ? 'Пауза' : 'Воспроизвести',
             style: IconButton.styleFrom(
               backgroundColor: Theme.of(context).colorScheme.primary,
-              foregroundColor: Colors.white,
+              foregroundColor: Theme.of(context).colorScheme.onPrimary,
             ),
             onPressed: !enabled
                 ? null
@@ -577,7 +630,7 @@ class PlayerBar extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: Material(
             color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
             clipBehavior: Clip.antiAlias,
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -735,6 +788,112 @@ class _MiniPlayerSwipeState extends State<_MiniPlayerSwipe> {
   );
 }
 
+/// One optional local waveform request for the active track. Track/profile
+/// changes and route disposal cancel stale work; seek and playback remain live.
+class _TrackWaveformProgress extends StatefulWidget {
+  const _TrackWaveformProgress({required this.backend, required this.track});
+  final BackendController backend;
+  final content.TrackDetail? track;
+  @override
+  State<_TrackWaveformProgress> createState() => _TrackWaveformProgressState();
+}
+
+class _TrackWaveformProgressState extends State<_TrackWaveformProgress> {
+  (String, String, String)? _key;
+  auth.Operation? _operation;
+  Timer? _retry;
+  int _generation = 0;
+  List<double> _samples = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    widget.backend.jobRevision.addListener(_jobChanged);
+    _refresh();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TrackWaveformProgress oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != widget.backend) {
+      oldWidget.backend.jobRevision.removeListener(_jobChanged);
+      widget.backend.jobRevision.addListener(_jobChanged);
+      _key = null;
+    }
+    _refresh();
+  }
+
+  void _jobChanged() {
+    if (_samples.isNotEmpty || _key == null) return;
+    _retry?.cancel();
+    _retry = Timer(const Duration(seconds: 1), () => _refresh(retry: true));
+  }
+
+  void _refresh({bool retry = false}) {
+    final track = widget.track;
+    final session = widget.backend.session?.sessionId;
+    final key = session == null || track == null || track.sources.isEmpty
+        ? null
+        : (session, track.id, track.revision);
+    if (key == _key && !retry) return;
+    if (retry && (_operation != null || _samples.isNotEmpty)) return;
+    _retry?.cancel();
+    _key = key;
+    _samples = const [];
+    final generation = ++_generation;
+    final old = _operation;
+    _operation = null;
+    if (old != null) unawaited(old.cancel());
+    if (key != null) unawaited(_load(key, generation));
+  }
+
+  Future<void> _load((String, String, String) key, int generation) async {
+    auth.Operation? operation;
+    bool current() =>
+        mounted &&
+        generation == _generation &&
+        _key == key &&
+        widget.backend.session?.sessionId == key.$1 &&
+        widget.backend.currentTrack.value?.id == key.$2;
+    try {
+      operation = await auth.Operation.newInstance();
+      if (!current()) return;
+      _operation = operation;
+      final samples = await content.cachedWaveform(
+        sessionId: key.$1,
+        trackId: key.$2,
+        operation: operation,
+      );
+      if (current() && samples != null && samples.isNotEmpty) {
+        setState(() => _samples = List<double>.unmodifiable(samples));
+      }
+    } catch (_) {
+      // Optional local preview. A missing/corrupt/unsupported cache file
+      // must not report an error, initiate a download, or block playback.
+    } finally {
+      if (identical(_operation, operation)) _operation = null;
+      if (operation != null) await operation.cancel();
+    }
+  }
+
+  @override
+  void dispose() {
+    ++_generation;
+    _retry?.cancel();
+    widget.backend.jobRevision.removeListener(_jobChanged);
+    final operation = _operation;
+    if (operation != null) unawaited(operation.cancel());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => PlaybackProgress(
+    backend: widget.backend,
+    showRemaining: true,
+    waveform: _samples,
+  );
+}
+
 class FullscreenPlayer extends StatefulWidget {
   const FullscreenPlayer({
     super.key,
@@ -841,7 +1000,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
       },
       child: Center(
         child: ClipRRect(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
           child: track == null
               ? MusicArtwork(sessionId: b.sessionId, trackId: null, size: size)
               : Hero(
@@ -891,6 +1050,13 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
+                  if (track?.metadata.album.isNotEmpty == true)
+                    Text(
+                      track!.metadata.album,
+                      style: theme.textTheme.bodySmall,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
                 ],
               ),
             ),
@@ -943,15 +1109,27 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                   );
           },
         ),
-        PlaybackProgress(backend: b, showRemaining: true),
+        _TrackWaveformProgress(backend: b, track: track),
         const SizedBox(height: 12),
         TransportControls(backend: b, large: true),
         const SizedBox(height: 18),
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          runSpacing: 8,
-          children: [
-            TextButton.icon(
+        AdaptiveActionBar(
+          primary: ObsidianButton(
+            label: 'Очередь',
+            icon: Icons.queue_music_rounded,
+            onPressed: widget.openQueue,
+          ),
+          secondary: [
+            ObsidianButton(
+              label: 'Текст песни',
+              icon: Icons.lyrics_outlined,
+              onPressed: widget.openLyrics,
+            ),
+          ],
+          overflow: [
+            ObsidianMenuAction(
+              label: 'Сведения',
+              icon: Icons.info_outline_rounded,
               onPressed: track == null
                   ? null
                   : () => showTrackDetailsSheet(
@@ -964,18 +1142,17 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                       onLyrics: widget.openLyrics,
                       onEdit: () => _openTrackActions(track),
                     ),
-              icon: const Icon(Icons.info_outline),
-              label: const Text('Сведения'),
             ),
-            TextButton.icon(
-              onPressed: widget.openLyrics,
-              icon: const Icon(Icons.lyrics_outlined),
-              label: const Text('Текст песни'),
-            ),
-            TextButton.icon(
-              onPressed: widget.openQueue,
-              icon: const Icon(Icons.queue_music),
-              label: const Text('Очередь'),
+            ObsidianMenuAction(
+              label: 'Эквалайзер и таймер сна',
+              icon: Icons.equalizer_rounded,
+              onPressed: !b.hasLibrary || b.switchingProfile
+                  ? null
+                  : () => Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) => AudioControlsPage(backend: b),
+                      ),
+                    ),
             ),
           ],
         ),
@@ -989,7 +1166,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
     return AnimatedContainer(
       duration: _dragging || reduced
           ? Duration.zero
-          : const Duration(milliseconds: 220),
+          : KiyoraMotion.of(context).duration(context, KiyoraMotionRole.panel),
       curve: Curves.easeOutCubic,
       transform: Matrix4.translationValues(0, _drag, 0),
       child: ValueListenableBuilder(
@@ -1007,12 +1184,15 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                   final wide =
                       (width >= 720 && width >= height * .85) ||
                       (width >= 600 && height < 500);
-                  final available = math.max(80.0, width - 32);
+                  final available = math.max(
+                    80.0,
+                    width - KiyoraMetrics.space32,
+                  );
                   final size = wide
                       ? math.min(available * .44, math.max(160.0, height - 104))
                       : math.min(
-                          math.min(available, 440.0),
-                          math.max(160.0, height * .44),
+                          math.min(available, 400.0),
+                          math.max(160.0, height * .38),
                         );
                   return SingleChildScrollView(
                     child: Center(

@@ -4,6 +4,7 @@ import 'dart:ui' show AppExitType;
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../core/bridge/generated/api.dart' as api;
 import '../core/bridge/generated/api/edits.dart' as edits;
@@ -13,8 +14,6 @@ import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
 import '../core/state/music_data_preferences.dart';
-import '../core/theme/kiyora_theme.dart';
-import '../core/theme/kiyora_motion.dart';
 import '../core/widgets/kiyora_brand.dart';
 import '../features/home/home_view.dart';
 import '../features/imports/import_view.dart';
@@ -231,39 +230,45 @@ class _MusicShellState extends State<MusicShell> {
 
   void _openPanel(ContextPanel panel) {
     final width = MediaQuery.sizeOf(context).width;
-    if (width >= 1200 && !_isMobileLayout(width)) {
+    if (width >= _desktopContextMinWidth && !_isMobileLayout(width)) {
       setState(() => _panel = _panel == panel ? null : panel);
       _saveDesktopLayout();
     } else if (defaultTargetPlatform == TargetPlatform.linux) {
+      var selected = panel;
       showDialog<void>(
         context: context,
-        builder: (context) => Dialog(
-          child: SizedBox(
-            width: 440,
-            height: MediaQuery.sizeOf(context).height * .8,
-            child: Column(
-              children: [
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: IconButton(
-                    tooltip: 'Закрыть панель',
-                    onPressed: () => Navigator.of(context).pop(),
-                    icon: const Icon(Icons.close),
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => Dialog(
+            child: SizedBox(
+              width: 440,
+              height: MediaQuery.sizeOf(context).height * .8,
+              child: Column(
+                children: [
+                  _contextTabs(
+                    selected: selected,
+                    onSelected: (value) =>
+                        setDialogState(() => selected = value),
+                    onClose: () => Navigator.of(dialogContext).pop(),
                   ),
-                ),
-                Expanded(child: _panelContent(panel)),
-                const Divider(height: 1),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      PlaybackProgress(backend: b),
-                      TransportControls(backend: b),
-                    ],
+                  Expanded(child: _panelContent(selected)),
+                  const Divider(height: 1),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(
+                      KiyoraMetrics.space12,
+                      KiyoraMetrics.space4,
+                      KiyoraMetrics.space12,
+                      KiyoraMetrics.space12,
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        PlaybackProgress(backend: b),
+                        TransportControls(backend: b),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -286,7 +291,7 @@ class _MusicShellState extends State<MusicShell> {
   void _openPlayer() {
     final width = MediaQuery.sizeOf(context).width;
     if (defaultTargetPlatform == TargetPlatform.linux ||
-        (width >= 1200 && !_isMobileLayout(width))) {
+        (width >= _desktopContextMinWidth && !_isMobileLayout(width))) {
       _openPanel(ContextPanel.playing);
       return;
     }
@@ -769,9 +774,12 @@ class _MusicShellState extends State<MusicShell> {
         Destination.search,
         Destination.library,
       ].contains(location.destination);
-      final compactLibrary = _compactLibrary || (!mobile && width < 1040);
-      final forcedCompact = !mobile && width < 1040;
-      final tokens = Theme.of(context).extension<KiyoraColors>()!;
+      final compactLibrary =
+          _compactLibrary ||
+          (!mobile && width < KiyoraMetrics.compactDesktopBreakpoint);
+      final forcedCompact =
+          !mobile && width < KiyoraMetrics.compactDesktopBreakpoint;
+      final tokens = KiyoraColors.of(context);
       final player = PlayerBar(
         backend: b,
         mobile: mobile,
@@ -880,279 +888,13 @@ class _MusicShellState extends State<MusicShell> {
                         if (!keyboard) player,
                       ],
                     )
-                  : Column(
-                      children: [
-                        SizedBox(
-                          height: 64,
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16),
-                            child: Row(
-                              children: [
-                                if (width >= 900)
-                                  const SizedBox(
-                                    width: 140,
-                                    child: KiyoraBrand(size: 34),
-                                  ),
-                                IconButton(
-                                  tooltip: 'Назад',
-                                  onPressed: _navigation.canBack
-                                      ? _navigation.back
-                                      : null,
-                                  icon: const Icon(Icons.chevron_left),
-                                ),
-                                IconButton(
-                                  tooltip: 'Вперёд',
-                                  onPressed: _navigation.canForward
-                                      ? _navigation.forward
-                                      : null,
-                                  icon: const Icon(Icons.chevron_right),
-                                ),
-                                IconButton(
-                                  tooltip: 'Главная',
-                                  onPressed: () => _go(Destination.home),
-                                  icon: const Icon(Icons.home_rounded),
-                                ),
-                                const SizedBox(width: 16),
-                                Expanded(
-                                  child: Center(
-                                    child: ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        maxWidth: 520,
-                                      ),
-                                      child: TextField(
-                                        controller: _search,
-                                        focusNode: _searchFocus,
-                                        decoration: const InputDecoration(
-                                          prefixIcon: Icon(Icons.search),
-                                          hintText: 'Что хотите послушать?',
-                                          isDense: true,
-                                        ),
-                                        onChanged: (value) =>
-                                            _changeSearch(value, mobile: false),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 16),
-                                ProfileMenuButton(
-                                  backend: b,
-                                  showName: width >= 900,
-                                  onSettings: () => _go(Destination.settings),
-                                  onLogin: _openLogin,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: LayoutBuilder(
-                              builder: (context, c) {
-                                final right =
-                                    _panel != null && c.maxWidth >= 1184;
-                                // Constrain the displayed width without changing the
-                                // preferred width when the window temporarily shrinks.
-                                final leftMax =
-                                    (c.maxWidth -
-                                            (right ? _rightWidth : 0) -
-                                            480)
-                                        .clamp(220.0, 420.0);
-                                final leftWidth = compactLibrary
-                                    ? 72.0
-                                    : _leftWidth.clamp(220.0, leftMax);
-                                return Row(
-                                  crossAxisAlignment:
-                                      CrossAxisAlignment.stretch,
-                                  children: [
-                                    SizedBox(
-                                      width: leftWidth,
-                                      child: Material(
-                                        color: tokens.panel,
-                                        borderRadius: BorderRadius.circular(8),
-                                        clipBehavior: Clip.antiAlias,
-                                        child: Column(
-                                          children: [
-                                            Row(
-                                              children: [
-                                                IconButton(
-                                                  tooltip: forcedCompact
-                                                      ? 'Открыть медиатеку'
-                                                      : compactLibrary
-                                                      ? 'Раскрыть медиатеку'
-                                                      : 'Свернуть медиатеку',
-                                                  onPressed: forcedCompact
-                                                      ? () => _go(
-                                                          Destination.library,
-                                                        )
-                                                      : () {
-                                                          setState(
-                                                            () => _compactLibrary =
-                                                                !_compactLibrary,
-                                                          );
-                                                          _saveDesktopLayout();
-                                                        },
-                                                  icon: const Icon(
-                                                    Icons.library_music,
-                                                  ),
-                                                ),
-                                                if (!compactLibrary) ...[
-                                                  const Expanded(
-                                                    child: Text(
-                                                      'Моя медиатека',
-                                                      style: TextStyle(
-                                                        fontWeight:
-                                                            FontWeight.bold,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  IconButton(
-                                                    tooltip: 'Создать плейлист',
-                                                    onPressed: () =>
-                                                        createPlaylist(
-                                                          context,
-                                                          b,
-                                                          _navigation,
-                                                        ),
-                                                    icon: const Icon(Icons.add),
-                                                  ),
-                                                ],
-                                              ],
-                                            ),
-                                            if (compactLibrary) ...[
-                                              IconButton(
-                                                tooltip: 'Медиатека',
-                                                onPressed: () =>
-                                                    _go(Destination.library),
-                                                icon: const Icon(
-                                                  Icons.music_note,
-                                                ),
-                                              ),
-                                              IconButton(
-                                                tooltip: 'Любимые композиции',
-                                                onPressed: () =>
-                                                    _go(Destination.favorites),
-                                                icon: const Icon(
-                                                  Icons.favorite,
-                                                ),
-                                              ),
-                                              IconButton(
-                                                tooltip: 'Умные плейлисты',
-                                                onPressed:
-                                                    b.hasLibrary &&
-                                                        !b.switchingProfile
-                                                    ? () =>
-                                                          Navigator.of(
-                                                            context,
-                                                          ).push<void>(
-                                                            MaterialPageRoute<
-                                                              void
-                                                            >(
-                                                              builder: (_) =>
-                                                                  SmartPlaylistsPage(
-                                                                    backend: b,
-                                                                    storageDirectory:
-                                                                        widget
-                                                                            .musicDataCacheDirectory,
-                                                                  ),
-                                                            ),
-                                                          )
-                                                    : null,
-                                                icon: const Icon(
-                                                  Icons.auto_awesome_outlined,
-                                                ),
-                                              ),
-                                            ] else
-                                              Expanded(
-                                                child: LibraryView(
-                                                  backend: b,
-                                                  navigation: _navigation,
-                                                  location: const MusicLocation(
-                                                    Destination.library,
-                                                  ),
-                                                  initialFilter: _sidebarFilter,
-                                                  compactSidebar: true,
-                                                  onFilterChanged: (filter) {
-                                                    _sidebarFilter = filter;
-                                                    _saveDesktopLayout();
-                                                  },
-                                                ),
-                                              ),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                    if (compactLibrary)
-                                      const SizedBox(width: 8)
-                                    else
-                                      _resize(
-                                        const ValueKey(
-                                          'desktop-left-panel-resize',
-                                        ),
-                                        (dx) => setState(
-                                          () => _leftWidth = (_leftWidth + dx)
-                                              .clamp(220.0, leftMax),
-                                        ),
-                                        onStart: () => _leftWidth = leftWidth,
-                                      ),
-                                    Expanded(
-                                      child: Material(
-                                        color: tokens.panel,
-                                        borderRadius: BorderRadius.circular(8),
-                                        clipBehavior: Clip.antiAlias,
-                                        child: content,
-                                      ),
-                                    ),
-                                    if (right) ...[
-                                      _resize(
-                                        const ValueKey(
-                                          'desktop-right-panel-resize',
-                                        ),
-                                        (dx) => setState(
-                                          () => _rightWidth = (_rightWidth - dx)
-                                              .clamp(280, 400),
-                                        ),
-                                      ),
-                                      SizedBox(
-                                        width: _rightWidth,
-                                        child: Material(
-                                          color: tokens.panel,
-                                          borderRadius: BorderRadius.circular(
-                                            8,
-                                          ),
-                                          clipBehavior: Clip.antiAlias,
-                                          child: Column(
-                                            children: [
-                                              Align(
-                                                alignment:
-                                                    Alignment.centerRight,
-                                                child: IconButton(
-                                                  tooltip: 'Закрыть панель',
-                                                  onPressed: () {
-                                                    setState(
-                                                      () => _panel = null,
-                                                    );
-                                                    _saveDesktopLayout();
-                                                  },
-                                                  icon: const Icon(Icons.close),
-                                                ),
-                                              ),
-                                              Expanded(
-                                                child: _panelContent(_panel!),
-                                              ),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ],
-                                );
-                              },
-                            ),
-                          ),
-                        ),
-                        player,
-                      ],
+                  : _desktopBody(
+                      location: location,
+                      content: content,
+                      player: player,
+                      width: width,
+                      compact: compactLibrary,
+                      forcedCompact: forcedCompact,
                     ),
             ),
             bottomNavigationBar: !mobile || rail || keyboard
@@ -1182,20 +924,397 @@ class _MusicShellState extends State<MusicShell> {
       );
     },
   );
+  static const _desktopContextMinWidth =
+      KiyoraMetrics.contextPanelBreakpoint + KiyoraMetrics.space8 * 2;
+
+  Widget _desktopIcon({
+    Key? key,
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onPressed,
+    bool selected = false,
+  }) => Tooltip(
+    message: tooltip,
+    child: ObsidianPressable(
+      key: key,
+      onPressed: onPressed,
+      selected: selected,
+      child: Center(
+        widthFactor: 1,
+        heightFactor: 1,
+        child: Icon(
+          icon,
+          size: KiyoraMetrics.iconLarge,
+          color: onPressed == null
+              ? KiyoraColors.of(context).muted
+              : selected
+              ? Theme.of(context).colorScheme.primary
+              : KiyoraColors.of(context).secondary,
+        ),
+      ),
+    ),
+  );
+
+  Widget _desktopNavItem({
+    required Destination destination,
+    required MusicLocation location,
+    required IconData icon,
+    required String label,
+    required bool compact,
+  }) {
+    final selected =
+        location.destination == destination ||
+        (destination == Destination.library &&
+            [
+              Destination.album,
+              Destination.artist,
+              Destination.playlist,
+            ].contains(location.destination));
+    return Tooltip(
+      message: label,
+      child: ObsidianPressable(
+        key: ValueKey('desktop-nav-${destination.name}'),
+        selected: selected,
+        onPressed: () => _go(destination),
+        padding: compact
+            ? EdgeInsets.zero
+            : const EdgeInsets.symmetric(horizontal: KiyoraMetrics.space12),
+        child: Row(
+          mainAxisAlignment: compact
+              ? MainAxisAlignment.center
+              : MainAxisAlignment.start,
+          spacing: KiyoraMetrics.space12,
+          children: [
+            Icon(
+              icon,
+              size: KiyoraMetrics.iconLarge,
+              color: selected
+                  ? Theme.of(context).colorScheme.primary
+                  : KiyoraColors.of(context).secondary,
+            ),
+            if (!compact)
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _desktopNav(MusicLocation location, {required bool compact}) => Column(
+    mainAxisSize: MainAxisSize.min,
+    spacing: KiyoraMetrics.space4,
+    children: [
+      for (final item in const [
+        (Destination.home, Icons.home_rounded, 'Главная'),
+        (Destination.search, Icons.search_rounded, 'Найти музыку'),
+        (Destination.library, Icons.library_music_rounded, 'Медиатека'),
+        (
+          Destination.favorites,
+          Icons.favorite_outline_rounded,
+          'Любимые композиции',
+        ),
+        (Destination.imports, Icons.file_upload_outlined, 'Импорт музыки'),
+        (Destination.settings, Icons.settings_outlined, 'Настройки'),
+      ])
+        _desktopNavItem(
+          destination: item.$1,
+          location: location,
+          icon: item.$2,
+          label: item.$3,
+          compact: compact,
+        ),
+      if (compact)
+        _desktopIcon(
+          icon: Icons.auto_awesome_outlined,
+          tooltip: 'Умные плейлисты',
+          onPressed: b.hasLibrary && !b.switchingProfile
+              ? () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (_) => SmartPlaylistsPage(
+                      backend: b,
+                      storageDirectory: widget.musicDataCacheDirectory,
+                    ),
+                  ),
+                )
+              : null,
+        ),
+    ],
+  );
+
+  Widget _desktopSidebar(
+    MusicLocation location, {
+    required bool compact,
+    required bool forcedCompact,
+  }) => KiyoraSidebar(
+    child: LayoutBuilder(
+      builder: (context, constraints) {
+        final toggle = _desktopIcon(
+          icon: forcedCompact
+              ? Icons.library_music_rounded
+              : compact
+              ? Icons.menu_open_rounded
+              : Icons.menu_rounded,
+          tooltip: forcedCompact
+              ? 'Открыть медиатеку'
+              : compact
+              ? 'Раскрыть медиатеку'
+              : 'Свернуть медиатеку',
+          onPressed: forcedCompact
+              ? () => _go(Destination.library)
+              : () {
+                  setState(() => _compactLibrary = !_compactLibrary);
+                  _saveDesktopLayout();
+                },
+        );
+        final nav = Padding(
+          padding: const EdgeInsets.all(KiyoraMetrics.space8),
+          child: _desktopNav(location, compact: compact),
+        );
+        if (compact) {
+          return Column(
+            children: [
+              toggle,
+              const Divider(height: 1),
+              Expanded(child: SingleChildScrollView(child: nav)),
+            ],
+          );
+        }
+        return Column(
+          children: [
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: (constraints.maxHeight - 180).clamp(
+                  0.0,
+                  constraints.maxHeight,
+                ),
+              ),
+              child: SingleChildScrollView(child: nav),
+            ),
+            const Divider(height: 1),
+            Row(
+              children: [
+                toggle,
+                Expanded(
+                  child: Text(
+                    'Моя медиатека',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+                _desktopIcon(
+                  icon: Icons.add_rounded,
+                  tooltip: 'Создать плейлист',
+                  onPressed: () => createPlaylist(context, b, _navigation),
+                ),
+              ],
+            ),
+            Expanded(
+              child: LibraryView(
+                backend: b,
+                navigation: _navigation,
+                location: const MusicLocation(Destination.library),
+                initialFilter: _sidebarFilter,
+                compactSidebar: true,
+                onFilterChanged: (filter) {
+                  _sidebarFilter = filter;
+                  _saveDesktopLayout();
+                },
+              ),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  Widget _contextTabs({
+    required ContextPanel selected,
+    required ValueChanged<ContextPanel> onSelected,
+    required VoidCallback onClose,
+  }) => Padding(
+    padding: const EdgeInsets.all(KiyoraMetrics.space8),
+    child: Row(
+      spacing: KiyoraMetrics.space4,
+      children: [
+        for (final item in const [
+          (ContextPanel.playing, Icons.info_outline_rounded, 'Панель: трек'),
+          (ContextPanel.queue, Icons.queue_music_rounded, 'Панель: очередь'),
+          (ContextPanel.lyrics, Icons.lyrics_outlined, 'Панель: текст песни'),
+        ])
+          Expanded(
+            child: _desktopIcon(
+              key: ValueKey('desktop-context-${item.$1.name}'),
+              icon: item.$2,
+              tooltip: item.$3,
+              selected: item.$1 == selected,
+              onPressed: () => onSelected(item.$1),
+            ),
+          ),
+        _desktopIcon(
+          icon: Icons.close_rounded,
+          tooltip: 'Закрыть панель',
+          onPressed: onClose,
+        ),
+      ],
+    ),
+  );
+
+  Widget _desktopBody({
+    required MusicLocation location,
+    required Widget content,
+    required Widget player,
+    required double width,
+    required bool compact,
+    required bool forcedCompact,
+  }) => Column(
+    children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(
+          horizontal: KiyoraMetrics.space16,
+          vertical: KiyoraMetrics.space8,
+        ),
+        child: Row(
+          spacing: KiyoraMetrics.space8,
+          children: [
+            if (width >= 900)
+              const SizedBox(width: 140, child: KiyoraBrand(size: 34)),
+            _desktopIcon(
+              icon: Icons.chevron_left_rounded,
+              tooltip: 'Назад',
+              onPressed: _navigation.canBack ? _navigation.back : null,
+            ),
+            _desktopIcon(
+              icon: Icons.chevron_right_rounded,
+              tooltip: 'Вперёд',
+              onPressed: _navigation.canForward ? _navigation.forward : null,
+            ),
+            Expanded(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: ObsidianField(
+                    key: const ValueKey('desktop-global-search'),
+                    label: 'Что хотите послушать?',
+                    icon: Icons.search_rounded,
+                    controller: _search,
+                    focusNode: _searchFocus,
+                    onChanged: (value) => _changeSearch(value, mobile: false),
+                  ),
+                ),
+              ),
+            ),
+            ProfileMenuButton(
+              backend: b,
+              showName: width >= 900,
+              onSettings: () => _go(Destination.settings),
+              onLogin: _openLogin,
+            ),
+          ],
+        ),
+      ),
+      Expanded(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: KiyoraMetrics.space8),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final right =
+                  _panel != null &&
+                  constraints.maxWidth >= KiyoraMetrics.contextPanelBreakpoint;
+              // Window resize changes only the displayed width. Dragging starts
+              // from that displayed width and persists the new preference.
+              final leftMax =
+                  (constraints.maxWidth -
+                          (right ? _rightWidth + KiyoraMetrics.space8 : 0) -
+                          KiyoraMetrics.space8 -
+                          480)
+                      .clamp(220.0, 420.0);
+              final leftWidth = compact
+                  ? KiyoraMetrics.sidebarCompactWidth
+                  : _leftWidth.clamp(220.0, leftMax);
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SizedBox(
+                    width: leftWidth,
+                    child: _desktopSidebar(
+                      location,
+                      compact: compact,
+                      forcedCompact: forcedCompact,
+                    ),
+                  ),
+                  if (compact)
+                    const SizedBox(width: KiyoraMetrics.space8)
+                  else
+                    _resize(
+                      const ValueKey('desktop-left-panel-resize'),
+                      (dx) => setState(
+                        () => _leftWidth = (_leftWidth + dx).clamp(
+                          220.0,
+                          leftMax,
+                        ),
+                      ),
+                      onStart: () => _leftWidth = leftWidth,
+                    ),
+                  Expanded(child: KiyoraSidebar(child: content)),
+                  if (right) ...[
+                    _resize(
+                      const ValueKey('desktop-right-panel-resize'),
+                      (dx) => setState(
+                        () => _rightWidth = (_rightWidth - dx).clamp(280, 400),
+                      ),
+                    ),
+                    SizedBox(
+                      width: _rightWidth,
+                      child: KiyoraSidebar(
+                        child: Column(
+                          children: [
+                            _contextTabs(
+                              selected: _panel!,
+                              onSelected: (panel) {
+                                if (_panel == panel) return;
+                                setState(() => _panel = panel);
+                                _saveDesktopLayout();
+                              },
+                              onClose: () {
+                                setState(() => _panel = null);
+                                _saveDesktopLayout();
+                              },
+                            ),
+                            const Divider(height: 1),
+                            Expanded(child: _panelContent(_panel!)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+      player,
+    ],
+  );
+
   Widget _resize(
     Key key,
     ValueChanged<double> change, {
     VoidCallback? onStart,
-  }) => MouseRegion(
-    cursor: SystemMouseCursors.resizeColumn,
-    child: GestureDetector(
-      key: key,
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragStart: (_) => onStart?.call(),
-      onHorizontalDragUpdate: (d) => change(d.delta.dx),
-      onHorizontalDragEnd: (_) => _saveDesktopLayout(),
-
-      child: const SizedBox(width: 8),
-    ),
+  }) => KiyoraResizeHandle(
+    key: key,
+    onDrag: change,
+    onStart: onStart,
+    onEnd: _saveDesktopLayout,
   );
 }

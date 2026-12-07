@@ -16,6 +16,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 mod opus;
+pub(crate) mod waveform;
 
 const CHANNELS: u16 = 2;
 const RATE: u32 = 48_000;

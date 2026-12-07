@@ -22,6 +22,24 @@ api.Track track(String title) => api.Track(
 
 class _HomeApi extends EmptyLibrary {
   final recent = <String, List<Completer<List<api.Track>>>>{};
+  final historyPlays = <(String, String?)>[];
+  @override
+  Future<api.Queue> crateApiContentPlayListeningHistoryContext({
+    required String sessionId,
+    String? selectedTrackId,
+  }) async {
+    historyPlays.add((sessionId, selectedTrackId));
+    return api.Queue(
+      id: 'history',
+      revision: BigInt.one,
+      total: BigInt.one,
+      position: BigInt.zero,
+      currentTrackId: selectedTrackId,
+      shuffle: false,
+      repeat: api.Repeat.off,
+    );
+  }
+
   @override
   Future<List<api.Track>> crateApiContentRecentlyPlayed({
     required String sessionId,
@@ -41,6 +59,71 @@ class _Backend extends BackendController {
 }
 
 void main() {
+  testWidgets(
+    'mobile history card retains menu and actual history playback at large text',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 740);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final native = _HomeApi();
+      RustLib.initMock(api: native);
+      final backend = _Backend()..session = TestApi.session;
+      final navigation = MusicNavigation();
+      addTearDown(() async {
+        await backend.close();
+        navigation.dispose();
+        RustLib.dispose();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: MediaQuery(
+              data: const MediaQueryData(
+                textScaler: TextScaler.linear(1.6),
+                size: Size(320, 740),
+              ),
+              child: HomeView(
+                backend: backend,
+                navigation: navigation,
+                mobile: true,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      native.recent['session']!.single.complete([
+        track('History track with a long title'),
+      ]);
+      await tester.pumpAndSettle();
+      final title = find.text('History track with a long title');
+      await tester.ensureVisible(title);
+      await tester.longPress(title);
+      await tester.pumpAndSettle();
+      expect(find.text('Добавить в очередь'), findsOneWidget);
+      expect(native.historyPlays, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byTooltip('Действия с композицией'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Действия с композицией'));
+      await tester.pumpAndSettle();
+      expect(find.text('Добавить в очередь'), findsOneWidget);
+      expect(native.historyPlays, isEmpty);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(title);
+      await tester.tap(title);
+      await tester.pumpAndSettle();
+      expect(native.historyPlays, [
+        ('session', 'History track with a long title'),
+      ]);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('home retains same-session data but fences profile changes', (
     tester,
   ) async {

@@ -7,7 +7,6 @@ import 'api.dart';
 import 'api/audio_controls.dart';
 import 'api/auth.dart';
 import 'api/content.dart';
-import 'api/discord.dart';
 import 'api/edits.dart';
 import 'api/imports.dart';
 import 'api/intelligence_stats.dart';
@@ -131,12 +130,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Creation dco_decode_box_autoadd_creation(dynamic raw);
 
   @protected
-  DiscordPreview dco_decode_box_autoadd_discord_preview(dynamic raw);
-
-  @protected
-  DiscordSettings dco_decode_box_autoadd_discord_settings(dynamic raw);
-
-  @protected
   Download dco_decode_box_autoadd_download(dynamic raw);
 
   @protected
@@ -241,15 +234,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Creation dco_decode_creation(dynamic raw);
-
-  @protected
-  DiscordPreview dco_decode_discord_preview(dynamic raw);
-
-  @protected
-  DiscordSettings dco_decode_discord_settings(dynamic raw);
-
-  @protected
-  DiscordStatus dco_decode_discord_status(dynamic raw);
 
   @protected
   DiscoveryResult dco_decode_discovery_result(dynamic raw);
@@ -458,9 +442,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Creation? dco_decode_opt_box_autoadd_creation(dynamic raw);
 
   @protected
-  DiscordPreview? dco_decode_opt_box_autoadd_discord_preview(dynamic raw);
-
-  @protected
   Download? dco_decode_opt_box_autoadd_download(dynamic raw);
 
   @protected
@@ -504,6 +485,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+
+  @protected
+  Float32List? dco_decode_opt_list_prim_f_32_strict(dynamic raw);
 
   @protected
   Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
@@ -697,16 +681,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Creation sse_decode_box_autoadd_creation(SseDeserializer deserializer);
 
   @protected
-  DiscordPreview sse_decode_box_autoadd_discord_preview(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  DiscordSettings sse_decode_box_autoadd_discord_settings(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   Download sse_decode_box_autoadd_download(SseDeserializer deserializer);
 
   @protected
@@ -833,15 +807,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Creation sse_decode_creation(SseDeserializer deserializer);
-
-  @protected
-  DiscordPreview sse_decode_discord_preview(SseDeserializer deserializer);
-
-  @protected
-  DiscordSettings sse_decode_discord_settings(SseDeserializer deserializer);
-
-  @protected
-  DiscordStatus sse_decode_discord_status(SseDeserializer deserializer);
 
   @protected
   DiscoveryResult sse_decode_discovery_result(SseDeserializer deserializer);
@@ -1072,11 +1037,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Creation? sse_decode_opt_box_autoadd_creation(SseDeserializer deserializer);
 
   @protected
-  DiscordPreview? sse_decode_opt_box_autoadd_discord_preview(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   Download? sse_decode_opt_box_autoadd_download(SseDeserializer deserializer);
 
   @protected
@@ -1140,6 +1100,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  Float32List? sse_decode_opt_list_prim_f_32_strict(
+    SseDeserializer deserializer,
+  );
 
   @protected
   Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
@@ -1353,18 +1318,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_creation(Creation self, SseSerializer serializer);
 
   @protected
-  void sse_encode_box_autoadd_discord_preview(
-    DiscordPreview self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_discord_settings(
-    DiscordSettings self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_box_autoadd_download(Download self, SseSerializer serializer);
 
   @protected
@@ -1516,21 +1469,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_creation(Creation self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_discord_preview(
-    DiscordPreview self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_discord_settings(
-    DiscordSettings self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_discord_status(DiscordStatus self, SseSerializer serializer);
 
   @protected
   void sse_encode_discovery_result(
@@ -1839,12 +1777,6 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_discord_preview(
-    DiscordPreview? self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_opt_box_autoadd_download(
     Download? self,
     SseSerializer serializer,
@@ -1927,6 +1859,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_list_prim_f_32_strict(
+    Float32List? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_list_prim_u_8_strict(

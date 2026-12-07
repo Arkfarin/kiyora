@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/audio_controls.dart' as audio;
 import '../../core/state/backend_controller.dart';
-import '../../core/theme/kiyora_theme.dart';
 
 /// Edits are local until Apply; dragging never sends a command per frame.
 class AudioControlsSettings extends StatefulWidget {
@@ -560,26 +560,17 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
     ),
   );
 
-  Widget _section(String title, List<Widget> children) => Material(
-    color: KiyoraColors.of(context).panel,
-    shape: RoundedRectangleBorder(
-      side: BorderSide(color: KiyoraColors.of(context).border),
-      borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
-    ),
-    child: Padding(
-      padding: const EdgeInsets.all(KiyoraMetrics.space16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Semantics(
-            header: true,
-            child: Text(title, style: Theme.of(context).textTheme.titleLarge),
-          ),
-          const SizedBox(height: KiyoraMetrics.space12),
-          ...children,
-        ],
+  Widget _section(String title, List<Widget> children) => SettingsGroup(
+    title: title,
+    children: [
+      Padding(
+        padding: const EdgeInsets.all(KiyoraMetrics.space16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: children,
+        ),
       ),
-    ),
+    ],
   );
 
   @override
@@ -611,24 +602,24 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
                 ),
               ),
           ] else ...[
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Включить эквалайзер'),
-              subtitle: const Text('Выключение обходит обработку сигнала.'),
+            SettingsSwitchTile(
+              icon: Icons.equalizer_rounded,
+              title: 'Включить эквалайзер',
+              description: 'Выключение обходит обработку сигнала.',
               value: draft.enabled,
               onChanged: editable ? (v) => _adjust(enabled: v) : null,
             ),
             const SizedBox(height: 8),
             Text('Пресеты', style: Theme.of(context).textTheme.titleSmall),
             const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 4,
+            ResponsiveGrid(
+              minItemWidth: 120,
+              maxColumns: 4,
               children: [
                 for (final preset in audio.EqualizerPreset.values)
-                  OutlinedButton(
+                  ObsidianButton(
+                    label: _presetLabel(preset),
                     onPressed: editable ? () => _preset(preset) : null,
-                    child: Text(_presetLabel(preset)),
                   ),
               ],
             ),
@@ -660,12 +651,10 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
                 );
               },
             ),
-            SwitchListTile.adaptive(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Защита от клиппинга'),
-              subtitle: const Text(
-                'Снижает риск перегрузки при усилении частот.',
-              ),
+            SettingsSwitchTile(
+              icon: Icons.shield_outlined,
+              title: 'Защита от клиппинга',
+              description: 'Снижает риск перегрузки при усилении частот.',
               value: draft.antiClipping,
               onChanged: editable ? (v) => _adjust(antiClipping: v) : null,
             ),
@@ -695,11 +684,12 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
                 ],
               ),
             ],
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
+            ActionGroup(
+              minActionWidth: 170,
               children: [
-                FilledButton(
+                ObsidianButton(
+                  label: _saving ? 'Сохраняем…' : 'Применить',
+                  variant: ObsidianButtonVariant.primary,
                   onPressed:
                       editable &&
                           (_dirty ||
@@ -707,20 +697,20 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
                                   !_same(status!.configured, status.applied)))
                       ? _apply
                       : null,
-                  child: Text(_saving ? 'Сохраняем…' : 'Применить'),
                 ),
-                OutlinedButton(
+                ObsidianButton(
+                  label: 'Сбросить в ровный',
                   onPressed: editable
                       ? () => _preset(audio.EqualizerPreset.flat)
                       : null,
-                  child: const Text('Сбросить в ровный'),
                 ),
                 if (_dirty)
-                  TextButton(
+                  ObsidianButton(
+                    label: 'Отменить изменения',
+                    variant: ObsidianButtonVariant.subtle,
                     onPressed: editable && status != null
                         ? () => _edit(_copy(status.configured))
                         : null,
-                    child: const Text('Отменить изменения'),
                   ),
               ],
             ),
@@ -760,35 +750,43 @@ class _AudioControlsSettingsState extends State<AudioControlsSettings>
           if (sleep?.active == true)
             _notice('Чтобы выбрать другое время, сначала отмените таймер.'),
           const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+          ResponsiveGrid(
+            minItemWidth: 90,
+            maxColumns: 3,
             children: [
               for (final minutes in [5, 15, 30, 45, 60, 90])
-                OutlinedButton(
+                ObsidianButton(
+                  label: '$minutes мин',
                   onPressed:
                       _timerAvailable && _canStartTimer && sleep?.active != true
                       ? () => _changeTimer(minutes)
                       : null,
-                  child: Text('$minutes мин'),
                 ),
-              OutlinedButton(
+            ],
+          ),
+          const SizedBox(height: KiyoraMetrics.space12),
+          ActionGroup(
+            minActionWidth: 180,
+            children: [
+              ObsidianButton(
+                label: 'В конце текущего трека',
                 onPressed:
                     _timerAvailable && _canStartTimer && sleep?.active != true
                     ? () => _changeTimer(null, endOfTrack: true)
                     : null,
-                child: const Text('В конце текущего трека'),
               ),
               if (sleep?.active == true)
-                TextButton(
+                ObsidianButton(
+                  label: 'Отменить таймер',
+                  variant: ObsidianButtonVariant.destructive,
                   onPressed: _timerAvailable ? () => _changeTimer(null) : null,
-                  child: const Text('Отменить таймер'),
                 ),
-              TextButton(
+              ObsidianButton(
+                label: 'Обновить состояние',
+                variant: ObsidianButtonVariant.subtle,
                 onPressed: _session != null && !_timerBusy
                     ? _refreshTimer
                     : null,
-                child: const Text('Обновить состояние'),
               ),
             ],
           ),

@@ -1,12 +1,25 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
 import 'package:kiyora/core/widgets/kiyora_controls.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show ActionGroup;
 
-/// Deterministic token + interaction geometry baseline. Flutter test's bundled
-/// Ahem font keeps this platform-independent. Full screenshot QA with real
-/// glyph metrics is tracked separately in qa-results/android-ui and linux-ui.
+/// Deterministic token and interaction geometry baseline with shipped glyphs.
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    final loader = FontLoader('packages/kiyora_ui/Noto Sans');
+    for (final weight in ['Regular', 'Medium', 'Bold']) {
+      loader.addFont(
+        rootBundle.load('packages/kiyora_ui/fonts/NotoSans-$weight.ttf'),
+      );
+    }
+    await loader.load();
+    final icons = FontLoader('MaterialIcons')
+      ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
+    await icons.load();
+  });
   for (final brightness in [Brightness.dark, Brightness.light]) {
     testWidgets('OLED controls ${brightness.name} golden', (tester) async {
       tester.view.physicalSize = const Size(393, 500);
@@ -67,8 +80,7 @@ void main() {
                       ),
                     ),
                     const SizedBox(height: KiyoraMetrics.space16),
-                    Wrap(
-                      spacing: KiyoraMetrics.space8,
+                    ActionGroup(
                       children: [
                         KiyoraPrimaryButton(
                           label: 'Воспроизвести',

@@ -890,6 +890,11 @@ impl CacheManager {
             inner: Arc::downgrade(&self.0),
         })
     }
+    /// Cheap index inspection for optional local UI work. This is not an
+    /// integrity check or a lease: callers must acquire before opening media.
+    pub fn cached_entry(&self, key: &str) -> Result<Option<CacheEntry>, MediaError> {
+        Ok(self.lock_ready()?.index.entries.get(key).cloned())
+    }
     pub fn acquire(&self, key: &str) -> Result<Option<CacheLease>, MediaError> {
         self.acquire_inner(key, false)
     }

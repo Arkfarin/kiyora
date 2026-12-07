@@ -7,6 +7,7 @@ import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/features/queue/queue_view.dart';
+import 'package:kiyora/core/theme/kiyora_theme.dart';
 
 import 'backend_controller_test.dart' show TestApi;
 
@@ -74,6 +75,39 @@ void main() {
   Widget view() => MaterialApp(
     home: Scaffold(body: QueueView(backend: backend)),
   );
+
+  testWidgets('compact queue preserves row actions at large text scale', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(320, 740);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    backend.queue.value = queue(1);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kiyoraTheme(Brightness.dark),
+        home: Scaffold(
+          body: MediaQuery(
+            data: const MediaQueryData(
+              size: Size(320, 740),
+              textScaler: TextScaler.linear(1.8),
+            ),
+            child: QueueView(backend: backend),
+          ),
+        ),
+      ),
+    );
+    native.reads.single.complete(page(1));
+    await tester.pumpAndSettle();
+    expect(find.text('Композиция недоступна'), findsOneWidget);
+    expect(find.byTooltip('Перетащить'), findsOneWidget);
+    await tester.tap(find.text('Композиция недоступна'));
+    await tester.pumpAndSettle();
+    expect(native.edits, [const api.QueueEdit.jump(index: 0)]);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('late page cannot roll back a newer queue revision', (
     tester,

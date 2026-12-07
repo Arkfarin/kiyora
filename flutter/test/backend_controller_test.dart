@@ -7,6 +7,7 @@ import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
+import 'package:kiyora/core/state/library_bootstrap.dart';
 
 // Deliberately isolated controller tests. These do not claim native playback or
 // Telegram acceptance; the Rust lifecycle tests exercise the real Backend.
@@ -62,6 +63,7 @@ class TestApi extends RustLibApi {
     profileId: 'profile',
     sessionId: 'session',
   );
+  api.Session activeSession = session;
   int initializations = 0;
   int shutdowns = 0;
   int subscriptions = 0;
@@ -109,7 +111,7 @@ class TestApi extends RustLibApi {
 
   @override
   Future<vault.Status> crateApiVaultStatus() async =>
-      vault.Status(session: session, mode: runtimeMode);
+      vault.Status(session: activeSession, mode: runtimeMode);
   @override
   Future<api.Session?> crateApiInitialize({
     String? resources,
@@ -117,7 +119,7 @@ class TestApi extends RustLibApi {
   }) async {
     initializations++;
     if (startupError case final Object e) throw e;
-    return startup == null ? session : await startup!.future;
+    return startup == null ? activeSession : await startup!.future;
   }
 
   @override
@@ -144,13 +146,23 @@ class TestApi extends RustLibApi {
   Future<vault.SessionDetails> crateApiVaultSessionDetails({
     required String sessionId,
   }) async => vault.SessionDetails(
-    session: session,
+    session: activeSession,
     eventSequence: sequence,
     apiConfigured: false,
     connection: 'not_started',
     serviceRunning: false,
     repairRequired: false,
     playbackVolume: 1.0,
+  );
+  @override
+  Future<api.ProjectionMarker> crateApiProjectionMarker({
+    required String sessionId,
+  }) async => api.ProjectionMarker(
+    session: activeSession,
+    sequence: sequence,
+    cursor: '0',
+    trackCount: BigInt.one,
+    playlistCount: BigInt.zero,
   );
   @override
   Future<api.Playback> crateApiPlayback({required String sessionId}) async =>
@@ -259,6 +271,167 @@ void main() {
     native.runtimeMode = vault.Mode.degradedReadonly;
     await controller.refresh();
     expect(controller.runtime?.mode, vault.Mode.degradedReadonly);
+  });
+  const readonly = api.BridgeError(
+    code: 'Readonly',
+    message: 'shared changes require ONLINE_READY',
+    retryable: true,
+  );
+  const savedSession = api.Session(
+    profileId: 'profile',
+    sessionId: 'session',
+    vaultId: 'vault',
+  );
+
+  testWidgets(
+    'slow startup opens local library before snapshot and keeps sync state',
+    (tester) async {
+      native.activeSession = savedSession;
+      native.runtimeMode = vault.Mode.syncing;
+      native.playbackRead = Completer();
+      final start = controller.start();
+      await tester.pump();
+      expect(controller.starting, isTrue);
+      expect(controller.hasLibrary, isTrue);
+      final feed = native.feeds.single;
+      feed.emit(
+        const api.Notification(
+          session: savedSession,
+          sequence: '1',
+          change: api.Change.runtime(
+            state: vault.Status(
+              session: savedSession,
+              mode: vault.Mode.syncing,
+            ),
+          ),
+        ),
+      );
+      feed.emit(
+        const api.Notification(
+          session: savedSession,
+          sequence: '2',
+          change: api.Change.sync_(running: true),
+        ),
+      );
+      native.playbackRead!.complete(const api.Playback.idle());
+      await start;
+      await tester.pump();
+      expect(controller.error, isNull);
+      expect(controller.runtime?.mode, vault.Mode.syncing);
+      expect(controller.syncRunning.value, isTrue);
+      expect(
+        chooseLibraryBootstrap(
+          localTracksAvailable: false,
+          mode: controller.runtime?.mode,
+          syncing: controller.syncRunning.value,
+        ),
+        LibraryBootstrapStage.initialSync,
+      );
+      expect(
+        chooseLibraryBootstrap(
+          localTracksAvailable: true,
+          mode: controller.runtime?.mode,
+          syncing: controller.syncRunning.value,
+        ),
+        LibraryBootstrapStage.ready,
+      );
+    },
+  );
+
+  testWidgets(
+    'offline startup and recovery update runtime without user errors',
+    (tester) async {
+      native.activeSession = savedSession;
+      native.runtimeMode = vault.Mode.reconnecting;
+      await controller.start();
+      final feed = native.feeds.single;
+      feed.emit(
+        const api.Notification(
+          session: savedSession,
+          sequence: '1',
+          change: api.Change.runtime(
+            state: vault.Status(
+              session: savedSession,
+              mode: vault.Mode.reconnecting,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(controller.error, isNull);
+      expect(controller.hasLibrary, isTrue);
+      expect(controller.runtime?.mode, vault.Mode.reconnecting);
+      expect(
+        chooseLibraryBootstrap(
+          localTracksAvailable: false,
+          mode: controller.runtime?.mode,
+          syncing: controller.syncRunning.value,
+        ),
+        LibraryBootstrapStage.offline,
+      );
+      feed.emit(
+        const api.Notification(
+          session: savedSession,
+          sequence: '2',
+          change: api.Change.runtime(
+            state: vault.Status(
+              session: savedSession,
+              mode: vault.Mode.onlineReady,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(controller.error, isNull);
+      expect(controller.runtime?.mode, vault.Mode.onlineReady);
+    },
+  );
+
+  testWidgets('normal startup and explicit command errors remain independent', (
+    tester,
+  ) async {
+    native.activeSession = savedSession;
+    native.runtimeMode = vault.Mode.onlineReady;
+    await controller.start();
+    expect(controller.error, isNull);
+    expect(controller.runtime?.mode, vault.Mode.onlineReady);
+    expect(controller.hasLibrary, isTrue);
+    expect(controller.syncRunning.value, isFalse);
+    await controller.action(() async => throw readonly);
+    expect(controller.error, same(readonly));
+    expect(controller.errorPresentedLocally, isFalse);
+    await controller.action(
+      () async => throw readonly,
+      localErrorFeedback: true,
+    );
+    expect(controller.error, same(readonly));
+    expect(controller.errorPresentedLocally, isTrue);
+    controller.clearError();
+    native.feeds.single.emit(
+      const api.Notification(
+        session: savedSession,
+        sequence: '1',
+        change: api.Change.warning(error: readonly),
+      ),
+    );
+    await tester.pump();
+    expect(controller.error, same(readonly));
+    expect(controller.errorPresentedLocally, isFalse);
+    controller.clearError();
+    const corruption = api.BridgeError(
+      code: 'DatabaseCorrupt',
+      message: 'corrupt',
+      retryable: false,
+    );
+    native.feeds.single.emit(
+      const api.Notification(
+        session: savedSession,
+        sequence: '2',
+        change: api.Change.warning(error: corruption),
+      ),
+    );
+    await tester.pump();
+    expect(controller.error, same(corruption));
   });
   test('background operation cannot block interactive transport', () async {
     await controller.start();

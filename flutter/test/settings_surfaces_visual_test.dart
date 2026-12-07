@@ -1,8 +1,14 @@
 // Widget layout checks for the five settings surfaces at narrow widths and
 // enlarged text. Independent QA screenshots live in ignored qa-results.
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
+import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/offline.dart' as offline;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/notifications/diagnostics.dart';
@@ -18,6 +24,25 @@ import 'package:kiyora/features/settings/settings_view.dart';
 import 'backend_controller_test.dart' show TestApi;
 
 class _SettingsFixture extends TestApi {
+  @override
+  Future<api.AudioEffects> crateApiAudioEffects({
+    required String sessionId,
+  }) async => const api.AudioEffects(crossfadeMs: 2000, normalization: true);
+
+  @override
+  Future<offline.Cache> crateApiOfflineCache({
+    required String sessionId,
+    BigInt? quotaBytes,
+    required auth.Operation operation,
+  }) async => offline.Cache(
+    entries: BigInt.from(100),
+    pinnedEntries: BigInt.from(12),
+    partialEntries: BigInt.zero,
+    partialBytes: BigInt.zero,
+    reservedBytes: BigInt.zero,
+    usedBytes: BigInt.from(890 * 1024 * 1024),
+    quotaBytes: BigInt.from(2 * 1024 * 1024 * 1024),
+  );
   @override
   Future<offline.DownloadList> crateApiOfflineDownloads({
     required String sessionId,
@@ -54,6 +79,18 @@ class _SettingsFixture extends TestApi {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  setUpAll(() async {
+    final loader = FontLoader('packages/kiyora_ui/Noto Sans');
+    for (final weight in ['Regular', 'Medium', 'Bold']) {
+      loader.addFont(
+        rootBundle.load('packages/kiyora_ui/fonts/NotoSans-$weight.ttf'),
+      );
+    }
+    await loader.load();
+    await (FontLoader(
+      'MaterialIcons',
+    )..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'))).load();
+  });
 
   testWidgets('OLED settings, diagnostics, updates, downloads and menu adapt', (
     tester,
@@ -102,6 +139,23 @@ void main() {
       expect(tester.takeException(), isNull);
     }
 
+    // Optional QA captures render the production screen, not the gallery.
+    Future<void> capture(String name) async {
+      if (!const bool.fromEnvironment('KIYORA_SETTINGS_QA')) return;
+      await tester.pumpAndSettle();
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byType(RepaintBoundary).first,
+      );
+      await tester.runAsync(() async {
+        final image = await boundary.toImage(pixelRatio: 1);
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        final file = File('../qa-results/settings-surfaces/$name.png');
+        await file.parent.create(recursive: true);
+        await file.writeAsBytes(data!.buffer.asUint8List());
+        image.dispose();
+      });
+    }
+
     await mount(
       Scaffold(
         body: SettingsView(
@@ -115,7 +169,22 @@ void main() {
       brightness: Brightness.dark,
     );
     expect(find.text('Аккаунт'), findsOneWidget);
-    await tester.scrollUntilVisible(find.text('Хранилище и загрузки'), 280);
+    await capture('obsidian-directory-360-dark');
+    await tester.scrollUntilVisible(
+      find.text('Хранилище и загрузки'),
+      280,
+      scrollable: find.descendant(
+        of: find.byKey(const PageStorageKey('settings-directory')),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    await tester.tap(find.text('Хранилище и загрузки'));
+    await tester.pumpAndSettle();
+    expect(find.text('Локальный кэш'), findsOneWidget);
+    await capture('obsidian-storage-360-dark');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('settings-search')), findsOneWidget);
     expect(tester.takeException(), isNull);
 
     await mount(
@@ -130,6 +199,49 @@ void main() {
       brightness: Brightness.light,
     );
     expect(find.text('Настройки'), findsOneWidget);
+    await capture('obsidian-directory-900-light');
+    await tester.enterText(find.byType(TextField), 'crossfade');
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('settings-category-playback')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('settings-category-storage')),
+      findsNothing,
+    );
+    await tester.tap(find.byKey(const ValueKey('settings-category-playback')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const PageStorageKey('settings-detail-playback')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('settings-search')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await capture('obsidian-search-900-light');
+
+    await mount(
+      Scaffold(
+        body: SettingsView(
+          backend: backend,
+          themeMode: ThemeMode.dark,
+          onThemeChanged: (_) {},
+          mobile: true,
+        ),
+      ),
+      viewport: const Size(320, 720),
+      brightness: Brightness.dark,
+      textScale: 1.6,
+    );
+    await tester.enterText(find.byType(TextField), 'громкость');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings-category-playback')));
+    await tester.pumpAndSettle();
+    expect(find.text('Crossfade между треками'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await capture('obsidian-playback-320-large-text');
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
 
     await mount(
       Scaffold(

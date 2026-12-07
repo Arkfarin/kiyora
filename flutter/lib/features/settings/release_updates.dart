@@ -3,10 +3,10 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/updates/github_releases.dart';
-import '../../core/theme/kiyora_theme.dart';
 
 typedef VersionLoader = Future<(String, String)> Function();
 typedef ReleaseLoader = Future<ReleaseInfo?> Function(UpdatePlatform platform);
@@ -149,36 +149,27 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        ListTile(
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: KiyoraMetrics.space8,
-          ),
-          leading: const Icon(
-            Icons.info_outline,
-            size: KiyoraMetrics.iconNormal,
-          ),
-          title: const Text('Версия Kiyora'),
-          subtitle: Text(
-            _installed == null
-                ? 'Определение версии…'
-                : '${_installed!.$1} (${_installed!.$2})',
-            style: textTheme.bodySmall,
-          ),
-          trailing: IconButton(
-            tooltip: 'Проверить обновления',
-            onPressed: _checking || _installed == null ? null : _check,
-            constraints: const BoxConstraints(
-              minWidth: KiyoraMetrics.interactiveTarget,
-              minHeight: KiyoraMetrics.interactiveTarget,
+        SettingsGroup(
+          title: 'Обновления',
+          children: [
+            SettingsTile(
+              icon: Icons.info_outline,
+              title: 'Версия Kiyora',
+              description: _installed == null
+                  ? 'Определение версии…'
+                  : '${_installed!.$1} (${_installed!.$2})',
+              trailing: _checking
+                  ? const SizedBox.square(
+                      dimension: KiyoraMetrics.iconNormal,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : KiyoraIconButton(
+                      tooltip: 'Проверить обновления',
+                      icon: Icons.refresh,
+                      onPressed: _installed == null ? null : _check,
+                    ),
             ),
-            icon: _checking
-                ? const SizedBox(
-                    width: KiyoraMetrics.iconNormal,
-                    height: KiyoraMetrics.iconNormal,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.refresh, size: KiyoraMetrics.iconNormal),
-          ),
+          ],
         ),
         if (_message != null)
           Padding(
@@ -219,40 +210,29 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
               ),
             ),
           ),
-        if (updateAvailable)
-          ListTile(
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: KiyoraMetrics.space8,
+        const SizedBox(height: KiyoraMetrics.space12),
+        SettingsGroup(
+          title: 'Релизы',
+          children: [
+            if (updateAvailable)
+              SettingsTile(
+                icon: Icons.system_update_alt,
+                title: _platform == UpdatePlatform.androidArm64
+                    ? 'Скачать APK ${_latest!.version}'
+                    : 'Скачать Linux ${_latest!.version}',
+                description: _latest!.download == null
+                    ? 'Файл для этой платформы не найден. Открыть страницу релиза.'
+                    : 'Откроется браузер. Установка выполняется вручную.',
+                trailing: const Icon(Icons.open_in_new),
+                onTap: () => _open(_latest!.preferredUrl),
+              ),
+            SettingsTile(
+              icon: Icons.new_releases_outlined,
+              title: 'Все релизы GitHub',
+              trailing: const Icon(Icons.open_in_new),
+              onTap: () => _open(Uri.parse(kiyoraReleasesUrl)),
             ),
-            leading: Icon(
-              Icons.system_update_alt,
-              size: KiyoraMetrics.iconNormal,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-            title: Text(
-              _platform == UpdatePlatform.androidArm64
-                  ? 'Скачать APK ${_latest!.version}'
-                  : 'Скачать Linux ${_latest!.version}',
-            ),
-            subtitle: Text(
-              _latest!.download == null
-                  ? 'Файл для этой платформы не найден. Открыть страницу релиза.'
-                  : 'Откроется браузер. Установка выполняется вручную.',
-            ),
-            trailing: const Icon(Icons.open_in_new),
-            onTap: () => _open(_latest!.preferredUrl),
-          ),
-        ListTile(
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: KiyoraMetrics.space8,
-          ),
-          leading: const Icon(
-            Icons.new_releases_outlined,
-            size: KiyoraMetrics.iconNormal,
-          ),
-          title: const Text('Все релизы GitHub'),
-          trailing: const Icon(Icons.open_in_new),
-          onTap: () => _open(Uri.parse(kiyoraReleasesUrl)),
+          ],
         ),
       ],
     );

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
@@ -15,9 +16,8 @@ import '../../core/state/lyrics_cache.dart';
 import '../../core/state/enrichment_cache.dart';
 import '../../core/shortcuts/music_shortcuts.dart';
 import 'shortcut_settings.dart';
-import 'audio_controls_page.dart';
+import 'audio_controls_settings.dart';
 import 'music_data_settings.dart';
-import 'discord_presence_settings.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
 import 'downloads_view.dart';
@@ -26,8 +26,6 @@ import '../stats/kiyora_wrapped_page.dart';
 import '../stats/smart_playlists_page.dart';
 import '../library/track_details.dart';
 import '../../core/notifications/user_error.dart';
-import '../../core/theme/kiyora_theme.dart';
-import '../../core/theme/kiyora_motion.dart';
 
 class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -99,6 +97,8 @@ class _SettingsViewState extends State<SettingsView> {
     _cacheRequest++;
     _audioRequest++;
     b.removeListener(_observeCacheContext);
+    _search.dispose();
+    _detailRevision.dispose();
     super.dispose();
   }
 
@@ -150,11 +150,16 @@ class _SettingsViewState extends State<SettingsView> {
     }
   }
 
-  Future<void> _setAudioEffects({int? crossfadeMs, bool? normalization}) async {
+  Future<void> _setAudioEffects({
+    required String? expectedSession,
+    int? crossfadeMs,
+    bool? normalization,
+  }) async {
     final session = b.session?.sessionId;
     final current = _audioEffects;
     if (!mounted ||
         session == null ||
+        session != expectedSession ||
         _audioSession != session ||
         current == null ||
         _audioSaving ||
@@ -242,6 +247,7 @@ class _SettingsViewState extends State<SettingsView> {
   }
 
   Future<void> _chooseQuota() async {
+    if (!_cacheEditable) return;
     final session = b.sessionId;
     final selected = await showDialog<int>(
       context: context,
@@ -264,8 +270,7 @@ class _SettingsViewState extends State<SettingsView> {
     );
     if (selected != null &&
         mounted &&
-        !b.busy &&
-        !_cacheLoading &&
+        _cacheEditable &&
         b.session?.sessionId == session) {
       await _loadCache(quota: BigInt.from(selected * 1024 * 1024 * 1024));
     }
@@ -307,8 +312,10 @@ class _SettingsViewState extends State<SettingsView> {
     }
     try {
       await Future.wait<void>([
-        LyricsCacheStore(directory: root, profileId: profile)
-            .clearExternalOnly(),
+        LyricsCacheStore(
+          directory: root,
+          profileId: profile,
+        ).clearExternalOnly(),
         EnrichmentCacheStore(directory: root, profileId: profile).clear(),
       ]);
       if (mounted && b.session?.sessionId == session) {
@@ -337,53 +344,277 @@ class _SettingsViewState extends State<SettingsView> {
     await showTrackDetailsSheet(context, b, track);
   }
 
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: b,
-    builder: (context, _) => Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: ListTileTheme(
-          data: ListTileTheme.of(context).copyWith(
-            dense: true,
-            minVerticalPadding: KiyoraMetrics.space8,
-            minLeadingWidth: KiyoraMetrics.iconLarge,
-            horizontalTitleGap: KiyoraMetrics.space12,
-            iconColor: KiyoraColors.of(context).secondary,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: KiyoraMetrics.space8,
-            ),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
+  _SettingsCategory _selected = _SettingsCategory.account;
+  final _search = TextEditingController();
+  final _detailRevision = ValueNotifier<int>(0);
+  bool _detailOpen = false;
+  bool _detailRefreshScheduled = false;
+
+  /// A compact detail is a real root Navigator route. The shell's back handler
+  /// stays underneath it. Refresh the route from the owning state when async
+  /// cache/audio reads finish or the app updates preferences.
+  void _refreshDetail() {
+    if (!_detailOpen || _detailRefreshScheduled) return;
+    _detailRefreshScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _detailRefreshScheduled = false;
+      if (mounted && _detailOpen) _detailRevision.value++;
+    });
+  }
+
+  List<_SettingsCategory> get _categories => [
+    for (final category in _SettingsCategory.values)
+      if (category != _SettingsCategory.shortcuts || !widget.mobile) category,
+  ];
+
+  Future<void> _openCategory(_SettingsCategory category, bool split) async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (split) {
+      setState(() => _selected = category);
+      return;
+    }
+    if (_detailOpen) return;
+    _detailOpen = true;
+    try {
+      await Navigator.of(context, rootNavigator: true).push<void>(
+        MaterialPageRoute<void>(
+          builder: (routeContext) => Scaffold(
+            appBar: AppBar(title: Text(category.title)),
+            body: SafeArea(
+              child: ListenableBuilder(
+                listenable: Listenable.merge([
+                  _detailRevision,
+                  b,
+                  b.currentTrack,
+                ]),
+                builder: (context, _) => mounted
+                    ? _detail(context, category, showHeading: false)
+                    : const SizedBox.shrink(),
+              ),
             ),
           ),
-          child: ListView(
-            padding: EdgeInsets.all(
-              widget.mobile ||
-                      MediaQuery.sizeOf(context).width <
-                          KiyoraMetrics.mobileBreakpoint
-                  ? KiyoraMetrics.space16
-                  : KiyoraMetrics.space24,
-            ),
+        ),
+      );
+    } finally {
+      _detailOpen = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _refreshDetail();
+    return ListenableBuilder(
+      listenable: Listenable.merge([b, b.currentTrack]),
+      builder: (context, _) => LayoutBuilder(
+        builder: (context, constraints) {
+          final scale = MediaQuery.textScalerOf(context).scale(1);
+          final split =
+              !widget.mobile &&
+              constraints.maxWidth >= (scale > 1.4 ? 760 : 600);
+          final selected = _categories.contains(_selected)
+              ? _selected
+              : _SettingsCategory.account;
+          if (!split) {
+            return Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 620),
+                child: _directory(context, split: false),
+              ),
+            );
+          }
+          final directoryWidth = constraints.maxWidth >= 1040
+              ? 320.0
+              : constraints.maxWidth >= 760
+              ? 280.0
+              : 224.0;
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!widget.mobile) ...[
+              SizedBox(
+                width: directoryWidth,
+                child: _directory(context, split: true),
+              ),
+              const VerticalDivider(width: 1),
+              Expanded(child: _detail(context, selected, showHeading: true)),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _directory(BuildContext context, {required bool split}) {
+    String normalize(String text) => text.toLowerCase().replaceAll('ё', 'е');
+    final terms = normalize(_search.text)
+        .trim()
+        .split(RegExp(r'\s+'))
+        .where((term) => term.isNotEmpty)
+        .toList();
+    bool matches(_SettingsCategory category) => terms.every(
+      (term) => normalize(
+        '${category.title} ${category.description} ${category.keywords.join(' ')}',
+      ).contains(term),
+    );
+    String? description(_SettingsCategory category) {
+      if (terms.isEmpty) return split ? null : category.description;
+      final matching = category.keywords
+          .where(
+            (keyword) => terms.any((term) => normalize(keyword).contains(term)),
+          )
+          .join(' · ');
+      return matching.isEmpty ? category.description : matching;
+    }
+
+    final visible = _categories.where(matches).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+            KiyoraMetrics.space16,
+            KiyoraMetrics.space16,
+            KiyoraMetrics.space16,
+            KiyoraMetrics.space12,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: KiyoraMetrics.space12,
+            children: [
+              if (!widget.mobile)
                 Text(
                   'Настройки',
                   style: Theme.of(context).textTheme.headlineSmall,
                 ),
-                const SizedBox(height: KiyoraMetrics.space24),
-              ],
-              _title('Аккаунт'),
-              Text(
-                'Выберите профиль или создайте новый. Медиатеки каждого профиля сохраняются отдельно.',
-                style: Theme.of(context).textTheme.bodySmall,
+              ObsidianField(
+                key: const ValueKey('settings-search'),
+                label: 'Поиск настроек',
+                icon: Icons.search_rounded,
+                controller: _search,
+                onChanged: (_) => setState(() {}),
               ),
-              const SizedBox(height: KiyoraMetrics.space12),
+              if (terms.isNotEmpty)
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Найдено категорий: ${visible.length}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    KiyoraIconButton(
+                      tooltip: 'Очистить поиск',
+                      onPressed: () => setState(_search.clear),
+                      icon: Icons.close,
+                    ),
+                  ],
+                ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: ListView(
+            key: const PageStorageKey('settings-directory'),
+            padding: const EdgeInsets.fromLTRB(
+              KiyoraMetrics.space16,
+              0,
+              KiyoraMetrics.space16,
+              KiyoraMetrics.space24,
+            ),
+            children: [
+              if (visible.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(KiyoraMetrics.space16),
+                  child: Text('Ничего не найдено. Попробуйте другой запрос.'),
+                )
+              else
+                for (final group in [0, 1, 2, 3])
+                  if (visible.any((c) => c.group == group)) ...[
+                    SettingsGroup(
+                      title: const [
+                        'Профиль и интерфейс',
+                        'Музыка и звук',
+                        'Данные и хранилище',
+                        'Система',
+                      ][group],
+                      children: [
+                        for (final category in visible.where(
+                          (c) => c.group == group,
+                        ))
+                          SettingsTile(
+                            key: ValueKey('settings-category-${category.name}'),
+                            title: category.title,
+                            description: description(category),
+                            icon: category.icon,
+                            selected: split && category == _selected,
+                            onTap: () => _openCategory(category, split),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: KiyoraMetrics.space20),
+                  ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _detail(
+    BuildContext context,
+    _SettingsCategory category, {
+    required bool showHeading,
+  }) => Align(
+    alignment: Alignment.topCenter,
+    child: ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 720),
+      child: ListView(
+        key: PageStorageKey('settings-detail-${category.name}'),
+        padding: const EdgeInsets.all(KiyoraMetrics.space16),
+        children: [
+          if (showHeading) ...[
+            Text(
+              category.title,
+              style: Theme.of(context).textTheme.headlineSmall,
+            ),
+            const SizedBox(height: KiyoraMetrics.space8),
+          ],
+          Text(
+            category.description,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+          const SizedBox(height: KiyoraMetrics.space20),
+          ..._categoryContent(context, category),
+        ],
+      ),
+    ),
+  );
+
+  bool get _audioEditable =>
+      !_audioSaving &&
+      !_audioLoading &&
+      _audioEffects != null &&
+      _audioSession == b.session?.sessionId &&
+      !b.switchingProfile;
+  bool get _libraryAvailable => b.hasLibrary && !b.switchingProfile;
+  bool get _cacheEditable => !b.busy && !_cacheLoading && _libraryAvailable;
+
+  List<Widget> _categoryContent(
+    BuildContext context,
+    _SettingsCategory category,
+  ) {
+    switch (category) {
+      case _SettingsCategory.account:
+        return [
+          SettingsGroup(
+            title: 'Профили',
+            description: 'Медиатеки каждого профиля сохраняются отдельно.',
+            children: [
               RadioGroup<String>(
                 groupValue: b.session?.profileId,
                 onChanged: (id) {
-                  if (!b.busy && id != null) b.chooseProfile(id);
+                  if (!b.busy && !b.switchingProfile && id != null)
+                    b.chooseProfile(id);
                 },
                 child: Column(
                   children: [
@@ -391,13 +622,9 @@ class _SettingsViewState extends State<SettingsView> {
                       RadioListTile<String>(
                         value: profile.id,
                         title: Text(profile.label),
-                        dense: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: KiyoraMetrics.space8,
-                        ),
-                        enabled: !b.busy,
+                        enabled: !b.busy && !b.switchingProfile,
                         secondary: PopupMenuButton<String>(
-                          enabled: !b.busy,
+                          enabled: !b.busy && !b.switchingProfile,
                           onSelected: (value) async {
                             if (value == 'rename') {
                               await showRenameProfileDialog(
@@ -430,268 +657,177 @@ class _SettingsViewState extends State<SettingsView> {
                   ],
                 ),
               ),
-              ListTile(
-                leading: const Icon(Icons.person_add_alt_1_outlined),
-                title: const Text('Добавить профиль'),
-                onTap: b.busy
+              SettingsTile(
+                title: 'Добавить профиль',
+                icon: Icons.person_add_alt_1_outlined,
+                onTap: b.busy || b.switchingProfile
                     ? null
                     : () => showCreateProfileDialog(context, b),
               ),
-              ListTile(
-                title: const Text('Подключиться снова'),
-                subtitle: Text(_connectionLabel(b.details?.connection)),
-                trailing: const Icon(Icons.refresh),
-                onTap: b.busy ? null : b.reconnect,
+            ],
+          ),
+          const SizedBox(height: KiyoraMetrics.space24),
+          SettingsGroup(
+            title: 'Telegram',
+            children: [
+              SettingsTile(
+                icon: Icons.refresh,
+                title: 'Подключиться снова',
+                description: _connectionLabel(b.details?.connection),
+                onTap: b.busy || b.switchingProfile ? null : b.reconnect,
               ),
-              ListTile(
-                leading: const Icon(Icons.logout),
-                title: const Text('Выйти из Telegram'),
-                subtitle: const Text(
-                  'Локальная медиатека останется на устройстве',
-                ),
-                onTap: b.busy ? null : () => confirmTelegramLogout(context, b),
+              SettingsTile(
+                icon: Icons.logout,
+                title: 'Выйти из Telegram',
+                description: 'Локальная медиатека останется на устройстве',
+                onTap: b.busy || b.switchingProfile
+                    ? null
+                    : () => confirmTelegramLogout(context, b),
               ),
               if (widget.onLogin != null &&
                   b.hasLibrary &&
                   b.authorization is! auth.Authorization_Ready)
-                ListTile(
-                  leading: const Icon(Icons.login),
-                  title: const Text('Войти в Telegram'),
-                  subtitle: const Text('Для синхронизации музыки'),
-                  onTap: b.busy ? null : widget.onLogin,
+                SettingsTile(
+                  icon: Icons.login,
+                  title: 'Войти в Telegram',
+                  description: 'Для синхронизации музыки',
+                  onTap: b.busy || b.switchingProfile ? null : widget.onLogin,
                 ),
-              const Divider(height: KiyoraMetrics.space32),
-              _title('Оформление'),
-              DropdownButtonFormField<ThemeMode>(
-                initialValue: widget.themeMode,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Тема'),
-                items: const [
-                  DropdownMenuItem(
-                    value: ThemeMode.system,
-                    child: Text('Как в системе'),
-                  ),
-                  DropdownMenuItem(
-                    value: ThemeMode.dark,
-                    child: Text('Тёмная'),
-                  ),
-                  DropdownMenuItem(
-                    value: ThemeMode.light,
-                    child: Text('Светлая'),
-                  ),
-                ],
-                onChanged: (value) {
-                  if (value != null) widget.onThemeChanged(value);
+            ],
+          ),
+        ];
+      case _SettingsCategory.appearance:
+        return [
+          SettingsGroup(
+            title: 'Внешний вид',
+            children: [
+              SettingsSelectTile<ThemeMode>(
+                title: 'Тема',
+                icon: Icons.palette_outlined,
+                value: widget.themeMode,
+                options: const {
+                  ThemeMode.system: 'Как в системе',
+                  ThemeMode.dark: 'Тёмная',
+                  ThemeMode.light: 'Светлая',
                 },
+                onChanged: widget.onThemeChanged,
               ),
-              DropdownButtonFormField<KiyoraMotionIntensity>(
-                key: ValueKey(widget.motionIntensity),
-                initialValue: widget.motionIntensity,
-                isExpanded: true,
-                decoration: const InputDecoration(
-                  labelText: 'Интенсивность анимаций',
-                ),
-                items: [
+              SettingsSelectTile<KiyoraMotionIntensity>(
+                title: 'Интенсивность анимаций',
+                icon: Icons.animation_rounded,
+                value: widget.motionIntensity,
+                options: {
                   for (final intensity in KiyoraMotionIntensity.values)
-                    DropdownMenuItem(
-                      value: intensity,
-                      child: Text(intensity.label),
-                    ),
-                ],
-                onChanged: (value) {
-                  if (value != null)
-                    widget.onMotionIntensityChanged?.call(value);
+                    intensity: intensity.label,
                 },
+                onChanged: widget.onMotionIntensityChanged,
               ),
-              if (!widget.mobile) ...[
-                ListTile(
-                  leading: const Icon(Icons.keyboard_outlined),
-                  title: const Text('Горячие клавиши'),
-                  subtitle: const Text(
-                    'Настроить сочетания и открыть шпаргалку (Ctrl+/)',
-                  ),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => showDialog<void>(
-                    context: context,
-                    builder: (_) => ShortcutSettingsDialog(
-                      registry:
-                          widget.shortcutRegistry ?? MusicShortcutRegistry(),
-                      onChanged: widget.onShortcutOverridesChanged ?? (_) {},
-                    ),
-                  ),
+            ],
+          ),
+        ];
+      case _SettingsCategory.playback:
+        final session = b.session?.sessionId;
+        return [
+          SettingsGroup(
+            title: 'Переходы и громкость',
+            children: [
+              if (_audioEffects == null) ...[
+                SettingsTile(
+                  title: 'Crossfade между треками',
+                  icon: Icons.swap_horiz_rounded,
+                  value: _audioLoading ? 'Загрузка…' : 'Недоступно',
+                ),
+                SettingsTile(
+                  title: 'Нормализация громкости',
+                  icon: Icons.volume_up_outlined,
+                  value: _audioLoading ? 'Загрузка…' : 'Недоступно',
+                ),
+              ] else ...[
+                SettingsSelectTile<int>(
+                  title: 'Crossfade между треками',
+                  icon: Icons.swap_horiz_rounded,
+                  description: 'Плавный переход между композициями',
+                  value: _audioEffects!.crossfadeMs,
+                  options: {
+                    0: 'Выключен (Gapless)',
+                    500: '0,5 секунды',
+                    1000: '1 секунда',
+                    2000: '2 секунды',
+                    3000: '3 секунды',
+                    5000: '5 секунд',
+                    if (![
+                      0,
+                      500,
+                      1000,
+                      2000,
+                      3000,
+                      5000,
+                    ].contains(_audioEffects!.crossfadeMs))
+                      _audioEffects!.crossfadeMs:
+                          '${_audioEffects!.crossfadeMs} мс',
+                  },
+                  onChanged: _audioEditable
+                      ? (value) => unawaited(
+                          _setAudioEffects(
+                            expectedSession: session,
+                            crossfadeMs: value,
+                          ),
+                        )
+                      : null,
+                ),
+                SettingsSwitchTile(
+                  title: 'Нормализация громкости',
+                  icon: Icons.volume_up_outlined,
+                  description: 'Мягкое выравнивание уровня между композициями',
+                  value: _audioEffects!.normalization,
+                  onChanged: _audioEditable
+                      ? (value) => unawaited(
+                          _setAudioEffects(
+                            expectedSession: session,
+                            normalization: value,
+                          ),
+                        )
+                      : null,
                 ),
               ],
-              const Divider(height: KiyoraMetrics.space32),
-              _title('Воспроизведение'),
-              DropdownButtonFormField<int>(
-                key: ValueKey((
-                  b.session?.sessionId,
-                  _audioEffects?.crossfadeMs,
-                )),
-                isExpanded: true,
-                initialValue: _audioSession == b.session?.sessionId
-                    ? _audioEffects?.crossfadeMs
-                    : null,
-                decoration: const InputDecoration(
-                  labelText: 'Crossfade между треками',
+            ],
+          ),
+          const SizedBox(height: KiyoraMetrics.space12),
+          Text(
+            _audioLoading
+                ? 'Загрузка аудионастроек…'
+                : _audioEffects == null
+                ? 'Аудионастройки недоступны для текущего профиля.'
+                : 'Crossfade работает, когда следующий трек подготовлен. Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ];
+      case _SettingsCategory.effects:
+        return [
+          if (_libraryAvailable)
+            AudioControlsSettings(backend: b)
+          else
+            const SettingsGroup(
+              title: 'Обработка звука',
+              children: [
+                SettingsTile(
+                  icon: Icons.equalizer_rounded,
+                  title: 'Эквалайзер и таймер сна',
+                  description: 'Подключите медиатеку, чтобы настроить звук.',
                 ),
-                items: const [
-                  DropdownMenuItem(value: 0, child: Text('Выключен (Gapless)')),
-                  DropdownMenuItem(value: 500, child: Text('0,5 секунды')),
-                  DropdownMenuItem(value: 1000, child: Text('1 секунда')),
-                  DropdownMenuItem(value: 2000, child: Text('2 секунды')),
-                  DropdownMenuItem(value: 3000, child: Text('3 секунды')),
-                  DropdownMenuItem(value: 5000, child: Text('5 секунд')),
-                ],
-                onChanged:
-                    _audioSaving ||
-                        _audioLoading ||
-                        _audioEffects == null ||
-                        b.switchingProfile
-                    ? null
-                    : (value) {
-                        if (value != null)
-                          unawaited(_setAudioEffects(crossfadeMs: value));
-                      },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Нормализация громкости'),
-                subtitle: const Text(
-                  'Мягкое выравнивание уровня между композициями',
-                ),
-                value: _audioEffects?.normalization ?? false,
-                onChanged:
-                    _audioSaving ||
-                        _audioLoading ||
-                        _audioEffects == null ||
-                        b.switchingProfile
-                    ? null
-                    : (value) =>
-                          unawaited(_setAudioEffects(normalization: value)),
-              ),
-              Text(
-                _audioLoading
-                    ? 'Загрузка аудионастроек…'
-                    : 'Crossfade работает, когда следующий трек подготовлен. '
-                          'Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.equalizer_rounded),
-                title: const Text('Эквалайзер и таймер сна'),
-                subtitle: const Text(
-                  '10-полосная настройка звука, пресеты, автоматическая пауза',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: !b.hasLibrary || b.switchingProfile
-                    ? null
-                    : () => Navigator.of(context).push<void>(
-                        MaterialPageRoute<void>(
-                          builder: (_) => AudioControlsPage(backend: b),
-                        ),
-                      ),
-              ),
-              const Divider(height: KiyoraMetrics.space32),
-              _title('Хранилище и загрузки'),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.download_outlined),
-                title: const Text('Загрузки'),
-                subtitle: const Text('Очередь, прогресс и история загрузок'),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: !b.hasLibrary || b.switchingProfile
-                    ? null
-                    : () => Navigator.of(context).push<void>(
-                        MaterialPageRoute<void>(
-                          builder: (_) => DownloadsView(backend: b),
-                        ),
-                      ),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Локальный кэш'),
-                subtitle: Text(
-                  _cacheLoading && _cache == null
-                      ? 'Загрузка размера кэша…'
-                      : _cache == null || _cacheSession != b.session?.sessionId
-                      ? 'Доступность музыки офлайн зависит от скачанных файлов.'
-                      : '${_fileSize(_cache!.usedBytes)} из ${_fileSize(_cache!.quotaBytes)}',
-                ),
-                trailing: _cacheLoading
-                    ? const SizedBox(
-                        width: 24,
-                        height: 24,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : IconButton(
-                        tooltip: 'Обновить размер кэша',
-                        onPressed: b.busy || !b.hasLibrary ? null : _loadCache,
-                        icon: const Icon(Icons.refresh),
-                      ),
-              ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.storage_outlined),
-                title: const Text('Изменить лимит кэша'),
-                onTap: b.busy || _cacheLoading || !b.hasLibrary
-                    ? null
-                    : _chooseQuota,
-              ),
-              TextButton(
-                style: TextButton.styleFrom(
-                  foregroundColor: Theme.of(context).colorScheme.error,
-                ),
-                onPressed: b.busy || _cacheLoading || !b.hasLibrary
-                    ? null
-                    : () async {
-                        final session = b.sessionId;
-                        final confirmed = await showDialog<bool>(
-                          context: context,
-                          builder: (context) => AlertDialog(
-                            title: const Text('Очистить незакреплённый кэш?'),
-                            content: const Text(
-                              'Эти файлы понадобится скачать снова. Закреплённая музыка и файлы в Telegram сохранятся.',
-                            ),
-                            actions: [
-                              TextButton(
-                                onPressed: () => Navigator.pop(context, false),
-                                child: const Text('Отмена'),
-                              ),
-                              FilledButton(
-                                onPressed: () => Navigator.pop(context, true),
-                                child: const Text('Очистить'),
-                              ),
-                            ],
-                          ),
-                        );
-                        if (confirmed == true &&
-                            mounted &&
-                            b.session?.sessionId == session) {
-                          await b.operate((op) async {
-                            await offline.clearUnpinned(
-                              sessionId: b.sessionId,
-                              operation: op,
-                            );
-                          });
-                          if (mounted && b.session?.sessionId == session)
-                            await _loadCache();
-                        }
-                      },
-                child: const Text('Очистить незакреплённые файлы'),
-              ),
-              const Divider(height: KiyoraMetrics.space32),
-              _title('Музыкальная статистика'),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.insights_outlined),
-                title: const Text('KIYORA Wrapped'),
-                subtitle: const Text(
-                  'Треки, исполнители, альбомы и активность по реальным прослушиваниям',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: !b.hasLibrary || b.switchingProfile
+              ],
+            ),
+        ];
+      case _SettingsCategory.library:
+        return [
+          SettingsGroup(
+            title: 'Музыкальная статистика',
+            children: [
+              SettingsTile(
+                icon: Icons.insights_outlined,
+                title: 'KIYORA Wrapped',
+                description: 'Треки, исполнители, альбомы и активность по реальным прослушиваниям',
+                onTap: !_libraryAvailable
                     ? null
                     : () => Navigator.of(context).push<void>(
                         MaterialPageRoute<void>(
@@ -699,102 +835,349 @@ class _SettingsViewState extends State<SettingsView> {
                         ),
                       ),
               ),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.auto_awesome_outlined),
-                title: const Text('Умные плейлисты'),
-                subtitle: const Text(
-                  'Подбор музыки по жанру, исполнителю, истории и доступности офлайн',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: !b.hasLibrary || b.switchingProfile
+              SettingsTile(
+                icon: Icons.auto_awesome_outlined,
+                title: 'Умные плейлисты',
+                description: 'Подбор музыки по жанру, исполнителю, истории и доступности офлайн',
+                onTap: !_libraryAvailable
                     ? null
                     : () => Navigator.of(context).push<void>(
                         MaterialPageRoute<void>(
                           builder: (_) => SmartPlaylistsPage(
                             backend: b,
-                            storageDirectory: MusicDataScope.maybeOf(context)
-                                ?.cacheDirectory,
+                            storageDirectory: MusicDataScope.maybeOf(
+                              this.context,
+                            )?.cacheDirectory,
                           ),
                         ),
                       ),
               ),
-              const Divider(height: KiyoraMetrics.space32),
-              MusicDataSettings(
-                preferences: widget.musicDataPreferences,
-                onChanged: widget.onMusicDataPreferencesChanged ?? (_) {},
-                onClearCache:
-                    b.hasLibrary &&
-                        !b.switchingProfile &&
-                        MusicDataScope.maybeOf(context)?.cacheDirectory != null
-                    ? () => unawaited(_clearExternalDataCache())
-                    : null,
-                onRefreshMissing:
-                    b.hasLibrary &&
-                        !b.switchingProfile &&
-                        b.currentTrack.value != null &&
-                        widget.musicDataPreferences.enabled
-                    ? () => unawaited(_refreshCurrentTrackInfo())
-                    : null,
+            ],
+          ),
+        ];
+      case _SettingsCategory.storage:
+        return [
+          SettingsGroup(
+            title: 'Загрузки и кэш',
+            children: [
+              SettingsTile(
+                icon: Icons.download_outlined,
+                title: 'Загрузки',
+                description: 'Очередь, прогресс и история загрузок',
+                onTap: !_libraryAvailable
+                    ? null
+                    : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => DownloadsView(backend: b),
+                        ),
+                      ),
               ),
-              if (!widget.mobile) ...[
-                const Divider(height: KiyoraMetrics.space32),
-                DiscordPresenceSettings(backend: b),
-              ],
-              const Divider(height: KiyoraMetrics.space32),
-              _title('Синхронизация'),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Синхронизировать библиотеку'),
-                subtitle: Text(_runtimeLabel(b.runtime?.mode)),
-                trailing: const Icon(Icons.sync),
-                onTap: b.busy ? null : b.synchronize,
+              SettingsTile(
+                icon: Icons.storage_outlined,
+                title: 'Локальный кэш',
+                description: _cacheLoading && _cache == null
+                    ? 'Загрузка размера кэша…'
+                    : _cache == null || _cacheSession != b.session?.sessionId
+                    ? 'Доступность музыки офлайн зависит от скачанных файлов.'
+                    : '${_fileSize(_cache!.usedBytes)} из ${_fileSize(_cache!.quotaBytes)}',
+                trailing: _cacheLoading
+                    ? const SizedBox.square(
+                        dimension: 24,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : KiyoraIconButton(
+                        tooltip: 'Обновить размер кэша',
+                        onPressed: _cacheEditable ? _loadCache : null,
+                        icon: Icons.refresh,
+                      ),
               ),
-              const Divider(height: KiyoraMetrics.space32),
-              if (b.error != null && !isSilentError(b.error))
-                Semantics(
-                  liveRegion: true,
-                  child: Text(
-                    userErrorMessage(b.error),
-                    style: TextStyle(
-                      color: Theme.of(context).colorScheme.error,
-                    ),
-                  ),
-                ),
-              const DiagnosticsView(),
-              const Divider(height: KiyoraMetrics.space32),
-              _title('О приложении'),
-              const ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: Text('KIYORA'),
-                subtitle: Text('Ваша музыка в Telegram. Автор: arkfarin.'),
-              ),
-              const ReleaseUpdates(),
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(Icons.code),
-                title: const Text('GitHub'),
-                subtitle: const Text('Arkfarin/kiyora'),
-                trailing: const Icon(Icons.open_in_new),
-                onTap: _openProject,
-              ),
-              TextButton(
-                onPressed: () => showLicensePage(
-                  context: context,
-                  applicationName: 'KIYORA',
-                ),
-                child: const Text('Лицензии'),
+              SettingsTile(
+                icon: Icons.tune_rounded,
+                title: 'Изменить лимит кэша',
+                onTap: _cacheEditable ? _chooseQuota : null,
               ),
             ],
           ),
+          const SizedBox(height: KiyoraMetrics.space24),
+          ObsidianButton(
+            label: 'Очистить незакреплённые файлы',
+            icon: Icons.delete_outline,
+            variant: ObsidianButtonVariant.destructive,
+            onPressed: _cacheEditable ? _clearUnpinned : null,
+          ),
+        ];
+      case _SettingsCategory.musicData:
+        return [
+          MusicDataSettings(
+            preferences: widget.musicDataPreferences,
+            onChanged: widget.onMusicDataPreferencesChanged ?? (_) {},
+            onClearCache:
+                _libraryAvailable &&
+                    MusicDataScope.maybeOf(this.context)?.cacheDirectory != null
+                ? () => unawaited(_clearExternalDataCache())
+                : null,
+            onRefreshMissing:
+                _libraryAvailable &&
+                    b.currentTrack.value != null &&
+                    widget.musicDataPreferences.enabled
+                ? () => unawaited(_refreshCurrentTrackInfo())
+                : null,
+          ),
+        ];
+      case _SettingsCategory.sync:
+        return [
+          SettingsGroup(
+            title: 'Состояние хранилища',
+            children: [
+              SettingsTile(
+                icon: Icons.sync,
+                title: 'Синхронизировать библиотеку',
+                description: _runtimeLabel(b.runtime?.mode),
+                onTap: b.busy || b.switchingProfile ? null : b.synchronize,
+              ),
+            ],
+          ),
+        ];
+      case _SettingsCategory.shortcuts:
+        return [
+          SettingsGroup(
+            title: 'Управление',
+            children: [
+              SettingsTile(
+                icon: Icons.keyboard_outlined,
+                title: 'Горячие клавиши',
+                description: 'Настроить сочетания и открыть шпаргалку (Ctrl+/)',
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (_) => ShortcutSettingsDialog(
+                    registry:
+                        widget.shortcutRegistry ?? MusicShortcutRegistry(),
+                    onChanged: widget.onShortcutOverridesChanged ?? (_) {},
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ];
+      case _SettingsCategory.backup:
+        return [
+          const SettingsGroup(
+            title: 'Резервное копирование',
+            children: [
+              SettingsTile(
+                icon: Icons.info_outline,
+                title: 'Экспорт и восстановление',
+                description: 'В этой версии приложения интерфейс экспорта и восстановления резервных копий ещё не доступен. Музыка и данные медиатеки хранятся в подключённом Telegram-хранилище.',
+              ),
+            ],
+          ),
+        ];
+      case _SettingsCategory.diagnostics:
+        return [
+          if (b.error != null && !isSilentError(b.error))
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                userErrorMessage(b.error),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+          const DiagnosticsView(),
+        ];
+      case _SettingsCategory.about:
+        return [
+          SettingsGroup(
+            title: 'KIYORA',
+            children: [
+              const SettingsTile(
+                icon: Icons.music_note_rounded,
+                title: 'KIYORA',
+                description: 'Ваша музыка в Telegram. Автор: arkfarin.',
+              ),
+              SettingsTile(
+                icon: Icons.code,
+                title: 'GitHub',
+                description: 'Arkfarin/kiyora',
+                onTap: _openProject,
+                trailing: const Icon(Icons.open_in_new),
+              ),
+              SettingsTile(
+                icon: Icons.description_outlined,
+                title: 'Лицензии',
+                onTap: () => showLicensePage(
+                  context: context,
+                  applicationName: 'KIYORA',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: KiyoraMetrics.space24),
+          const ReleaseUpdates(),
+        ];
+    }
+  }
+
+  Future<void> _clearUnpinned() async {
+    if (!_cacheEditable) return;
+    final session = b.sessionId;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Очистить незакреплённый кэш?'),
+        content: const Text(
+          'Эти файлы понадобится скачать снова. Закреплённая музыка и файлы в Telegram сохранятся.',
         ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Отмена'),
+          ),
+          ObsidianButton(
+            label: 'Очистить',
+            variant: ObsidianButtonVariant.destructive,
+            onPressed: () => Navigator.pop(context, true),
+          ),
+        ],
       ),
-    ),
+    );
+    if (confirmed == true &&
+        mounted &&
+        _cacheEditable &&
+        b.session?.sessionId == session) {
+      await b.operate((op) async {
+        await offline.clearUnpinned(sessionId: session, operation: op);
+      });
+      if (mounted && b.session?.sessionId == session) await _loadCache();
+    }
+  }
+}
+
+enum _SettingsCategory {
+  account(
+    'Аккаунт',
+    'Профили и подключение Telegram',
+    Icons.person_outline,
+    0,
+    [
+      'Добавить профиль',
+      'Переименовать',
+      'Удалить профиль',
+      'Войти в Telegram',
+      'Выйти из Telegram',
+      'Подключиться снова',
+    ],
+  ),
+  appearance('Оформление', 'Тема и анимации', Icons.palette_outlined, 0, [
+    'Тема',
+    'Светлая',
+    'Тёмная',
+    'Как в системе',
+    'Интенсивность анимаций',
+  ]),
+  shortcuts('Ввод и сочетания', 'Горячие клавиши', Icons.keyboard_outlined, 0, [
+    'Горячие клавиши',
+    'Клавиатура',
+    'Сочетания',
+    'Ctrl',
+  ]),
+  playback(
+    'Воспроизведение',
+    'Плавные переходы и громкость',
+    Icons.play_circle_outline,
+    1,
+    ['Crossfade между треками', 'Gapless', 'Нормализация громкости'],
+  ),
+  effects(
+    'Звук и эффекты',
+    'Эквалайзер и таймер сна',
+    Icons.equalizer_rounded,
+    1,
+    ['Эквалайзер', 'Пресеты', 'Таймер сна', 'Бас', 'Предусиление'],
+  ),
+  library(
+    'Медиатека',
+    'Статистика и умные плейлисты',
+    Icons.library_music_outlined,
+    1,
+    [
+      'KIYORA Wrapped',
+      'Умные плейлисты',
+      'История прослушиваний',
+      'Музыкальная статистика',
+    ],
+  ),
+  storage(
+    'Хранилище и загрузки',
+    'Офлайн-музыка, размер и лимит кэша',
+    Icons.storage_outlined,
+    2,
+    [
+      'Загрузки',
+      'Локальный кэш',
+      'Изменить лимит кэша',
+      'Очистить незакреплённые файлы',
+      'Кеш',
+    ],
+  ),
+  musicData(
+    'Музыкальные данные',
+    'Тексты, обложки и внешние источники',
+    Icons.lyrics_outlined,
+    2,
+    [
+      'Автоматически искать тексты',
+      'Синхронизированные тексты LRC',
+      'Фотографии исполнителей',
+      'Обложки альбомов',
+      'Дополнительная информация',
+      'Мобильный интернет',
+      'Источники и порядок',
+      'LRCLIB',
+      'MusicBrainz',
+      'Wikidata',
+      'Wikimedia Commons',
+      'Cover Art Archive',
+      'Очистить кеш внешних данных',
+      'Сведения о текущем треке',
+    ],
+  ),
+  sync('Синхронизация', 'Состояние Telegram-хранилища', Icons.sync, 2, [
+    'Синхронизировать библиотеку',
+    'Подключение',
+  ]),
+  backup(
+    'Резервные копии',
+    'Доступность экспорта и восстановления',
+    Icons.backup_outlined,
+    2,
+    ['Бэкап', 'Backup', 'Экспорт', 'Восстановление'],
+  ),
+  diagnostics(
+    'Дополнительно',
+    'Диагностика и ошибки',
+    Icons.monitor_heart_outlined,
+    3,
+    ['Диагностика', 'Журнал', 'Ошибки'],
+  ),
+  about(
+    'О приложении',
+    'Обновления, GitHub и лицензии',
+    Icons.info_outline,
+    3,
+    ['KIYORA', 'GitHub', 'Лицензии', 'Версия', 'Обновления'],
   );
-  Widget _title(String title) => Padding(
-    padding: const EdgeInsets.only(bottom: KiyoraMetrics.space12),
-    child: Text(title, style: Theme.of(context).textTheme.titleMedium),
+
+  const _SettingsCategory(
+    this.title,
+    this.description,
+    this.icon,
+    this.group,
+    this.keywords,
   );
+  final String title, description;
+  final IconData icon;
+  final int group;
+  final List<String> keywords;
 }
 
 String _connectionLabel(String? state) => switch (state) {

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show registerObsidianFontLicense;
 import 'package:flutter/services.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
@@ -30,6 +31,7 @@ import 'features/library/track_actions.dart' show setTrackFavorite;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  registerObsidianFontLicense();
   if (const bool.fromEnvironment('KIYORA_PROFILE')) {
     KiyoraFrameMonitor(
       budgetMicros: const int.fromEnvironment(

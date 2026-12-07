@@ -186,6 +186,19 @@ pub struct ArtworkPath {
     pub side: u32,
 }
 
+/// Optional, bounded, local-only amplitude envelope. No remote downloads.
+pub async fn cached_waveform(
+    session_id: String,
+    track_id: String,
+    operation: &Operation,
+) -> Result<Option<Vec<f32>>, BridgeError> {
+    Ok(runtime()
+        .await?
+        .backend
+        .cached_waveform(id(&session_id)?, id(&track_id)?, &operation.token)
+        .await?)
+}
+
 pub async fn artwork_path(
     session_id: String,
     track_id: String,

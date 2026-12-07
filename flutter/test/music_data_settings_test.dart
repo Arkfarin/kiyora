@@ -1,12 +1,87 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show SettingsSwitchTile;
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/state/music_data_preferences.dart';
 import 'package:kiyora/core/state/ui_preferences.dart';
 import 'package:kiyora/features/settings/music_data_settings.dart';
 
 void main() {
+  testWidgets(
+    'settings switch has one semantic and keyboard activation target',
+    (tester) async {
+      final semantics = tester.ensureSemantics();
+      var calls = 0;
+      var selected = false;
+      var enabled = true;
+      late StateSetter update;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) {
+                update = setState;
+                return SettingsSwitchTile(
+                  title: 'Тестовый переключатель',
+                  description: 'Описание',
+                  icon: Icons.music_note,
+                  value: selected,
+                  onChanged: enabled
+                      ? (value) => setState(() {
+                          calls++;
+                          selected = value;
+                        })
+                      : null,
+                );
+              },
+            ),
+          ),
+        ),
+      );
+      final row = find.bySemanticsLabel('Тестовый переключатель');
+      expect(row, findsOneWidget);
+      expect(
+        tester.getSemantics(row),
+        isSemantics(
+          hasToggledState: true,
+          isToggled: false,
+          hasTapAction: true,
+        ),
+      );
+      await tester.tap(find.text('Тестовый переключатель'));
+      await tester.pumpAndSettle();
+      expect(calls, 1);
+      expect(selected, isTrue);
+      await tester.tapAt(tester.getCenter(find.byType(Switch)));
+      await tester.pumpAndSettle();
+      expect(calls, 2);
+      expect(selected, isFalse);
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.sendKeyEvent(LogicalKeyboardKey.space);
+      await tester.pumpAndSettle();
+      expect(calls, 3);
+      expect(selected, isTrue);
+      update(() => enabled = false);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getSemantics(row),
+        isSemantics(
+          hasToggledState: true,
+          isToggled: true,
+          hasTapAction: false,
+          hasEnabledState: true,
+          isEnabled: false,
+        ),
+      );
+      await tester.tap(find.text('Тестовый переключатель'));
+      await tester.pumpAndSettle();
+      expect(calls, 3);
+      semantics.dispose();
+    },
+  );
+
   test(
     'network lookups are disabled by default and opt-in survives reload',
     () async {

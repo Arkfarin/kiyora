@@ -8,7 +8,24 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vault_sync::{ProjectionReader, RuntimeMode, SyncEngine, SyncError};
-use vault_telegram::{Telegram, Update};
+use vault_telegram::{AuthStatus, TdTransport, Telegram, Update};
+
+// A native connection may still be opening after authorization succeeds.
+// Generic transports without a readiness snapshot rely on their sync result.
+type ConnectionGate = Arc<dyn Fn() -> Option<RuntimeMode> + Send + Sync>;
+
+fn native_connection_gate(transport: &TdTransport) -> ConnectionGate {
+    let client = transport.client().clone();
+    Arc::new(move || {
+        if client.auth_status() != AuthStatus::Ready {
+            Some(RuntimeMode::AuthRequired)
+        } else if client.connection_state()["@type"] == "connectionStateReady" {
+            None
+        } else {
+            Some(RuntimeMode::Reconnecting)
+        }
+    })
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -345,7 +362,7 @@ impl VaultService {
         context: Context,
         events: EventBus,
     ) -> Self {
-        Self::start_inner(engine, context, events, None)
+        Self::start_inner(engine, context, events, None, Arc::new(|| None))
     }
     pub fn start_with_cache<T: Telegram + Clone + 'static>(
         engine: SyncEngine<T>,
@@ -353,13 +370,23 @@ impl VaultService {
         events: EventBus,
         cache: vault_media::CacheManager,
     ) -> Self {
-        Self::start_inner(engine, context, events, Some(cache))
+        Self::start_inner(engine, context, events, Some(cache), Arc::new(|| None))
+    }
+    pub fn start_td_with_cache(
+        engine: SyncEngine<TdTransport>,
+        context: Context,
+        events: EventBus,
+        cache: vault_media::CacheManager,
+    ) -> Self {
+        let gate = native_connection_gate(engine.transport());
+        Self::start_inner(engine, context, events, Some(cache), gate)
     }
     fn start_inner<T: Telegram + Clone + 'static>(
         engine: SyncEngine<T>,
         mut context: Context,
         events: EventBus,
         cache: Option<vault_media::CacheManager>,
+        connection_gate: ConnectionGate,
     ) -> Self {
         context.vault_id = Some(engine.binding().vault_id);
         let device_id = engine.device_id().to_owned();
@@ -371,7 +398,7 @@ impl VaultService {
         let service_events = events.clone();
         let (status_tx, status) = watch::channel(Status {
             context: context.clone(),
-            mode: engine.mode(),
+            mode: connection_gate().unwrap_or(engine.mode()),
             vault: None,
         });
         let (closed_tx, closed) = watch::channel(false);
@@ -410,6 +437,7 @@ impl VaultService {
             favorite_wake.clone(),
             download_wake.clone(),
             download_ready_tx,
+            connection_gate,
         ));
         Self {
             context,
@@ -1387,6 +1415,7 @@ struct PlaybackLane<'a> {
     context: &'a Context,
     events: &'a EventBus,
     status: &'a watch::Sender<Status>,
+    connection_gate: &'a ConnectionGate,
     observed: &'a mut ProjectionObservation,
     lifetime: &'a CancellationToken,
     cache: Option<&'a vault_media::CacheManager>,
@@ -1427,6 +1456,7 @@ impl PlaybackLane<'_> {
             self.events,
             self.status,
             self.observed,
+            self.connection_gate,
         )
         .await;
     }
@@ -1471,6 +1501,7 @@ async fn run<T: Telegram + Clone + 'static>(
     favorite_wake: Arc<tokio::sync::Notify>,
     download_wake: Arc<tokio::sync::Notify>,
     download_ready: watch::Sender<bool>,
+    connection_gate: ConnectionGate,
 ) {
     if cache.is_some() {
         recover_downloads(
@@ -1497,17 +1528,27 @@ async fn run<T: Telegram + Clone + 'static>(
         closed.send_replace(true);
         return;
     }
-    let initial = engine.sync(&cancel).await;
-    report_error(&initial, &context, &events);
-    if initial.is_ok() {
-        report_error(
-            &engine.flush_local_favorites(&cancel).await,
-            &context,
-            &events,
-        );
-    }
-    refresh(&mut engine, &context, &events, &status, &mut last_cursor).await;
-    schedule_retry(&engine, &mut retry, &mut backoff);
+    let mut initial_sync_pending = true;
+    background_sync(
+        &mut engine,
+        &cancel,
+        &context,
+        &events,
+        &status,
+        &connection_gate,
+        &mut initial_sync_pending,
+    )
+    .await;
+    refresh(
+        &mut engine,
+        &context,
+        &events,
+        &status,
+        &mut last_cursor,
+        &connection_gate,
+    )
+    .await;
+    schedule_retry(status.borrow().mode, &mut retry, &mut backoff);
     let mut maintenance = match crate::maintenance::load(&engine).await {
         Ok(config) => config,
         Err(error) => {
@@ -1531,13 +1572,16 @@ async fn run<T: Telegram + Clone + 'static>(
                 let Some(job) = job else { break; };
                 last_activity = tokio::time::Instant::now();
                 PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
-                    status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity }
+                    status: &status, connection_gate: &connection_gate, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity }
                     .serve(&mut engine, job).await;
             },
             _=favorite_wake.notified()=>{
-                report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
-                refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                schedule_retry(&engine,&mut retry,&mut backoff);
+                if !initial_sync_pending && connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady {
+                    let result = engine.flush_local_favorites(&cancel).await;
+                    report_background_error(result, engine.mode(), &context, &events);
+                }
+                refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
             },
             job=jobs.recv()=> {
                 let Some(job)=job else {break};
@@ -1563,43 +1607,46 @@ async fn run<T: Telegram + Clone + 'static>(
                     else if job.cancel.is_cancelled(){Err(ApiError::new(ErrorCode::Cancelled))}
                     else {
                         let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
-                            status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                            status: &status, connection_gate: &connection_gate, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
                         handle(&mut engine,job.request,&job.cancel,&context,&events,cache.as_ref(),&downloads,&import_storage,Some(&mut lane)).await
                     };
                 if valid && let (Some(id), Err(error)) = (download_id, &result) {
                     let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
-                        status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                        status: &status, connection_gate: &connection_gate, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
                     lane.while_io(&mut engine, finish_download_error(id, error, &downloads, &context, &events)).await;
                 }
                 if !background_download && let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
+                if result.is_ok() && engine.mode() == RuntimeMode::OnlineReady {
+                    initial_sync_pending = false;
+                }
                 if result.is_ok() && let Some(config) = new_maintenance {
                     maintenance = config;
                     next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
                 }
-                refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                schedule_retry(&engine,&mut retry,&mut backoff);
+                refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
                 let _=job.reply.send(result);
             },
-            _=download_wake.notified(),if engine.mode() == RuntimeMode::OnlineReady => {
+            _=download_wake.notified(),if !initial_sync_pending && connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady => {
                 if let Some((request, token)) = take_queued_download(&downloads, &context, &events) {
                     let VaultRequest::DownloadForOffline { download_id, pinned, .. } = &request else { unreachable!() };
                     let (id, pinned) = (*download_id, *pinned);
                     let result = if token.is_cancelled() { Err(ApiError::new(ErrorCode::Cancelled)) }
                         else {
                             let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
-                                status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                                status: &status, connection_gate: &connection_gate, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
                             handle(&mut engine, request, &token, &context, &events, cache.as_ref(), &downloads, &import_storage, Some(&mut lane)).await
                         };
                     if let Err(error) = result {
                         let mut lane = PlaybackLane { jobs: &mut playback_jobs, context: &context, events: &events,
-                            status: &status, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
+                            status: &status, connection_gate: &connection_gate, observed: &mut last_cursor, lifetime: &cancel, cache: cache.as_ref(), last_activity: &mut last_activity };
                         lane.while_io(&mut engine, finish_download_error(id, &error, &downloads, &context, &events)).await;
                         if pinned { events.emit(&context, EventData::Warning(error)); }
                     }
                     // A second eligible job may fit; yield to playback on the next select.
                     download_wake.notify_one();
-                    refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                    schedule_retry(&engine,&mut retry,&mut backoff);
+                    refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
                 }
             },
             update=updates.recv(),if listening=> {
@@ -1612,35 +1659,28 @@ async fn run<T: Telegram + Clone + 'static>(
                     // Briefly coalesce a Telegram update burst. Cancellation remains responsive.
                     tokio::select!{_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(40))=>{}}
                     while updates.try_recv().is_ok() {}
-                    refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                    let result=engine.catch_up(&cancel).await;
-                    report_error(&result,&context,&events);
-                    if result.is_ok() {
-                        report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
-                    }
-                    refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                    schedule_retry(&engine,&mut retry,&mut backoff);
+                    refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                    background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
+                    refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
                 }
             },
             _=tokio::time::sleep_until(deadline),if retry.is_some()=>{
-                let result=engine.catch_up(&cancel).await;
-                report_error(&result,&context,&events);
-                if result.is_ok() {
-                    report_error(&engine.flush_local_favorites(&cancel).await,&context,&events);
-                }
-                refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                schedule_retry(&engine,&mut retry,&mut backoff);
+                retry = None;
+                background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
+                refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
             },
             _=tokio::time::sleep_until(next_maintenance),if maintenance.enabled=>{
-                if last_activity.elapsed() >= Duration::from_secs(maintenance.idle_seconds) {
+                if !initial_sync_pending && connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady && last_activity.elapsed() >= Duration::from_secs(maintenance.idle_seconds) {
                     let result = match crate::maintenance::due(&mut engine, &maintenance).await {
                         Ok(true) => handle(&mut engine, VaultRequest::Snapshot, &cancel, &context, &events, cache.as_ref(), &downloads, &import_storage, None).await.map(|_| ()),
                         Ok(false) => Ok(()),
                         Err(error) => Err(error),
                     };
                     if let Err(error) = result { events.emit(&context, EventData::Warning(error)); }
-                    refresh(&mut engine,&context,&events,&status,&mut last_cursor).await;
-                    schedule_retry(&engine,&mut retry,&mut backoff);
+                    refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
                 }
                 next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
             }
@@ -1670,17 +1710,16 @@ async fn run<T: Telegram + Clone + 'static>(
     events.emit(&context, EventData::Runtime(final_status));
     closed.send_replace(true);
 }
-fn schedule_retry<T: Telegram>(
-    engine: &SyncEngine<T>,
+fn schedule_retry(
+    mode: RuntimeMode,
     retry: &mut Option<tokio::time::Instant>,
     backoff: &mut Duration,
 ) {
-    if matches!(
-        engine.mode(),
-        RuntimeMode::Reconnecting | RuntimeMode::Syncing
-    ) {
-        *retry = Some(tokio::time::Instant::now() + *backoff);
-        *backoff = (*backoff * 2).min(Duration::from_secs(60));
+    if matches!(mode, RuntimeMode::Reconnecting | RuntimeMode::Syncing) {
+        if retry.is_none() {
+            *retry = Some(tokio::time::Instant::now() + *backoff);
+            *backoff = (*backoff * 2).min(Duration::from_secs(60));
+        }
     } else {
         *retry = None;
         *backoff = Duration::from_secs(2);
@@ -1865,14 +1904,76 @@ async fn finish_download_error(
 ) {
     complete_download(downloads, id, Err(error.clone()), context, events).await;
 }
-fn report_error(result: &Result<(), SyncError>, context: &Context, events: &EventBus) {
-    // Error conversion takes ownership; use only a safe category for background errors.
-    if result.is_err() {
-        events.emit(
-            context,
-            EventData::Warning(ApiError::new(ErrorCode::Readonly)),
-        );
+// A background reconciliation may lose connectivity between the readiness
+// check and a remote call. Keep the transient state in Runtime and report
+// genuine failures using their original safe error codes. Explicit requests
+// still return and publish their errors independently of this path.
+fn report_background_error(
+    result: Result<(), SyncError>,
+    mode: RuntimeMode,
+    context: &Context,
+    events: &EventBus,
+) {
+    let Err(error) = result else { return };
+    let error = ApiError::from(error);
+    let expected_transition = match mode {
+        RuntimeMode::AuthRequired => matches!(
+            error.code,
+            ErrorCode::AuthRequired | ErrorCode::Closed | ErrorCode::Readonly
+        ),
+        RuntimeMode::Reconnecting | RuntimeMode::Syncing => matches!(
+            error.code,
+            ErrorCode::Network
+                | ErrorCode::Timeout
+                | ErrorCode::RateLimited
+                | ErrorCode::Backpressure
+                | ErrorCode::Readonly
+        ),
+        _ => false,
+    };
+    if expected_transition || error.code == ErrorCode::Cancelled {
+        tracing::debug!(code = ?error.code, ?mode, "background vault synchronization deferred");
+    } else {
+        events.emit(context, EventData::Warning(error));
     }
+}
+
+async fn background_sync<T: Telegram>(
+    engine: &mut SyncEngine<T>,
+    cancel: &CancellationToken,
+    context: &Context,
+    events: &EventBus,
+    status: &watch::Sender<Status>,
+    connection_gate: &ConnectionGate,
+    initial_sync_pending: &mut bool,
+) {
+    if cancel.is_cancelled() || connection_gate().is_some() {
+        return;
+    }
+    let mut syncing = status.borrow().clone();
+    syncing.mode = RuntimeMode::Syncing;
+    if let Some(vault) = &mut syncing.vault {
+        vault.mode = RuntimeMode::Syncing;
+    }
+    status.send_replace(syncing.clone());
+    events.emit(context, EventData::Runtime(syncing));
+    events.emit(context, EventData::Sync { running: true });
+    let result = if *initial_sync_pending {
+        engine.sync(cancel).await
+    } else {
+        engine.catch_up(cancel).await
+    };
+    let synchronized = result.is_ok();
+    report_background_error(result, engine.mode(), context, events);
+    if synchronized {
+        *initial_sync_pending = false;
+        // The transport can drop between reconciliation and the outbox drain.
+        if connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady {
+            let result = engine.flush_local_favorites(cancel).await;
+            report_background_error(result, engine.mode(), context, events);
+        }
+    }
+    events.emit(context, EventData::Sync { running: false });
 }
 async fn refresh<T: Telegram>(
     engine: &mut SyncEngine<T>,
@@ -1880,9 +1981,15 @@ async fn refresh<T: Telegram>(
     events: &EventBus,
     status: &watch::Sender<Status>,
     observed: &mut ProjectionObservation,
+    connection_gate: &ConnectionGate,
 ) {
     match engine.status().await {
-        Ok(vault) => {
+        Ok(mut vault) => {
+            if let Some(mode) = connection_gate() {
+                // A stale online projection is not evidence that the transport
+                // is ready. Keep its local contents but publish current connectivity.
+                vault.mode = mode;
+            }
             let cursor_changed = observed.cursor != vault.cursor;
             if cursor_changed {
                 observed.cursor = vault.cursor.clone();
@@ -2902,6 +3009,240 @@ mod playback_lane_tests {
     use vault_protocol::{Record, VaultInit, encode_text};
     use vault_testkit::FakeServer;
 
+    async fn startup_fixture() -> (FakeServer, SyncEngine<vault_testkit::FakeTelegram>, Uuid) {
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let server = FakeServer::new(binding.chat_id, binding.owner_id);
+        let transport = server.client().unwrap();
+        let cancel = CancellationToken::new();
+        transport
+            .send_text(
+                binding.chat_id,
+                encode_text(&Record::Init(VaultInit {
+                    vault_id: binding.vault_id,
+                    owner_telegram_user_id: binding.owner_id,
+                    created_by: "kiyora".into(),
+                    created_at_utc: "2026-10-21T00:00:00Z".into(),
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let mut setup = SyncEngine::new(
+            transport,
+            Database::memory(binding).unwrap(),
+            "setup".into(),
+        );
+        setup.initialize(&cancel).await.unwrap();
+        let remote = server
+            .add_incoming_document("saved.wav".into(), "audio/wav".into(), vec![1; 4096])
+            .unwrap();
+        let track_id = Uuid::new_v4();
+        setup
+            .execute(
+                Uuid::new_v4(),
+                track_id,
+                Action::TrackRegister {
+                    metadata: Metadata {
+                        title: "Saved locally".into(),
+                        ..Default::default()
+                    },
+                    source: Source {
+                        source_id: Uuid::new_v4(),
+                        chat_id: binding.chat_id,
+                        message_id: remote.id,
+                        sha256: None,
+                        size_bytes: Some(4096),
+                    },
+                },
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let engine =
+            SyncEngine::with_projection(server.client().unwrap(), setup.reader(), "restart".into());
+        (server, engine, track_id)
+    }
+
+    fn startup_context() -> Context {
+        Context {
+            profile_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            vault_id: None,
+        }
+    }
+
+    async fn wait_for_mode(service: &VaultService, mode: RuntimeMode) {
+        let mut receiver = service.status_changes();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let current = receiver.borrow_and_update();
+                if current.mode == mode && current.vault.is_some() {
+                    break;
+                }
+                drop(current);
+                receiver.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn drain_events(receiver: &mut broadcast::Receiver<BackendEvent>) -> Vec<EventData> {
+        let mut collected = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => collected.push(event.data),
+                Err(broadcast::error::TryRecvError::Empty) => return collected,
+                Err(error) => panic!("unexpected event stream error: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_waits_for_connection_without_blocking_local_library() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (server, engine, track_id) = startup_fixture().await;
+        let initial_history_calls = server.history_calls().unwrap();
+        let connected = Arc::new(AtomicBool::new(false));
+        let gate: ConnectionGate = {
+            let connected = connected.clone();
+            Arc::new(move || {
+                (!connected.load(Ordering::SeqCst)).then_some(RuntimeMode::Reconnecting)
+            })
+        };
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        let service = VaultService::start_inner(engine, startup_context(), bus, None, gate);
+        wait_for_mode(&service, RuntimeMode::Reconnecting).await;
+        assert_eq!(
+            service.reader().library(None, 0, 1).await.unwrap()[0].track_id,
+            track_id
+        );
+        assert_eq!(server.history_calls().unwrap(), initial_history_calls);
+        // A locally queued favorite and an auth-ready update are not proof that
+        // the TDLib connection is ready. Neither should start a remote request.
+        let op_id = Uuid::new_v4();
+        service
+            .request(
+                VaultRequest::Mutate(Box::new(Mutation {
+                    op_id,
+                    entity_id: track_id,
+                    action: Action::FavoriteSet {
+                        set_name: "liked".into(),
+                        value: true,
+                    },
+                })),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        server.emit_update(Update::Connected).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.history_calls().unwrap(), initial_history_calls);
+        assert!(!drain_events(&mut events).iter().any(|event| matches!(
+            event,
+            EventData::Warning(_) | EventData::Sync { running: true }
+        )));
+        connected.store(true, Ordering::SeqCst);
+        server.emit_update(Update::Connected).unwrap();
+        wait_for_mode(&service, RuntimeMode::OnlineReady).await;
+        assert!(server.history_calls().unwrap() > initial_history_calls);
+        assert_eq!(
+            service
+                .reader()
+                .command(op_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            vault_db::CommandStatus::Applied
+        );
+        let received = drain_events(&mut events);
+        assert!(
+            received
+                .iter()
+                .any(|event| matches!(event, EventData::Sync { running: true }))
+        );
+        assert!(
+            received
+                .iter()
+                .any(|event| matches!(event, EventData::Sync { running: false }))
+        );
+        assert!(
+            !received
+                .iter()
+                .any(|event| matches!(event, EventData::Warning(_)))
+        );
+        service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_connection_loss_retries_without_mislabeling_explicit_errors() {
+        let (server, engine, _) = startup_fixture().await;
+        server
+            .set_faults(vault_testkit::Faults {
+                offline: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        let service = VaultService::start(engine, startup_context(), bus);
+        wait_for_mode(&service, RuntimeMode::Reconnecting).await;
+        assert!(
+            !drain_events(&mut events)
+                .iter()
+                .any(|event| matches!(event, EventData::Warning(_)))
+        );
+        let explicit = service
+            .request(
+                VaultRequest::Mutate(Box::new(Mutation {
+                    op_id: Uuid::new_v4(),
+                    entity_id: Uuid::new_v4(),
+                    action: Action::PlaylistCreate {
+                        title: "explicit".into(),
+                    },
+                })),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(explicit.code, ErrorCode::Readonly);
+        assert!(drain_events(&mut events).iter().any(
+            |event| matches!(event, EventData::Warning(error) if error.code == ErrorCode::Readonly)
+        ));
+        // No Connected update: the scheduled backoff must also detect recovery.
+        server.set_faults(vault_testkit::Faults::default()).unwrap();
+        wait_for_mode(&service, RuntimeMode::OnlineReady).await;
+        assert!(
+            !drain_events(&mut events)
+                .iter()
+                .any(|event| matches!(event, EventData::Warning(_)))
+        );
+        service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn real_startup_vault_validation_error_retains_its_code() {
+        let (server, engine, _) = startup_fixture().await;
+        server.set_private(false).unwrap();
+        let bus = EventBus::default();
+        let mut events = bus.subscribe();
+        let service = VaultService::start(engine, startup_context(), bus);
+        wait_for_mode(&service, RuntimeMode::DegradedReadonly).await;
+        let received = drain_events(&mut events);
+        assert!(received.iter().any(|event| matches!(event, EventData::Warning(error) if error.code == ErrorCode::UnsafeVault)));
+        assert!(!received.iter().any(
+            |event| matches!(event, EventData::Warning(error) if error.code == ErrorCode::Readonly)
+        ));
+        service.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn blocked_download_io_yields_to_playback_and_drains_on_shutdown() {
         let binding = Binding {
@@ -2979,6 +3320,7 @@ mod playback_lane_tests {
             context: &context,
             events: &events,
             status: &status,
+            connection_gate: &(Arc::new(|| None) as ConnectionGate),
             observed: &mut observed,
             lifetime: &lifetime,
             cache: None,

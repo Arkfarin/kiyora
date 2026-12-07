@@ -2,7 +2,6 @@
 pub mod audio_controls;
 pub mod auth;
 pub mod content;
-pub mod discord;
 pub mod edits;
 pub mod imports;
 pub mod intelligence_stats;

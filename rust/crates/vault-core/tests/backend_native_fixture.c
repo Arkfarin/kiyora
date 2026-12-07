@@ -26,7 +26,10 @@ void td_send(int id,const char *request) {
     else if(strstr(request,"getAuthorizationState")) {
         snprintf(queue[tail++%512],2048,"{\"@client_id\":1,\"@type\":\"%s\",\"@extra\":\"%s\"}",initialized ? "authorizationStateWaitPhoneNumber" : "authorizationStateWaitTdlibParameters",correlation);
         /* Ready arrives asynchronously, not as the response to connect_native. */
-        if(initialized) auth_update("authorizationStateReady");
+        if(initialized) {
+            auth_update("authorizationStateReady");
+            snprintf(queue[tail++%512],2048,"{\"@client_id\":1,\"@type\":\"updateConnectionState\",\"state\":{\"@type\":\"connectionStateReady\"}}");
+        }
     } else if(strstr(request,"getMe")) {
         /* Ready must activate even if getMe initially hits a transient failure. */
         if (me_calls++ == 0)

@@ -6,7 +6,9 @@ import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/music_data_scope.dart';
 import '../../core/state/sync_capabilities.dart';
-import '../../core/theme/kiyora_theme.dart';
+
+import 'package:kiyora_ui/kiyora_ui.dart';
+
 import '../../core/widgets/artwork.dart';
 import 'track_enrichment.dart';
 
@@ -113,14 +115,6 @@ class TrackDetails extends StatelessWidget {
     }
   }
 
-  Widget _sectionTitle(BuildContext context, String title) => Padding(
-    padding: const EdgeInsets.only(
-      top: KiyoraMetrics.space20,
-      bottom: KiyoraMetrics.space8,
-    ),
-    child: Text(title, style: Theme.of(context).textTheme.titleMedium),
-  );
-
   @override
   Widget build(BuildContext context) {
     final detail = track;
@@ -190,103 +184,104 @@ class TrackDetails extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: KiyoraMetrics.space12),
-        Wrap(
-          spacing: KiyoraMetrics.space8,
-          runSpacing: KiyoraMetrics.space4,
-          children: [
-            if (onFavorite != null && backend.hasLibrary)
-              ValueListenableBuilder<int>(
-                valueListenable: backend.favoriteRevision,
-                builder: (context, _, child) => FutureBuilder<bool>(
-                  future: backend.isFavorite(detail.id),
-                  builder: (context, snapshot) {
-                    final liked = snapshot.data == true;
-                    return ActionChip(
-                      avatar: Icon(
-                        liked ? Icons.favorite : Icons.favorite_border,
-                        size: 18,
-                      ),
-                      label: Text(liked ? 'В избранном' : 'В избранное'),
-                      onPressed:
-                          !snapshot.hasData || !canEditLocalFavorite(backend)
-                          ? null
-                          : () => onFavorite!(!liked),
-                    );
-                  },
+        const SizedBox(height: KiyoraMetrics.space16),
+        AdaptiveActionBar(
+          primary: onFavorite != null && backend.hasLibrary
+              ? ValueListenableBuilder<int>(
+                  valueListenable: backend.favoriteRevision,
+                  builder: (context, _, child) => FutureBuilder<bool>(
+                    future: backend.isFavorite(detail.id),
+                    builder: (context, snapshot) {
+                      final liked = snapshot.data == true;
+                      return ObsidianButton(
+                        icon: liked
+                            ? Icons.favorite_rounded
+                            : Icons.favorite_border_rounded,
+                        label: liked ? 'В избранном' : 'В избранное',
+                        variant: liked
+                            ? ObsidianButtonVariant.secondary
+                            : ObsidianButtonVariant.primary,
+                        onPressed:
+                            !snapshot.hasData || !canEditLocalFavorite(backend)
+                            ? null
+                            : () => onFavorite!(!liked),
+                      );
+                    },
+                  ),
+                )
+              : ObsidianButton(
+                  label: 'Копировать',
+                  icon: Icons.copy_outlined,
+                  onPressed: () => _copy(context),
                 ),
+          secondary: [
+            if (onOffline != null)
+              ObsidianButton(
+                label: 'Скачать',
+                icon: Icons.download_outlined,
+                onPressed: onOffline,
               ),
+          ],
+          overflow: [
             if (navigation != null && metadata.artist.isNotEmpty)
-              ActionChip(
-                avatar: const Icon(Icons.person_outline, size: 18),
-                label: const Text('Исполнитель'),
+              ObsidianMenuAction(
+                label: 'Исполнитель',
+                icon: Icons.person_outline,
                 onPressed: () => _navigate(context, Destination.artist),
               ),
             if (navigation != null && metadata.album.isNotEmpty)
-              ActionChip(
-                avatar: const Icon(Icons.album_outlined, size: 18),
-                label: const Text('Альбом'),
+              ObsidianMenuAction(
+                label: 'Альбом',
+                icon: Icons.album_outlined,
                 onPressed: () => _navigate(context, Destination.album),
               ),
-            if (onOffline != null)
-              ActionChip(
-                avatar: const Icon(Icons.download_outlined, size: 18),
-                label: const Text('Скачать'),
-                onPressed: onOffline,
-              ),
             if (onEdit != null)
-              ActionChip(
-                avatar: const Icon(Icons.edit_outlined, size: 18),
-                label: const Text('Редактировать'),
+              ObsidianMenuAction(
+                label: 'Редактировать',
+                icon: Icons.edit_outlined,
                 onPressed: onEdit,
               ),
             if (onLyrics != null)
-              ActionChip(
-                avatar: const Icon(Icons.lyrics_outlined, size: 18),
-                label: const Text('Текст песни'),
+              ObsidianMenuAction(
+                label: 'Текст песни',
+                icon: Icons.lyrics_outlined,
                 onPressed: onLyrics,
               ),
-            ActionChip(
-              avatar: const Icon(Icons.copy_outlined, size: 18),
-              label: const Text('Копировать'),
-              onPressed: () => _copy(context),
-            ),
+            if (onFavorite != null && backend.hasLibrary)
+              ObsidianMenuAction(
+                label: 'Копировать',
+                icon: Icons.copy_outlined,
+                onPressed: () => _copy(context),
+              ),
           ],
         ),
-        _sectionTitle(context, 'Композиция'),
-        for (final (name, value) in fields)
-          if (!technical.contains(name)) _field(context, name, value),
+        const SizedBox(height: KiyoraMetrics.space24),
+        if (fields.any((f) => !technical.contains(f.$1)))
+          InfoGroup(
+            title: 'Композиция',
+            children: [
+              for (final (name, value) in fields)
+                if (!technical.contains(name))
+                  InfoRow(label: name, value: value),
+            ],
+          ),
         if (fields.any((f) => technical.contains(f.$1))) ...[
-          _sectionTitle(context, 'Аудиофайл'),
-          for (final (name, value) in fields)
-            if (technical.contains(name)) _field(context, name, value),
+          const SizedBox(height: KiyoraMetrics.space20),
+          InfoGroup(
+            title: 'Аудиофайл',
+            children: [
+              for (final (name, value) in fields)
+                if (technical.contains(name))
+                  InfoRow(label: name, value: value),
+            ],
+          ),
         ],
+        const SizedBox(height: KiyoraMetrics.space20),
         TrackEnrichment(backend: backend, track: detail),
         const SizedBox(height: KiyoraMetrics.space24),
       ],
     );
   }
-
-  Widget _field(BuildContext context, String label, String value) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: KiyoraMetrics.space8),
-    child: Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        SizedBox(
-          width: 136,
-          child: Text(
-            label,
-            style: Theme.of(context).textTheme.bodySmall
-                ?.copyWith(color: KiyoraColors.of(context).secondary),
-          ),
-        ),
-        const SizedBox(width: KiyoraMetrics.space8),
-        Expanded(
-          child: Text(value, style: Theme.of(context).textTheme.bodyMedium),
-        ),
-      ],
-    ),
-  );
 }
 
 Future<void> showTrackDetailsSheet(

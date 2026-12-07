@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
-import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api.dart' as api;
@@ -23,7 +23,7 @@ class QueueView extends StatefulWidget {
 }
 
 class _QueueViewState extends State<QueueView> {
-  static const double _itemExtent = KiyoraMetrics.playlistRowHeight;
+  double _itemExtent = KiyoraMetrics.playlistRowHeight;
   final ScrollController _scroll = ScrollController();
   late final PagedQuery<(int, String, content.TrackDetail?)> _page;
   api.Queue? _revision;
@@ -342,6 +342,22 @@ class _QueueViewState extends State<QueueView> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([_page, widget.backend]),
     builder: (context, _) {
+      // Keep the virtual list's fixed extent and spacer math consistent while
+      // reserving enough height for the kit's two scaled text lines.
+      final scale = MediaQuery.textScalerOf(context);
+      final text = Theme.of(context).textTheme;
+      final title = text.titleMedium;
+      final subtitle = text.bodySmall;
+      final textHeight =
+          scale.scale(title?.fontSize ?? KiyoraTypography.titleMedium) *
+              (title?.height ?? KiyoraTypography.bodyLineHeight) +
+          scale.scale(subtitle?.fontSize ?? KiyoraTypography.bodySmall) *
+              (subtitle?.height ?? KiyoraTypography.bodyLineHeight) +
+          KiyoraMetrics.space16;
+      _itemExtent = textHeight.clamp(
+        KiyoraMetrics.playlistRowHeight,
+        double.infinity,
+      );
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _prefetchOnScroll();
       });
@@ -360,47 +376,25 @@ class _QueueViewState extends State<QueueView> {
               horizontal: KiyoraMetrics.space16,
               vertical: KiyoraMetrics.space8,
             ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Semantics(
-                    header: true,
-                    child: Text(
-                      'Очередь',
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                  ),
-                ),
-                if (revision != null)
-                  Flexible(
-                    child: Text(
-                      'Всего: ${revision.total}',
-                      textAlign: TextAlign.end,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-              ],
+            child: AdaptiveToolbar(
+              title: 'Очередь',
+              subtitle: revision == null ? null : 'Всего: ${revision.total}',
             ),
           ),
           if (_page.loading) const LinearProgressIndicator(),
           if (_page.error != null)
-            TextButton(
+            ObsidianButton(
               onPressed: _retry,
-              child: const Text('Не удалось загрузить очередь. Повторить'),
+              label: 'Не удалось загрузить очередь. Повторить',
             ),
           if (revision?.total == BigInt.zero &&
               items.isEmpty &&
               !_page.loading &&
               _page.error == null)
             const Expanded(
-              child: Center(
-                child: Padding(
-                  padding: EdgeInsets.all(KiyoraMetrics.space16),
-                  child: Text(
-                    'Добавьте музыку в очередь',
-                    textAlign: TextAlign.center,
-                  ),
-                ),
+              child: KiyoraEmptyState(
+                title: 'Добавьте музыку в очередь',
+                message: 'Очередь пока пуста.',
               ),
             )
           else
@@ -454,7 +448,7 @@ class _QueueViewState extends State<QueueView> {
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          IconButton(
+                          KiyoraIconButton(
                             tooltip: _favoriteStates[id] == true
                                 ? 'Убрать из избранного'
                                 : 'Добавить в избранное',
@@ -464,20 +458,10 @@ class _QueueViewState extends State<QueueView> {
                                     !_favoritePending.containsKey(id)
                                 ? () => _toggleFavorite(id)
                                 : null,
-                            constraints: const BoxConstraints(
-                              minWidth: KiyoraMetrics.interactiveTarget,
-                              minHeight: KiyoraMetrics.interactiveTarget,
-                            ),
-                            padding: EdgeInsets.zero,
-                            icon: Icon(
-                              _favoriteStates[id] == true
-                                  ? Icons.favorite
-                                  : Icons.favorite_border,
-                              size: KiyoraMetrics.iconNormal,
-                              color: _favoriteStates[id] == true
-                                  ? Theme.of(context).colorScheme.primary
-                                  : null,
-                            ),
+                            selected: _favoriteStates[id] == true,
+                            icon: _favoriteStates[id] == true
+                                ? Icons.favorite
+                                : Icons.favorite_border,
                           ),
                           PopupMenuButton<String>(
                             enabled: editable || track != null,
@@ -582,47 +566,44 @@ class _QueueRow extends StatelessWidget {
   final VoidCallback onJump;
   final Widget trailing;
   @override
-  Widget build(BuildContext context) => ListTile(
-    contentPadding: const EdgeInsets.symmetric(
-      horizontal: KiyoraMetrics.space8,
-    ),
-    horizontalTitleGap: KiyoraMetrics.space8,
-    minLeadingWidth: KiyoraMetrics.artworkSmall,
+  Widget build(BuildContext context) => KiyoraTrackRow(
+    title: track?.metadata.title ?? 'Композиция недоступна',
+    artist: status == null
+        ? (track?.metadata.artist ?? '')
+        : '$status${track?.metadata.artist.isNotEmpty == true ? ' · ${track!.metadata.artist}' : ''}',
+    titleLines: 1,
+    artistLines: 1,
     selected: selected,
-    selectedTileColor: KiyoraColors.of(context).raised,
-    selectedColor: Theme.of(context).colorScheme.onSurface,
-    leading: MusicArtwork(
-      sessionId: backend.sessionId,
-      trackId: track?.id,
-      digest: track?.metadata.artworkDigest,
-      size: KiyoraMetrics.artworkSmall,
-    ),
-    title: Row(
+    artwork: Stack(
+      fit: StackFit.expand,
       children: [
-        if (selected) ...[
-          SelectedBuilder(
-            listenable: backend.playback,
-            select: () => playbackWantsAudio(backend.playback.value),
-            builder: (context, active) =>
-                KiyoraEqualizerIndicator(active: active),
-          ),
-          const SizedBox(width: KiyoraMetrics.space8),
-        ],
-        Expanded(
-          child: Text(
-            track?.metadata.title ?? 'Композиция недоступна',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-          ),
+        MusicArtwork(
+          sessionId: backend.sessionId,
+          trackId: track?.id,
+          digest: track?.metadata.artworkDigest,
+          size: KiyoraMetrics.artworkRow,
         ),
+        if (selected)
+          Positioned(
+            right: 0,
+            bottom: 0,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: KiyoraColors.of(context).panel,
+                borderRadius: BorderRadius.circular(KiyoraMetrics.smallRadius),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(KiyoraMetrics.space4),
+                child: SelectedBuilder(
+                  listenable: backend.playback,
+                  select: () => playbackWantsAudio(backend.playback.value),
+                  builder: (context, active) =>
+                      KiyoraEqualizerIndicator(active: active),
+                ),
+              ),
+            ),
+          ),
       ],
-    ),
-    subtitle: Text(
-      status == null
-          ? (track?.metadata.artist ?? '')
-          : '$status${track?.metadata.artist.isNotEmpty == true ? ' · ${track!.metadata.artist}' : ''}',
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
     ),
     trailing: trailing,
     onTap: onJump,

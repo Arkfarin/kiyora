@@ -13,6 +13,7 @@ import 'package:kiyora/core/state/ui_preferences.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
 import 'package:kiyora/core/widgets/kiyora_controls.dart';
 import 'package:kiyora/features/library/library_view.dart';
+import 'package:kiyora/features/library/track_details.dart';
 import 'package:kiyora/features/queue/queue_view.dart';
 
 import 'backend_controller_test.dart' show TestApi;
@@ -186,6 +187,23 @@ void main() {
         LibraryFilter.artists,
       );
       expect(writes, 0);
+      // Context tabs switch directly and keep the active panel in the
+      // existing per-profile desktop layout, even when clicked twice.
+      final playingTab = find.byKey(const ValueKey('desktop-context-playing'));
+      final queueTab = find.byKey(const ValueKey('desktop-context-queue'));
+      await tester.tap(playingTab);
+      await tester.pumpAndSettle();
+      expect(saved.panel, 'playing');
+      expect(find.byType(TrackDetails), findsOneWidget);
+      final tabWrites = writes;
+      await tester.tap(playingTab);
+      await tester.pumpAndSettle();
+      expect(writes, tabWrites);
+      expect(find.byType(TrackDetails), findsOneWidget);
+      await tester.tap(queueTab);
+      await tester.pumpAndSettle();
+      expect(saved.panel, 'queue');
+      expect(find.byType(QueueView), findsOneWidget);
       await tester.drag(leftHandle(), const Offset(35, 0));
       await tester.pumpAndSettle();
       await tester.drag(rightHandle(), const Offset(40, 0));

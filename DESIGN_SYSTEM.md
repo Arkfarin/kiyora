@@ -1,113 +1,93 @@
-# KIYORA — OLED Blue design system
+# KIYORA — Obsidian Blue
 
-The reference is Spotify's information architecture and density on each
-platform, with KIYORA branding and an independent Telegram media backend.
-The mood is **compact, neutral, legible and focused on artwork**. Blue
-communicates a selected state or a primary music action. It is not used as a
-general background tint. UI surfaces must not tint original album artwork.
+Visual reference: Namida's public screenshots and interactions. KIYORA has
+its own independent design. Never copy Namida code or proprietary resources.
+Do not use Spotify as the design reference. See
+[Obsidian audit and acceptance gates](docs/obsidian/AUDIT.md).
 
-## Token source
+## Source of truth
 
-`flutter/lib/core/theme/kiyora_theme.dart` is the source of truth.
-Read `Theme.of(context).extension<KiyoraColors>()!` for semantic colours and
-`KiyoraMetrics` for geometry, spacing and motion. Do not add literal colours,
-ad-hoc delays or arbitrary padding in screen widgets if a token already exists.
+`flutter/packages/kiyora_ui/lib/kiyora_ui.dart` is the public interface.
+The package is presentation only. It must not import the host application,
+backend, Rust bridge, Telegram, SQLite, network or global media controllers.
+Data and callbacks enter via public properties. Existing app imports under
+`core/theme` and `core/widgets/kiyora_controls.dart` re-export the same
+implementations during migration; never fork them.
 
-Typography is `KiyoraTypography`: 32/28/24 dp for three headline levels,
-22 dp title large, 16 dp title medium/body large, 14 dp body medium, 12 dp
-body small/label medium. Heading line height is 1.2; body line height is 1.4.
-Read these through `Theme.of(context).textTheme` so accessibility text
-scaling continues to work, rather than freezing font sizes inside layout code.
+Use `KiyoraColors.of(context)`, `Theme.of(context).colorScheme`,
+`Theme.of(context).textTheme`, `KiyoraMetrics`, `ObsidianDensity` and
+`KiyoraMotion`. New feature code uses the public kit export.
 
-| Role | Dark value | Use |
-| --- | --- | --- |
-| canvas | `#000000` | Window, Android system bars, background |
-| panel | `#121212` | Left/right navigation panels, dialogs, bottom sheets |
-| raised | `#181818` | Raised input and group surfaces |
-| card | `#242424` | Home tiles and media groups |
-| hover | `#2A2A2A` | Hovered rows and card interactions |
-| pressed | `#333333` | Press/selected neutral states |
-| border | `#292929` | Hairlines, focus-neutral dividers |
-| accent | `#3B82F6` | Play, liked, active toggles and progress |
-| accentHover | `#60A5FA` | Accent hover |
-| accentPressed | `#2563EB` | Accent press |
-| onSurface | `#F5F5F5` | Primary text |
-| secondary | `#B3B3B3` | Secondary text, icons |
-| muted | `#808080` | Supplemental information |
-| danger | `#F87171` | Failure and destructive warnings |
-| success | `#34D399` | Genuine success status only, never as brand colour |
-| warning | `#FBBF24` | Actionable warnings |
+| Role | Dark | Light |
+|---|---|---|
+| canvas | #000000 | #F5F5F7 |
+| background | #0D0D10 | #F0F0F3 |
+| surface / panel | #15151A | #FFFFFF |
+| elevated / raised | #1B1C22 | #EBEBEF |
+| card | #22232A | #E4E5EA |
+| hover | #2B2D35 | #DADCE3 |
+| pressed | #353741 | #D0D2DA |
+| border | #30323B | #C4C6CF |
+| primary | #3B82F6 | #1D4ED8 |
+| primary soft | #82AFFF | use light primary |
+| on surface | #F5F5F7 | #171820 |
+| secondary | #B3B3BB | #535561 |
+| muted | #93939E | #555763 |
 
-Light mode is supported by the existing paired `KiyoraColors.light` mapping;
-system theme follows the OS selection. Preserve contrast and natural album
-artwork in both modes. Dynamic palettes from artwork belong only to the
-full-screen player content; they must never alter global accent actions.
+Dark blue primary controls use dark foreground for contrast. Muted text
+is deliberately brighter than the initial #80808A proposal. Never use
+artwork or wallpaper-derived global colors. Artwork retains its real colors.
+Status colors use theme roles, not arbitrary accent colors.
 
-## Geometry, size and interaction
+## Geometry and type
 
-Spacing steps: **4, 8, 12, 16, 20, 24, 32, 40, 48 dp**. A row usually
-contains 12 dp between 48 dp artwork and the text block. Scroll sections use
-16 dp page edges on Android and 24 dp for Linux content; related items use
-8–12 dp. Control corner radius is 8 dp, panels 8 dp, overlays 12 dp.
+Spacing: 4/8/12/16/20/24/32/40/48dp. Small radii 8, controls 12,
+cards 16, dialogs 24, sheets 28. Separate density tokens for Android/Linux.
+Interactive touch targets 48dp, text may increase height. Use constraints
+rather than fixed heights on text rows and controls. Grid and action layout
+respond to allocated width and text scale, not operating system alone.
 
-| Token | dp | Behavior |
-| --- | ---: | --- |
-| trackRowHeight | 56 | Single compact track row |
-| playlistRowHeight | 64 | Playlist and library row |
-| artworkRow | 48 | Track and media list cover |
-| artworkGridMobile | 128 | Compact card grid |
-| artworkGridDesktop | 160 | Desktop card grid |
-| iconSmall / iconNormal / iconLarge | 16 / 20 / 24 | Semantic icon scale |
-| interactiveTarget | 48 | Preferred minimum tap target |
-| compactControlHeight | 36 | Visual chip height, with padding around it |
-| inputHeight | 48 | Search field |
-| desktopTopBarHeight | 64 | Navigation and global search |
-| desktopPlayerHeight | 80 | Persistent transport |
-| mobileMiniPlayerHeight | 64 | Mobile miniplayer |
-| sidebarCompactWidth | 72 | Collapsed library |
-| sidebarDefaultWidth | 280 | Initial library width |
-| contextDefaultWidth | 320 | Initial right context |
-| compactDesktopBreakpoint | 1040 | Force compact left navigation temporarily |
-| contextPanelBreakpoint | 1184 | Allow docked right context |
+Noto Sans (regular, medium, bold) bundled under SIL OFL with its copyright and
+license in the package. Consistent Cyrillic; do not disable text scaling.
+Use rounded/outline Material icons consistently; selected states include a
+visual shape or state marker as well as color. Icons must have accessible names.
 
-`press` is 90 ms; `fast` is 120 ms; normal transitions are 200 ms and use
-`Curves.easeOutCubic`. Rapid repeated input must not queue animations or
-rebuild the whole page. Respect reduced motion where animations are added.
+## Components
 
-## Component contracts
+- `ObsidianPressable`: shared hover, pressed, focus and selected feedback.
+- `ObsidianButton`: primary, secondary, subtle, destructive, disabled/loading.
+  Existing `KiyoraPrimaryButton` and `KiyoraSecondaryButton` adapt to it.
+- `ObsidianField`, `ObsidianSelect`, `ObsidianSwitch`, `ObsidianSlider`:
+  framework input semantics with kit styling.
+- `ActionGroup`, `SegmentedActionGroup`, `AdaptiveActionBar`,
+  `AdaptiveToolbar`: equal actions, predictable stacking, rare actions in
+  overflow, no Wrap for critical actions.
+- `SettingsGroup`, `SettingsTile`, `SettingsSelectTile`,
+  `SettingsSwitchTile`: consistent icon, title, description and value.
+- `MediaSection`, `ResponsiveGrid`, `KiyoraTrackRow`,
+  `KiyoraPlaylistRow`, `KiyoraMediaCard`, `InfoGroup`, `InfoRow`.
+- `ObsidianArtwork`, `ObsidianMiniPlayer`, `ObsidianSeekBar`,
+  `ObsidianTransport`, `ObsidianPlayerSurface`, `ObsidianStat`.
+  Actual playback remains in the host. Never invent a waveform.
+- `KiyoraEmptyState`, `KiyoraSkeleton`, `KiyoraSidebar`,
+  `KiyoraResizeHandle`. Keep existing revision-aware `MusicArtwork` in host.
 
-The `core/widgets/kiyora_controls.dart` module provides reusable
-`KiyoraIconButton`, `KiyoraPrimaryButton`, `KiyoraSecondaryButton`,
-`KiyoraFilterChip`, `KiyoraSearchField`, `KiyoraSectionHeader`,
-`KiyoraTrackRow`, `KiyoraPlaylistRow`, `KiyoraMediaCard`,
-`KiyoraEmptyState`, `KiyoraSkeleton`, `KiyoraSidebar` and
-`KiyoraResizeHandle`. Existing `MusicArtwork` is the established reusable
-artwork component: it has revision-aware requests and decoded-image caching;
-do not clone it under a new name. Similarly, reuse `PlayerBar`,
-`FullscreenPlayer`, existing track action menus, dialog flows and sheets
-until a meaningful reusable behavior justifies an adapter.
+## Motion and platform behavior
 
-Maintain actions, enabled/disabled states, keyboard focus, accessible names,
-target sizes and profile-epoch guards. A skeleton represents an actual
-in-flight load. Avoid generic toast feedback when an action is immediately
-visible in the control. Neutral controls use neutral foregrounds; interactive
-blue is reserved for selected and primary actions.
+Use `KiyoraMotion` role durations and curves. Reduced motion takes precedence.
+No continuous hidden animations; no heavy I/O or work in paint/build.
+Android uses compact navigation and a floating mini player. Linux uses
+independent panels, context tabs and keyboard/focus support. Panel preferences
+and window geometry remain owned by the existing preference store.
 
-## Cross-platform review
+## Agent workflow
 
-Android has three core tabs, a mini-player, one-row scrollable filters and
-context sheets. Linux has a global navigation/search bar, independent library
-and context panels, and a full-width player. A temporary width constraint
-must never overwrite the user's preferred panel width or openness.
-
-Inspect the real screenshot and compare it with the recorded reference before
-calling any screen finished. Required matrix, known gaps, reference sources,
-and evidence are tracked in `docs/ui-parity/REFERENCE_MATRIX.md`. Run
-`flutter analyze`, `flutter test`, the opt-in visual fixture, and native builds.
-Golden baseline changes require an inspected before/after diff.
-
-## Skills and process
-
-See `.agents/README.md`. The project copies of Flutter agent skills and
-`skills-lock.json` pin provenance and guidelines for future changes. They
-are guidance; the Spotify reference and this design system own UI decisions.
+Read project skills in `.agents/skills/` and inspect current components.
+If a primitive is missing, extend the kit and demonstrate it in the gallery
+before using it in a feature. New feature code must not introduce raw colors,
+arbitrary geometry or duplicate stock button implementations. Existing debt
+is recorded by the architecture gate, not a license to add more.
+Use tests for behavior, deterministic goldens and real screenshots for UI.
+Do not call a host-rendered widget fixture a native device capture. Inspect
+before/after and fix visible defects before approval. A separate reviewer
+must assess the reference screens before mass migration. See audit gates.

@@ -89,6 +89,17 @@ Future<List<Track>> recentlyPlayed({
   limit: limit,
 );
 
+/// Optional, bounded, local-only amplitude envelope. No remote downloads.
+Future<Float32List?> cachedWaveform({
+  required String sessionId,
+  required String trackId,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiContentCachedWaveform(
+  sessionId: sessionId,
+  trackId: trackId,
+  operation: operation,
+);
+
 Future<ArtworkPath?> artworkPath({
   required String sessionId,
   required String trackId,

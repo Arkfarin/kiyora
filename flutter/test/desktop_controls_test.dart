@@ -523,7 +523,17 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      // The directory and search now participate in keyboard traversal.
+      // Tab into the selected profile instead of assuming the first tab stop.
+      bool profileFocused() =>
+          FocusManager.instance.primaryFocus?.context
+              ?.findAncestorWidgetOfExactType<RadioListTile<String>>() !=
+          null;
+      for (var i = 0; i < 25 && !profileFocused(); i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+      expect(profileFocused(), isTrue);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
       expect(backend.selectedProfiles, ['second']);

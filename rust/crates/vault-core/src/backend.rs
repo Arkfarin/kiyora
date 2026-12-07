@@ -16,12 +16,6 @@ use zeroize::Zeroizing;
 mod artwork;
 mod audio_controls;
 pub use audio_controls::EqualizerStatus;
-#[cfg(target_os = "linux")]
-mod discord;
-mod discord_config;
-pub use discord_config::{
-    DiscordConnectionState, DiscordPresenceConfig, DiscordPresencePreview, DiscordPresenceStatus,
-};
 mod intelligence_stats;
 mod lyrics;
 pub use intelligence_stats::SmartPlaylistResult;
@@ -29,6 +23,7 @@ mod queue;
 mod runtime;
 mod storage;
 mod thumbnail_disk;
+mod waveform;
 pub use artwork::{ArtworkData, ArtworkFile};
 pub use queue::{QueueAction, QueueInfo, QueuePage, RepeatMode};
 pub use runtime::{CreationInfo, SessionInfo};
@@ -159,9 +154,8 @@ struct Session {
     repair_required: bool,
     transport_closing: bool,
     cache: vault_media::CacheManager,
+    waveform_cache: Arc<std::sync::Mutex<waveform::WaveformCache>>,
     playback: Option<vault_media::PlaybackEngine>,
-    #[cfg(target_os = "linux")]
-    discord_presence: Option<discord::DiscordPresence>,
     listening_writer: Option<tokio::task::JoinHandle<()>>,
     playback_volume: f32,
     equalizer_config: vault_media::EqualizerConfig,
@@ -176,8 +170,6 @@ struct PendingPlayback {
 struct ClosingPlayback {
     engine: Option<vault_media::PlaybackEngine>,
     writer: Option<tokio::task::JoinHandle<()>>,
-    #[cfg(target_os = "linux")]
-    discord_presence: Option<discord::DiscordPresence>,
 }
 impl ClosingPlayback {
     async fn close(self) -> Result<(), ApiError> {
@@ -194,25 +186,15 @@ impl ClosingPlayback {
         } else {
             Ok(())
         };
-        #[cfg(target_os = "linux")]
-        if let Some(presence) = self.discord_presence {
-            presence.close().await;
-        }
         playback_result.and(writer_result)
     }
 }
 impl Session {
     fn take_playback(&mut self) -> ClosingPlayback {
         self.settle_staged_successor(true);
-        #[cfg(target_os = "linux")]
-        if let Some(presence) = &self.discord_presence {
-            presence.stop();
-        }
         ClosingPlayback {
             engine: self.playback.take(),
             writer: self.listening_writer.take(),
-            #[cfg(target_os = "linux")]
-            discord_presence: self.discord_presence.take(),
         }
     }
     async fn close_playback(&mut self) -> Result<(), ApiError> {
@@ -267,6 +249,7 @@ pub struct Backend {
     // Separate from session: closing jobs must let their stale calls acquire
     // session and fail, while another switch/shutdown waits for the full close.
     session_transition: Arc<Mutex<()>>,
+    waveform_worker: Arc<tokio::sync::Semaphore>,
 }
 impl Backend {
     pub fn new(store: ProfileStore, native_path: impl Into<PathBuf>) -> Self {
@@ -289,6 +272,7 @@ impl Backend {
             events: EventBus::default(),
             session: Arc::new(Mutex::new(None)),
             session_transition: Arc::new(Mutex::new(())),
+            waveform_worker: Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
     pub fn default_backend() -> Result<Self, ApiError> {
@@ -487,9 +471,8 @@ impl Backend {
             repair_required,
             transport_closing: false,
             cache,
+            waveform_cache: Arc::new(std::sync::Mutex::new(waveform::WaveformCache::default())),
             playback: None,
-            #[cfg(target_os = "linux")]
-            discord_presence: None,
             listening_writer: None,
             playback_volume,
             equalizer_config,
@@ -952,15 +935,6 @@ impl Backend {
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
             let mut changes = engine.state_changes();
             let progress_changes = engine.progress_changes();
-            #[cfg(target_os = "linux")]
-            {
-                session.discord_presence = discord::DiscordPresence::start(
-                    self.store.root(),
-                    reader.clone(),
-                    changes.clone(),
-                    progress_changes.clone(),
-                );
-            }
             let mut navigation = engine
                 .take_navigation()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -975,6 +949,7 @@ impl Backend {
             let context = session.context.clone();
             let weak_session = Arc::downgrade(&self.session);
             let session_transition = self.session_transition.clone();
+            let waveform_worker = self.waveform_worker.clone();
             let job_access = self.job_access.clone();
             let import_resolver = self.import_resolver.clone();
             let store = self.store.clone();
@@ -1034,6 +1009,7 @@ impl Backend {
                         events: events.clone(),
                         session,
                         session_transition: session_transition.clone(),
+                        waveform_worker: waveform_worker.clone(),
                         job_access: job_access.clone(),
                         import_resolver: import_resolver.clone(),
                     };
@@ -3135,7 +3111,7 @@ fn start_session_service(s: &mut Session, mut context: Context, events: &EventBu
                 reader,
                 s.config.device_id.clone(),
             );
-            let service = VaultService::start_with_cache(
+            let service = VaultService::start_td_with_cache(
                 engine,
                 context.clone(),
                 events.clone(),

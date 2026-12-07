@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/theme/kiyora_theme.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 enum WrappedPeriodUi {
   week('Неделя'),
@@ -182,24 +182,19 @@ class _KiyoraWrappedViewState extends State<KiyoraWrappedView> {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
+                    SegmentedActionGroup<WrappedPeriodUi>(
+                      options: {
                         for (final period in WrappedPeriodUi.values)
-                          ChoiceChip(
-                            label: Text(period.label),
-                            selected: _period == period,
-                            onSelected: (_) {
-                              if (_period == period) return;
-                              setState(() {
-                                _period = period;
-                                _reload();
-                              });
-                            },
-                            materialTapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                      ],
+                          period: period.label,
+                      },
+                      selected: _period,
+                      onChanged: (period) {
+                        if (_period == period) return;
+                        setState(() {
+                          _period = period;
+                          _reload();
+                        });
+                      },
                     ),
                     const SizedBox(height: 24),
                     if (_loading)
@@ -221,9 +216,9 @@ class _KiyoraWrappedViewState extends State<KiyoraWrappedView> {
                           children: [
                             const Text('Не удалось загрузить статистику.'),
                             const SizedBox(height: 8),
-                            OutlinedButton(
+                            ObsidianButton(
                               onPressed: () => setState(_reload),
-                              child: const Text('Повторить'),
+                              label: 'Повторить',
                             ),
                           ],
                         ),
@@ -276,8 +271,16 @@ class _Report extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = KiyoraColors.of(context);
     final summary = [
-      _Metric(label: 'Прослушивания', value: data.totalPlays),
-      _Metric(label: 'Уникальные треки', value: data.uniqueTracks),
+      _Metric(
+        label: 'Прослушивания',
+        value: data.totalPlays,
+        icon: Icons.headphones,
+      ),
+      _Metric(
+        label: 'Уникальные треки',
+        value: data.uniqueTracks,
+        icon: Icons.library_music_outlined,
+      ),
     ];
     final rankings = [
       _Ranking(
@@ -347,20 +350,11 @@ class _Report extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 16),
-        if (wide)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(child: summary[0]),
-              const SizedBox(width: 12),
-              Expanded(child: summary[1]),
-            ],
-          )
-        else ...[
-          summary[0],
-          const SizedBox(height: 8),
-          summary[1],
-        ],
+        ResponsiveGrid(
+          maxColumns: wide ? 2 : 1,
+          minItemWidth: 240,
+          children: summary,
+        ),
         const SizedBox(height: 16),
         if (data.totalPlays == 0)
           const _Surface(
@@ -391,29 +385,15 @@ class _Report extends StatelessWidget {
 }
 
 class _Metric extends StatelessWidget {
-  const _Metric({required this.label, required this.value});
+  const _Metric({required this.label, required this.value, required this.icon});
   final String label;
   final int value;
+  final IconData icon;
   @override
-  Widget build(BuildContext context) => _Surface(
-    child: Semantics(
-      label: '$label: $value',
-      excludeSemantics: true,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: Theme.of(context).textTheme.titleSmall),
-          const SizedBox(height: 8),
-          Text(
-            '$value',
-            style: Theme.of(context).textTheme.headlineLarge?.copyWith(
-              color: Theme.of(context).colorScheme.primary,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ],
-      ),
-    ),
+  Widget build(BuildContext context) => Semantics(
+    label: '$label: $value',
+    excludeSemantics: true,
+    child: ObsidianStat(label: label, value: '$value', icon: icon),
   );
 }
 

@@ -6,6 +6,24 @@ use vault_security::ProfileStore;
 use vault_sync::RuntimeMode;
 
 #[tokio::test]
+async fn obsolete_device_settings_do_not_prevent_profile_startup() {
+    let temp = tempdir().unwrap();
+    let store = ProfileStore::at(temp.path()).unwrap();
+    let obsolete = store.root().join("discord-presence.json");
+    // A previous version may have left an enabled or malformed config.
+    // Upgrading must neither parse nor destroy the old device-local file.
+    let contents = b"{malformed legacy settings";
+    std::fs::write(&obsolete, contents).unwrap();
+    let backend = Backend::new(store, "missing-tdjson.so");
+    let profile = backend.create_profile("Upgrade".into()).unwrap();
+    let status = backend.switch_profile(profile.profile_id).await.unwrap();
+    assert_eq!(status.mode, RuntimeMode::AuthRequired);
+    assert_eq!(status.context.profile_id, profile.profile_id);
+    backend.shutdown().await.unwrap();
+    assert_eq!(std::fs::read(obsolete).unwrap(), contents);
+}
+
+#[tokio::test]
 async fn injected_secret_failure_prevents_native_open_and_plaintext_persistence() {
     struct Unavailable;
     impl vault_security::SecretStore for Unavailable {

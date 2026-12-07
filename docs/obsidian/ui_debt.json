@@ -1,0 +1,213 @@
+{
+  "flutter/lib/features/home/home_view.dart": {
+    "direct-button: ActionChip(": 2,
+    "direct-button: TextButton(": 1,
+    "direct-button: TextButton(onPressed: retry, child: const Text('Повторить')),": 1,
+    "direct-button: child: IconButton.filled(": 1,
+    "direct-button: child: IconButton.filledTonal(": 1,
+    "literal-spacing: const SizedBox(height: 10),": 2,
+    "literal-spacing: const SizedBox(height: 12),": 3,
+    "literal-spacing: const SizedBox(height: 16),": 1,
+    "literal-spacing: const SizedBox(height: 20),": 2,
+    "literal-spacing: const SizedBox(height: 24),": 1,
+    "literal-spacing: const SizedBox(width: 10),": 1,
+    "literal-spacing: const SliverToBoxAdapter(child: SizedBox(height: 24)),": 1,
+    "literal-spacing: padding: EdgeInsets.symmetric(vertical: 12),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(right: 8),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(top: 12, bottom: 20),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 16),": 1,
+    "literal-spacing: separatorBuilder: (_, _) => const SizedBox(width: 4),": 1
+  },
+  "flutter/lib/features/imports/import_editor.dart": {
+    "direct-button: FilledButton(": 2,
+    "direct-button: TextButton(": 4,
+    "direct-button: TextButton.icon(": 1,
+    "direct-button: trailing: IconButton(": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(vertical: 8),": 1
+  },
+  "flutter/lib/features/imports/import_selection.dart": {
+    "ad-hoc-duration: _saveTimer = Timer(const Duration(milliseconds: 250), () async {": 1
+  },
+  "flutter/lib/features/imports/import_view.dart": {
+    "ad-hoc-duration: _jobsRefreshTimer ??= Timer(const Duration(milliseconds: 200), _refresh);": 1,
+    "direct-button: : IconButton(": 1,
+    "direct-button: FilledButton(": 1,
+    "direct-button: FilledButton.icon(": 1,
+    "direct-button: IconButton(": 2,
+    "direct-button: TextButton(": 5,
+    "direct-button: TextButton.icon(": 1,
+    "direct-button: child: TextButton(": 1,
+    "direct-button: trailing: IconButton(": 1,
+    "literal-spacing: padding: EdgeInsets.symmetric(vertical: 12),": 1
+  },
+  "flutter/lib/features/library/library_view.dart": {
+    "ad-hoc-duration: const Duration(milliseconds: 220),": 1,
+    "direct-button: ? IconButton(": 1,
+    "direct-button: ActionChip(": 4,
+    "direct-button: FilledButton.icon(": 1,
+    "direct-button: IconButton(": 8,
+    "direct-button: TextButton(": 4,
+    "direct-button: TextButton(onPressed: action, child: Text(actionLabel)),": 1,
+    "direct-button: TextButton.icon(": 2,
+    "direct-button: builder: (context) => IconButton(": 1,
+    "literal-radius: borderRadius: BorderRadius.circular(4),": 1,
+    "literal-spacing: const SizedBox(height: 16),": 2,
+    "literal-spacing: const SizedBox(height: 24),": 1,
+    "literal-spacing: const SizedBox(height: 8),": 2,
+    "literal-spacing: const SizedBox(width: 24),": 1,
+    "literal-spacing: const SliverToBoxAdapter(child: SizedBox(height: 24)),": 1,
+    "literal-spacing: const SliverToBoxAdapter(child: SizedBox(height: 32)),": 1,
+    "literal-spacing: if (!widget.mobile || _detail) const SizedBox(height: 16),": 1,
+    "literal-spacing: padding: EdgeInsets.only(top: 16),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(right: 8),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(top: 16),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),": 1
+  },
+  "flutter/lib/features/library/track_actions.dart": {
+    "direct-button: FilledButton(": 4,
+    "direct-button: TextButton(": 5,
+    "direct-button: child: OutlinedButton.icon(": 1,
+    "literal-spacing: const SizedBox(height: 12),": 2,
+    "literal-spacing: const SizedBox(height: 8),": 1,
+    "literal-spacing: const SizedBox(width: 12),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(top: 12),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(top: 16),": 1
+  },
+  "flutter/lib/features/library/track_details.dart": {
+    "direct-button: ActionChip(": 6,
+    "direct-button: return ActionChip(": 1
+  },
+  "flutter/lib/features/library/track_enrichment.dart": {
+    "direct-button: TextButton(": 3
+  },
+  "flutter/lib/features/library/track_offline.dart": {
+    "direct-button: FilledButton.icon(": 3,
+    "direct-button: TextButton(": 2,
+    "direct-button: TextButton.icon(": 1,
+    "literal-spacing: builder: (_) => Dialog(child: SizedBox(width: 440, child: panel())),": 1,
+    "literal-spacing: const SizedBox(height: 12),": 3,
+    "literal-spacing: const SizedBox(height: 16),": 2,
+    "literal-spacing: const SizedBox(height: 8),": 2,
+    "literal-spacing: if (_notice != null) ...[const SizedBox(height: 8), Text(_notice!)],": 1
+  },
+  "flutter/lib/features/lyrics/lyrics_view.dart": {
+    "direct-button: FilledButton(": 2,
+    "direct-button: FilledButton.icon(": 1,
+    "direct-button: IconButton(": 2,
+    "direct-button: OutlinedButton.icon(": 1,
+    "direct-button: TextButton(": 2,
+    "direct-button: child: TextButton(": 1,
+    "literal-spacing: padding: EdgeInsets.symmetric(horizontal: 24),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 16),": 1
+  },
+  "flutter/lib/features/onboarding/initial_library.dart": {
+    "direct-button: FilledButton.icon(": 1
+  },
+  "flutter/lib/features/onboarding/onboarding.dart": {
+    "direct-button: : TextButton(": 1,
+    "direct-button: FilledButton(": 9,
+    "direct-button: OutlinedButton(": 2,
+    "direct-button: OutlinedButton.icon(": 2,
+    "direct-button: TextButton(": 9,
+    "direct-button: TextButton.icon(": 1,
+    "literal-color: color: Colors.white,": 1,
+    "literal-spacing: padding: const EdgeInsets.only(top: 12),": 1
+  },
+  "flutter/lib/features/player/external_track_art.dart": {
+    "literal-radius: borderRadius: BorderRadius.circular(4),": 1
+  },
+  "flutter/lib/features/player/player.dart": {
+    "ad-hoc-duration: : const Duration(milliseconds: 220),": 1,
+    "direct-button: IconButton(": 9,
+    "direct-button: TextButton.icon(": 3,
+    "direct-button: builder: (context, _) => IconButton(": 1,
+    "direct-button: child: IconButton.filled(": 1,
+    "direct-button: return IconButton(": 2,
+    "literal-color: foregroundColor: Colors.white,": 1,
+    "literal-radius: borderRadius: BorderRadius.circular(16),": 1,
+    "literal-radius: borderRadius: BorderRadius.circular(8),": 1,
+    "literal-spacing: SizedBox(width: 45, child: elapsed),": 1,
+    "literal-spacing: SizedBox(width: 45, child: total),": 1,
+    "literal-spacing: const SizedBox(height: 12),": 3,
+    "literal-spacing: const SizedBox(height: 18),": 1,
+    "literal-spacing: const SizedBox(height: 24),": 1,
+    "literal-spacing: const SizedBox(height: 4),": 2,
+    "literal-spacing: const SizedBox(width: 12),": 1,
+    "literal-spacing: const SizedBox(width: 24),": 1,
+    "literal-spacing: padding: const EdgeInsets.only(bottom: 8),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 12),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(horizontal: 8),": 1
+  },
+  "flutter/lib/features/queue/queue_view.dart": {
+    "direct-button: IconButton(": 1,
+    "direct-button: TextButton(": 1
+  },
+  "flutter/lib/features/settings/audio_controls_settings.dart": {
+    "direct-button: FilledButton(": 1,
+    "direct-button: OutlinedButton(": 4,
+    "direct-button: TextButton(": 4,
+    "literal-spacing: const SizedBox(height: 12),": 1,
+    "literal-spacing: const SizedBox(height: 16),": 1,
+    "literal-spacing: const SizedBox(height: 8),": 4
+  },
+  "flutter/lib/features/settings/diagnostics_view.dart": {
+    "direct-button: FilledButton(": 1,
+    "direct-button: OutlinedButton.icon(": 2,
+    "direct-button: TextButton(": 1,
+    "direct-button: TextButton.icon(": 1
+  },
+  "flutter/lib/features/settings/downloads_view.dart": {
+    "direct-button: IconButton(": 3,
+    "direct-button: TextButton(": 1
+  },
+  "flutter/lib/features/settings/music_data_settings.dart": {
+    "direct-button: IconButton(": 2,
+    "direct-button: OutlinedButton.icon(": 2
+  },
+  "flutter/lib/features/settings/profile_menu.dart": {
+    "direct-button: FilledButton(": 4,
+    "direct-button: TextButton(": 4,
+    "literal-spacing: SizedBox(width: 12),": 4
+  },
+  "flutter/lib/features/settings/release_updates.dart": {
+    "direct-button: trailing: IconButton(": 1
+  },
+  "flutter/lib/features/settings/settings_view.dart": {
+    "direct-button: : IconButton(": 1,
+    "direct-button: FilledButton(": 1,
+    "direct-button: TextButton(": 3
+  },
+  "flutter/lib/features/settings/shortcut_settings.dart": {
+    "direct-button: FilledButton(": 1,
+    "direct-button: IconButton(": 2,
+    "direct-button: TextButton(": 2
+  },
+  "flutter/lib/features/stats/kiyora_wrapped_view.dart": {
+    "direct-button: ChoiceChip(": 1,
+    "direct-button: OutlinedButton(": 1,
+    "literal-radius: borderRadius: BorderRadius.circular(3),": 1,
+    "literal-spacing: SizedBox(height: 12),": 1,
+    "literal-spacing: SizedBox(height: 6),": 1,
+    "literal-spacing: const SizedBox(height: 12),": 3,
+    "literal-spacing: const SizedBox(height: 16),": 5,
+    "literal-spacing: const SizedBox(height: 20),": 1,
+    "literal-spacing: const SizedBox(height: 24),": 1,
+    "literal-spacing: const SizedBox(height: 6),": 1,
+    "literal-spacing: const SizedBox(height: 8),": 9,
+    "literal-spacing: const SizedBox(width: 12),": 2,
+    "literal-spacing: const SizedBox(width: 8),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(vertical: 4),": 1,
+    "literal-spacing: padding: const EdgeInsets.symmetric(vertical: 8),": 1
+  },
+  "flutter/lib/features/stats/smart_playlists_view.dart": {
+    "direct-button: FilledButton(": 3,
+    "direct-button: FilledButton.icon(": 1,
+    "direct-button: OutlinedButton(": 3,
+    "direct-button: OutlinedButton.icon(": 2,
+    "direct-button: TextButton(": 4,
+    "direct-button: child: TextButton(": 1,
+    "literal-spacing: const SizedBox(height: 8),": 2,
+    "literal-spacing: padding: EdgeInsets.symmetric(vertical: 8),": 1
+  }
+}

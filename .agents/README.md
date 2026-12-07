@@ -16,12 +16,13 @@ The project skills in `.agents/skills/` are version-pinned by
 - `flutter-build-responsive-layout` uses constraints and width, not OS names.
 - `flutter-add-widget-test` exercises accessibility and tap/keyboard contracts.
 
-For this project, **Spotify's current platform-specific layout has priority**
-over any skill's suggested aesthetics. Keep black/neutral OLED surfaces and
-blue KIYORA accents from `DESIGN_SYSTEM.md`. Record source version and
-viewport before each parity comparison. Do not copy Spotify's logo, source,
-licensed fonts or artwork. Verify real screen captures and deterministic
-widget fixtures; static analysis alone is insufficient.
+For this project, **KIYORA Obsidian** is the visual system, inspired by
+Namida's public screenshots and interaction principles. Do not copy Namida
+source, icons, fonts or artwork; do not use Spotify as a reference.
+Read `DESIGN_SYSTEM.md` and `docs/obsidian/AUDIT.md`. Import the shared
+package `package:kiyora_ui/kiyora_ui.dart` for new UI. Add missing primitives
+to the kit and gallery before using them in a feature; no new local button,
+color, geometry or style variants. Legacy UI remains a migration backlog.
 
 Before editing: read the appropriate skill and references, inspect the
 existing widget, its state and callers, then identify which token/component

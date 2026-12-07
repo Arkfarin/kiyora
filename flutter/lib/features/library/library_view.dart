@@ -15,8 +15,9 @@ import '../../core/state/music_data_scope.dart';
 import '../../core/state/paged_query.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
-import '../../core/theme/kiyora_theme.dart';
-import '../../core/widgets/kiyora_controls.dart';
+
+import 'package:kiyora_ui/kiyora_ui.dart';
+
 import '../player/player.dart';
 import '../stats/smart_playlists_page.dart';
 import 'track_actions.dart';
@@ -87,7 +88,10 @@ class _DownloadBatch {
 }
 
 class _LibraryViewState extends State<LibraryView> {
-  static const double _rowExtent = KiyoraMetrics.playlistRowHeight;
+  // Keep virtualized fixed extent paging (including previous-page spacers)
+  // while allowing accessible text sizes. Each production row uses one line
+  // per text role, so both lines fit this calculated height.
+  double _rowExtent = KiyoraMetrics.playlistRowHeight;
   late LibraryFilter _filter;
   api.TrackSort _sort = api.TrackSort.existing;
   late final PagedQuery<Object> _page;
@@ -762,6 +766,15 @@ class _LibraryViewState extends State<LibraryView> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _storage = PageStorage.maybeOf(context);
+    final scaler = MediaQuery.textScalerOf(context);
+    _rowExtent =
+        (scaler.scale(KiyoraTypography.titleMedium) *
+                    KiyoraTypography.headingLineHeight +
+                scaler.scale(KiyoraTypography.bodySmall) *
+                    KiyoraTypography.bodyLineHeight +
+                KiyoraMetrics.space24)
+            .clamp(KiyoraMetrics.playlistRowHeight, double.infinity);
+
     if (!_restoredSort) {
       _restoredSort = true;
       final sort = _storage?.readState(context, identifier: _sortId);
@@ -1154,33 +1167,16 @@ class _LibraryViewState extends State<LibraryView> {
       actionLabel = 'Создать плейлист';
       action = () => createPlaylist(context, b, nav);
     }
-    return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              destination == Destination.favorites
-                  ? Icons.favorite_outline
-                  : destination == Destination.search
-                  ? Icons.search
-                  : Icons.library_music_outlined,
-              size: 48,
+    return KiyoraEmptyState(
+      title: title,
+      message: description,
+      action: action == null
+          ? null
+          : ObsidianButton(
+              label: actionLabel,
+              onPressed: action,
+              variant: ObsidianButtonVariant.primary,
             ),
-            const SizedBox(height: 16),
-            Text(
-              title,
-              style: Theme.of(context).textTheme.titleLarge,
-              textAlign: TextAlign.center,
-            ),
-            const SizedBox(height: 8),
-            Text(description, textAlign: TextAlign.center),
-            if (action != null)
-              TextButton(onPressed: action, child: Text(actionLabel)),
-          ],
-        ),
-      ),
     );
   }
 
@@ -1814,33 +1810,26 @@ class _LibraryViewState extends State<LibraryView> {
       ),
       _ => throw StateError('Unsupported library item'),
     };
-    return ListTile(
-      contentPadding: EdgeInsets.symmetric(
-        horizontal: widget.mobile ? 16 : 24,
-        vertical: 6,
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: ObsidianDensity.of(context).pageInset,
       ),
-      leading: Container(
-        width: 48,
-        height: 48,
-        decoration: BoxDecoration(
-          color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          shape: object is content.Artist
-              ? BoxShape.circle
-              : BoxShape.rectangle,
-        ),
-        child: Icon(icon),
+      child: KiyoraTrackRow(
+        title: title,
+        artist: subtitle,
+        titleLines: 1,
+        artistLines: 1,
+        artwork: ObsidianArtwork(child: Center(child: Icon(icon))),
+        trailing: object is content.Playlist
+            ? _playlistMenuButton(
+                object.id,
+                object.title,
+                revision: object.revision,
+                canClearArtwork: object.artworkDigest != null,
+              )
+            : null,
+        onTap: () => widget.navigation.go(destination),
       ),
-      title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(subtitle, maxLines: 1, overflow: TextOverflow.ellipsis),
-      trailing: object is content.Playlist
-          ? _playlistMenuButton(
-              object.id,
-              object.title,
-              revision: object.revision,
-              canClearArtwork: object.artworkDigest != null,
-            )
-          : null,
-      onTap: () => widget.navigation.go(destination),
     );
   }
 }
@@ -1997,71 +1986,67 @@ class TrackRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => GestureDetector(
     onSecondaryTapDown: selecting ? null : (d) => onMenu(d.globalPosition),
-    child: ListTile(
-      contentPadding: EdgeInsets.symmetric(
-        horizontal: mobile ? 16 : 24,
-        vertical: mobile ? 4 : 2,
+    onLongPress: selecting ? onSelect : () => onMenu(null),
+    child: Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: ObsidianDensity.of(context).pageInset,
       ),
-      selected: selected,
-      leading: selecting
-          ? Checkbox(
-              value: selected,
-              onChanged: onSelect == null ? null : (_) => onSelect!(),
-            )
-          : MusicArtwork(
-              sessionId: backend.sessionId,
-              trackId: track.id,
-              digest: track.artworkDigest,
-            ),
-      title: Text(track.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-      subtitle: Text(
-        track.artist,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+      child: KiyoraTrackRow(
+        title: track.title,
+        artist: track.artist,
+        titleLines: 1,
+        artistLines: 1,
+        selected: selected,
+        artwork: selecting
+            ? Checkbox(
+                value: selected,
+                onChanged: onSelect == null ? null : (_) => onSelect!(),
+              )
+            : MusicArtwork(
+                sessionId: backend.sessionId,
+                trackId: track.id,
+                digest: track.artworkDigest,
+              ),
+        trailing: selecting
+            ? null
+            : Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (!mobile && MediaQuery.sizeOf(context).width >= 900)
+                    Text(
+                      musicTime(track.durationMs.toInt()),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  KiyoraIconButton(
+                    tooltip: favorite == true
+                        ? 'Убрать из избранного'
+                        : 'Добавить в избранное',
+                    icon: favorite == true
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    selected: favorite == true,
+                    onPressed:
+                        favorite != null &&
+                            onFavorite != null &&
+                            backend.session?.sessionId == ownerSession &&
+                            canEditLocalFavorite(backend)
+                        ? onFavorite
+                        : null,
+                  ),
+                  Builder(
+                    builder: (context) => KiyoraIconButton(
+                      tooltip: 'Действия с композицией',
+                      icon: Icons.more_horiz_rounded,
+                      onPressed: () {
+                        final box = context.findRenderObject() as RenderBox?;
+                        onMenu(box?.localToGlobal(Offset.zero));
+                      },
+                    ),
+                  ),
+                ],
+              ),
+        onTap: onPlay,
       ),
-      trailing: selecting
-          ? null
-          : Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (!mobile && MediaQuery.sizeOf(context).width >= 900)
-                  Text(
-                    musicTime(track.durationMs.toInt()),
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                IconButton(
-                  tooltip: favorite == true
-                      ? 'Убрать из избранного'
-                      : 'Добавить в избранное',
-                  icon: Icon(
-                    favorite == true ? Icons.favorite : Icons.favorite_border,
-                    size: 20,
-                    color: favorite == true
-                        ? Theme.of(context).colorScheme.primary
-                        : KiyoraColors.of(context).secondary,
-                  ),
-                  onPressed:
-                      favorite != null &&
-                          onFavorite != null &&
-                          backend.session?.sessionId == ownerSession &&
-                          canEditLocalFavorite(backend)
-                      ? onFavorite
-                      : null,
-                ),
-                Builder(
-                  builder: (context) => IconButton(
-                    tooltip: 'Действия с композицией',
-                    icon: const Icon(Icons.more_horiz),
-                    onPressed: () {
-                      final box = context.findRenderObject() as RenderBox?;
-                      onMenu(box?.localToGlobal(Offset.zero));
-                    },
-                  ),
-                ),
-              ],
-            ),
-      onTap: onPlay,
-      onLongPress: selecting ? onSelect : () => onMenu(null),
     ),
   );
 }
