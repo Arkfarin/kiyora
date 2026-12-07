@@ -23,6 +23,7 @@ import 'core/theme/kiyora_motion.dart';
 import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
 import 'features/onboarding/initial_library.dart';
+import 'features/library/track_actions.dart' show setTrackFavorite;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -56,6 +57,127 @@ class _KiyoraAppState extends State<KiyoraApp> {
   Timer? _windowSaveTimer;
   bool _windowSaveRunning = false;
   bool _windowSaveNeedsRetry = false;
+  String? _pendingWidgetTrack;
+  String? _pendingWidgetToken;
+  String? _processedWidgetToken;
+  bool _widgetFavoriteBusy = false;
+  int _widgetFavoriteStateGeneration = 0;
+
+  static final _uuidPattern = RegExp(
+    r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+  );
+
+  Future<dynamic> _onHostCall(MethodCall call) async {
+    if (call.method == 'widgetFavorite') {
+      _receiveWidgetFavorite(call.arguments);
+      return null;
+    }
+    throw MissingPluginException(
+      'Unknown KIYORA host callback: ${call.method}',
+    );
+  }
+
+  void _receiveWidgetFavorite(Object? raw) {
+    if (raw is! Map) return;
+    final id = raw['trackId'];
+    final token = raw['token'];
+    if (id is! String ||
+        token is! String ||
+        !_uuidPattern.hasMatch(id) ||
+        !_uuidPattern.hasMatch(token) ||
+        token == _processedWidgetToken ||
+        token == _pendingWidgetToken) {
+      return;
+    }
+    _pendingWidgetTrack = id;
+    _pendingWidgetToken = token;
+    unawaited(_applyWidgetFavorite());
+  }
+
+  Future<void> _consumeWidgetFavorite() async {
+    if (!Platform.isAndroid) return;
+    try {
+      final request = await _host.invokeMapMethod<String, String>(
+        'consumeWidgetFavorite',
+      );
+      _receiveWidgetFavorite(request);
+    } catch (_) {
+      // Widget state is optional; playback and profile restoration continue.
+    }
+  }
+
+  void _widgetTrackChanged() {
+    unawaited(_applyWidgetFavorite());
+    unawaited(_syncWidgetFavoriteState());
+  }
+
+  Future<void> _applyWidgetFavorite() async {
+    if (!Platform.isAndroid || _widgetFavoriteBusy) return;
+    final trackId = _pendingWidgetTrack;
+    final token = _pendingWidgetToken;
+    final backend = widget.backend;
+    final session = backend.session?.sessionId;
+    if (trackId == null ||
+        token == null ||
+        session == null ||
+        backend.switchingProfile ||
+        !backend.hasLibrary) {
+      return;
+    }
+    final current = backend.currentTrack.value;
+    if (current == null) return; // May be restoring the last playback snapshot.
+    if (current.id != trackId) {
+      // A widget command from a previous profile or a replaced track cannot
+      // mutate the newly selected profile's local library.
+      _pendingWidgetTrack = null;
+      _pendingWidgetToken = null;
+      return;
+    }
+    _widgetFavoriteBusy = true;
+    try {
+      final liked = await backend.isFavorite(trackId);
+      if (backend.session?.sessionId != session ||
+          backend.currentTrack.value?.id != trackId ||
+          _pendingWidgetToken != token) {
+        return;
+      }
+      await setTrackFavorite(backend, trackId, !liked);
+      _processedWidgetToken = token;
+      await _syncWidgetFavoriteState();
+    } catch (error) {
+      if (backend.session?.sessionId == session) backend.reportError(error);
+    } finally {
+      if (_pendingWidgetToken == token) {
+        _pendingWidgetTrack = null;
+        _pendingWidgetToken = null;
+      }
+      _widgetFavoriteBusy = false;
+    }
+  }
+
+  Future<void> _syncWidgetFavoriteState() async {
+    if (!Platform.isAndroid) return;
+    final generation = ++_widgetFavoriteStateGeneration;
+    final backend = widget.backend;
+    final session = backend.session?.sessionId;
+    final track = backend.currentTrack.value;
+    if (track == null || session == null || !backend.hasLibrary) return;
+    try {
+      final liked = await backend.isFavorite(track.id);
+      if (!mounted ||
+          generation != _widgetFavoriteStateGeneration ||
+          backend.session?.sessionId != session ||
+          backend.currentTrack.value?.id != track.id) {
+        return;
+      }
+      await _host.invokeMethod<void>('widgetFavoriteState', {
+        'trackId': track.id,
+        'liked': liked,
+      });
+    } catch (_) {
+      // Widgets may be unsupported on the current launcher/device.
+    }
+  }
 
   Future<void> _saveWindow() async {
     if (_windowSaveRunning || _preferences == null) return;
@@ -104,6 +226,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
   }
 
   void _showLocalProfile() {
+    if (Platform.isAndroid) unawaited(_applyWidgetFavorite());
     if (!mounted || !_loading || widget.backend.session == null) return;
     // Local data is usable as soon as api.initialize returns. Remaining
     // snapshot, auth status and network work can continue without holding a
@@ -118,6 +241,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
   @override
   void initState() {
     super.initState();
+    if (Platform.isAndroid) {
+      _host.setMethodCallHandler(_onHostCall);
+      widget.backend.currentTrack.addListener(_widgetTrackChanged);
+      widget.backend.favoriteRevision.addListener(_widgetTrackChanged);
+    }
     widget.backend.addListener(_showLocalProfile);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _startupStage('first_flutter_frame_scheduled');
@@ -189,6 +317,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
         windowHandle: window == null ? null : BigInt.from(window),
       );
       _startupStage('backend_ready');
+      if (Platform.isAndroid) {
+        await _consumeWidgetFavorite();
+        unawaited(_syncWidgetFavoriteState());
+      }
       if (_exiting || !mounted) return;
       if (!Platform.isAndroid) _raiseWatcher ??= _watchWindowRaise();
     } catch (e) {
@@ -275,6 +407,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
 
   @override
   void dispose() {
+    if (Platform.isAndroid) {
+      _host.setMethodCallHandler(null);
+      widget.backend.currentTrack.removeListener(_widgetTrackChanged);
+      widget.backend.favoriteRevision.removeListener(_widgetTrackChanged);
+    }
     widget.backend.removeListener(_showLocalProfile);
     final raiseOperation = _raiseOperation;
     if (raiseOperation != null) unawaited(raiseOperation.cancel());

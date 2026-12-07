@@ -383,6 +383,7 @@ class PlaybackService : Service() {
         artwork = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return
         artworkTrack = trackId
         publishMetadata()
+        KiyoraWidgetProvider.publish(this, active, artwork.takeIf { artworkTrack == active?.metadata?.optString("track_id") }, focus.allowed && active?.state?.optString("state") == "playing")
         if (foreground) promote() else notifications.notify(NOTIFICATION, notification())
     }
 
@@ -507,6 +508,7 @@ class PlaybackService : Service() {
         session?.setPlaybackState(PlaybackState.Builder()
             .setActions(transportActions)
             .setState(code, state.optLong("position_ms", 0), if (kind == "playing") 1f else 0f, SystemClock.elapsedRealtime()).build())
+        KiyoraWidgetProvider.publish(this, active, artwork.takeIf { artworkTrack == active?.metadata?.optString("track_id") }, kind == "playing")
         // Attaching for a notification command must not repeat pause/stop side
         // effects before that command has even reached the Rust player.
         if (!publishNotification) return
@@ -548,6 +550,7 @@ class PlaybackService : Service() {
         session?.setPlaybackState(PlaybackState.Builder()
             .setActions(transportActions)
             .setState(PlaybackState.STATE_PAUSED, active?.state?.optLong("position_ms", 0) ?: 0, 0f, SystemClock.elapsedRealtime()).build())
+        KiyoraWidgetProvider.publish(this, active, artwork.takeIf { artworkTrack == active?.metadata?.optString("track_id") }, false)
         if (foreground) {
             // startForeground posts through ActivityManager asynchronously.
             // Publish the paused content through the same ordered path before
@@ -576,6 +579,7 @@ class PlaybackService : Service() {
     internal fun stopPlayback() {
         transportPromotion.clear()
         lastPublishedState = "idle"
+        KiyoraWidgetProvider.clear(this)
         NativePlayback.retiring(this)
         releaseFocus()
         if (wake.isHeld) wake.release()

@@ -57,6 +57,28 @@ internal object NativePlayback {
         return registration === active && active.service === service && retiringService !== service
     }
 
+    /** The already-running service owns media focus. Widget broadcasts call
+     * its existing Rust transport directly, never launch a background FGS.
+     */
+    fun dispatchWidgetTransport(widgetAction: String): Boolean {
+        checkMain()
+        val current = registration ?: return false
+        val service = current.service ?: return false
+        if (!owns(current, service)) return false
+        val action = KiyoraWidgetTransportPolicy.command(
+            widgetAction,
+            current.state.optString("state"),
+        ) ?: return false
+        return try {
+            if (action == "pause") service.cancelFocusResume()
+            else service.promoteForTransport()
+            control(current, action)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun prepare(owner: String, metadata: JSONObject, ready: (Boolean) -> Unit) {
         val active = requireOwner(owner)
         require(metadata.getString("title").length <= 1024)

@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:background="@drawable/kiyora_widget_background"
+    android:padding="12dp">
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+        <ImageView
+            android:id="@+id/kiyora_widget_artwork"
+            android:layout_width="62dp"
+            android:layout_height="62dp"
+            android:contentDescription="Обложка"
+            android:scaleType="centerCrop"
+            android:src="@mipmap/ic_launcher" />
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:orientation="vertical"
+            android:paddingStart="12dp"
+            android:paddingEnd="4dp">
+            <TextView
+                android:id="@+id/kiyora_widget_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="KIYORA"
+                android:textColor="#F5F5F5"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+            <TextView
+                android:id="@+id/kiyora_widget_artist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="Нет воспроизведения"
+                android:textColor="#B3B3B3"
+                android:textSize="12sp" />
+        </LinearLayout>
+        <ImageView
+            android:id="@+id/kiyora_widget_favorite"
+            android:layout_width="36dp"
+            android:layout_height="44dp"
+            android:padding="8dp"
+            android:contentDescription="В избранное"
+            android:src="@drawable/kiyora_widget_favorite_off" />
+        <ImageView
+            android:id="@+id/kiyora_widget_previous"
+            android:layout_width="36dp"
+            android:layout_height="44dp"
+            android:padding="8dp"
+            android:contentDescription="Предыдущая композиция"
+            android:src="@android:drawable/ic_media_previous" />
+        <ImageView
+            android:id="@+id/kiyora_widget_toggle"
+            android:layout_width="40dp"
+            android:layout_height="44dp"
+            android:padding="8dp"
+            android:contentDescription="Воспроизвести или приостановить"
+            android:src="@drawable/kiyora_widget_play" />
+        <ImageView
+            android:id="@+id/kiyora_widget_next"
+            android:layout_width="36dp"
+            android:layout_height="44dp"
+            android:padding="8dp"
+            android:contentDescription="Следующая композиция"
+            android:src="@android:drawable/ic_media_next" />
+    </LinearLayout>
+</LinearLayout>
