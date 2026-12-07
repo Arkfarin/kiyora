@@ -11,6 +11,7 @@ import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import '../../core/state/music_data_preferences.dart';
 import '../../core/state/music_data_scope.dart';
+import '../../core/state/lyrics_cache.dart';
 import '../../core/shortcuts/music_shortcuts.dart';
 import 'shortcut_settings.dart';
 import 'audio_controls_page.dart';
@@ -22,6 +23,7 @@ import 'downloads_view.dart';
 import 'release_updates.dart';
 import '../stats/kiyora_wrapped_page.dart';
 import '../stats/smart_playlists_page.dart';
+import '../library/track_details.dart';
 import '../../core/notifications/user_error.dart';
 import '../../core/theme/kiyora_theme.dart';
 import '../../core/theme/kiyora_motion.dart';
@@ -288,6 +290,49 @@ class _SettingsViewState extends State<SettingsView> {
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('Ссылка скопирована')));
     }
+  }
+
+  /// Remove provider-fetched lyrics for the active profile only. Lyrics the
+  /// listener edited manually are preserved by the cache store.
+  Future<void> _clearExternalLyrics() async {
+    final session = b.session?.sessionId;
+    final profile = b.session?.profileId;
+    final root = MusicDataScope.maybeOf(context)?.cacheDirectory;
+    if (session == null ||
+        profile == null ||
+        root == null ||
+        b.switchingProfile) {
+      return;
+    }
+    try {
+      await LyricsCacheStore(
+        directory: root,
+        profileId: profile,
+      ).clearExternalOnly();
+      if (mounted && b.session?.sessionId == session) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Сохранённые тексты из внешних источников очищены. Ваши правки сохранены.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      if (mounted && b.session?.sessionId == session) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(userErrorMessage(error))));
+      }
+    }
+  }
+
+  /// A manual refresh is scoped to the current track. The details panel uses
+  /// the existing provider policy and bounded Rust scheduler on demand.
+  Future<void> _refreshCurrentTrackInfo() async {
+    final session = b.session?.sessionId;
+    final track = b.currentTrack.value;
+    if (session == null || track == null || b.switchingProfile) return;
+    await showTrackDetailsSheet(context, b, track);
   }
 
   @override
@@ -676,6 +721,19 @@ class _SettingsViewState extends State<SettingsView> {
               MusicDataSettings(
                 preferences: widget.musicDataPreferences,
                 onChanged: widget.onMusicDataPreferencesChanged ?? (_) {},
+                onClearCache:
+                    b.hasLibrary &&
+                        !b.switchingProfile &&
+                        MusicDataScope.maybeOf(context)?.cacheDirectory != null
+                    ? () => unawaited(_clearExternalLyrics())
+                    : null,
+                onRefreshMissing:
+                    b.hasLibrary &&
+                        !b.switchingProfile &&
+                        b.currentTrack.value != null &&
+                        widget.musicDataPreferences.enabled
+                    ? () => unawaited(_refreshCurrentTrackInfo())
+                    : null,
               ),
               if (!widget.mobile) ...[
                 const Divider(height: KiyoraMetrics.space32),

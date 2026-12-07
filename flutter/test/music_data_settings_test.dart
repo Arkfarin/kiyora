@@ -83,4 +83,35 @@ void main() {
       expect(value.providerPriority[1], MusicDataProvider.lrclib);
     },
   );
+
+  testWidgets(
+    'manual cache and current-track actions invoke supplied handlers',
+    (tester) async {
+      var cleared = 0;
+      var opened = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: MusicDataSettings(
+                preferences: const MusicDataPreferences(),
+                onChanged: (_) {},
+                onClearCache: () => cleared++,
+                onRefreshMissing: () => opened++,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.ensureVisible(find.text('Сведения о текущем треке'));
+      await tester.tap(find.text('Сведения о текущем треке'));
+      await tester.pump();
+      expect(opened, 1);
+
+      await tester.ensureVisible(find.text('Очистить кеш внешних текстов'));
+      await tester.tap(find.text('Очистить кеш внешних текстов'));
+      await tester.pump();
+      expect(cleared, 1);
+    },
+  );
 }

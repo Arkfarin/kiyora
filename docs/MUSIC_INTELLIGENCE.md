@@ -70,10 +70,15 @@ it must not be presented as a durable offline artist biography archive.
 - MusicBrainz matching is conservative; ambiguous recording matches are not
   automatically applied to a private Telegram track.
 - The initial public provider integration returns the best confidence-ranked
-  result. A list for choosing alternate candidate lyrics/release matches is
-  still needed for the full interactive enrichment experience.
+  recording result only when it is unambiguous. The lyrics screen supports
+  choosing among up to eight matching LRCLIB alternatives; selecting alternate
+  MusicBrainz releases or artists is not yet implemented.
 - The UI exposes source and attribution; license URLs and attribution can
   also require a clickable link in future enrichment detail views.
+- Settings provide an on-demand entry point to the current song's enrichment
+  panel. The cache-clear action deletes downloaded **external lyrics only**
+  for the active profile, preserving manually edited lyrics; artist and cover
+  lookups are currently memory-cached and expire with their Rust session.
 - No audio duration for actual time spent listening is recorded in the
   `QualifiedListening` receipt. Wrapped does **not** synthesize total minutes
   from song durations. Historical receipts lacking a timestamp are excluded

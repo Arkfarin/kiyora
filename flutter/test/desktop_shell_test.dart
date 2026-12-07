@@ -121,6 +121,11 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(find.byType(NavigationBar), findsNothing);
       expect(find.byType(TransportControls), findsOneWidget);
+      if (width >= 1040) {
+        // An empty playlist selection must not imply that the entire local
+        // library is missing, including on the desktop's permanent sidebar.
+        expect(find.text('Создайте первый плейлист'), findsOneWidget);
+      }
       if (width < 1040) {
         await tester.tap(find.byTooltip('Открыть медиатеку'));
         await tester.pumpAndSettle();

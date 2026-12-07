@@ -1131,30 +1131,27 @@ class _LibraryViewState extends State<LibraryView> {
         widget.onFilterChanged?.call(_filter);
         _resetResults();
       };
-    } else if (widget.mobile) {
-      if (destination == Destination.search) {
-        title = 'Найдите свою музыку';
-        description = 'Введите название композиции, альбома или исполнителя.';
-        action = null;
-      } else if (destination == Destination.favorites) {
-        title = 'Пока нет любимых композиций';
-        description =
-            'Добавляйте понравившиеся треки, чтобы быстро найти их здесь.';
-        actionLabel = 'Открыть медиатеку';
-        action = () => nav.go(const MusicLocation(Destination.library));
-      } else if (destination == Destination.playlist) {
-        title = 'Плейлист пока пуст';
-        description =
-            'Добавьте композиции из своей медиатеки через меню трека.';
-        actionLabel = 'Открыть медиатеку';
-        action = () => nav.go(const MusicLocation(Destination.library));
-      } else if (destination == Destination.library &&
-          _filter == LibraryFilter.playlists) {
-        title = 'Создайте первый плейлист';
-        description = 'Соберите любимую музыку в собственную подборку.';
-        actionLabel = 'Создать плейлист';
-        action = () => createPlaylist(context, b, nav);
-      }
+    } else if (destination == Destination.search) {
+      title = 'Найдите свою музыку';
+      description = 'Введите название композиции, альбома или исполнителя.';
+      action = null;
+    } else if (destination == Destination.favorites) {
+      title = 'Пока нет любимых композиций';
+      description =
+          'Добавляйте понравившиеся треки, чтобы быстро найти их здесь.';
+      actionLabel = 'Открыть медиатеку';
+      action = () => nav.go(const MusicLocation(Destination.library));
+    } else if (destination == Destination.playlist) {
+      title = 'Плейлист пока пуст';
+      description = 'Добавьте композиции из своей медиатеки через меню трека.';
+      actionLabel = 'Открыть медиатеку';
+      action = () => nav.go(const MusicLocation(Destination.library));
+    } else if (destination == Destination.library &&
+        _filter == LibraryFilter.playlists) {
+      title = 'Создайте первый плейлист';
+      description = 'Соберите любимую музыку в собственную подборку.';
+      actionLabel = 'Создать плейлист';
+      action = () => createPlaylist(context, b, nav);
     }
     return Center(
       child: Padding(
