@@ -2,8 +2,7 @@ name: Build
 on:
   push:
     branches: [master]
-    # Tags are published with locally built and verified binaries.
-    # Cloud release builds remain available via workflow_dispatch on a tag.
+    tags: ['v*']
   pull_request:
     branches: [master]
   workflow_dispatch:
