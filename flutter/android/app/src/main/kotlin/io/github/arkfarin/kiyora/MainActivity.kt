@@ -1,7 +1,9 @@
 package io.github.arkfarin.kiyora
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.net.Uri
 import io.github.arkfarin.kiyora.nativebridge.KiyoraWidgetProvider
@@ -12,16 +14,13 @@ import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private var hostChannel: MethodChannel? = null
-    private var pendingWidgetFavorite: Map<String, String>? = null
-
     private fun receiveWidgetFavorite(intent: Intent?) {
-        val id = intent?.getStringExtra(KiyoraWidgetProvider.EXTRA_FAVORITE_TRACK) ?: return
-        if (runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)) {
-            val request = mapOf("trackId" to id, "token" to UUID.randomUUID().toString())
-            pendingWidgetFavorite = request
-            // Flutter may be restoring its local profile; a second consume call
-            // on initialization recovers events delivered before Dart was ready.
-            hostChannel?.invokeMethod("widgetFavorite", request)
+        val token = intent?.getStringExtra(KiyoraWidgetProvider.EXTRA_FAVORITE_NONCE) ?: return
+        intent.removeExtra(KiyoraWidgetProvider.EXTRA_FAVORITE_NONCE)
+        if (KiyoraWidgetProvider.acceptFavoriteNonce(token)) {
+            // The capability is consumed once and queued in process. A callback
+            // is only a wakeup; Flutter pulls the authorized requests in order.
+            hostChannel?.invokeMethod("widgetFavoriteAvailable", null)
         }
     }
 
@@ -42,19 +41,37 @@ class MainActivity : FlutterActivity() {
             channel.setMethodCallHandler { call, result ->
                 when (call.method) {
                     "preferencesDirectory" -> result.success(applicationContext.filesDir.absolutePath)
-                    "consumeWidgetFavorite" -> {
-                        val pending = pendingWidgetFavorite
-                        pendingWidgetFavorite = null
-                        result.success(pending)
+                    "musicDataNetworkAllowed" -> {
+                        val allowMobileData = call.arguments as? Boolean ?: false
+                        try {
+                            val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                            result.success(allowMobileData ||
+                                (manager.activeNetwork != null && !manager.isActiveNetworkMetered))
+                        } catch (_: SecurityException) {
+                            result.success(false)
+                        }
                     }
-                    "widgetFavoriteState" -> {
+                    "consumeWidgetFavorite" -> result.success(KiyoraWidgetProvider.drainFavoriteRequests())
+                    "widgetFavoriteTarget", "widgetFavoriteCurrent", "widgetFavoriteState" -> {
                         val values = call.arguments as? Map<*, *>
                         val id = values?.get("trackId") as? String
+                        val profile = values?.get("profileId") as? String
+                        val session = values?.get("sessionId") as? String
+                        val owner = values?.get("owner") as? String
                         val liked = values?.get("liked") as? Boolean
-                        if (id == null || liked == null || !runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)) {
-                            result.error("INVALID_TRACK", "Missing valid track and favorite state", null)
+                        fun valid(value: String?) = value != null && runCatching { UUID.fromString(value).toString() == value }.getOrDefault(false)
+                        if (id == null || profile == null || session == null || !valid(id) || !valid(profile) || !valid(session)) {
+                            result.error("INVALID_TRACK", "Missing valid widget target", null)
+                        } else if (call.method == "widgetFavoriteTarget") {
+                            result.success(KiyoraWidgetProvider.bindFavoriteTarget(id, profile, session))
+                        } else if (owner == null || !valid(owner)) {
+                            result.error("INVALID_OWNER", "Missing valid widget owner", null)
+                        } else if (call.method == "widgetFavoriteCurrent") {
+                            result.success(KiyoraWidgetProvider.matchesFavoriteTarget(owner, id, profile, session))
+                        } else if (liked == null) {
+                            result.error("INVALID_STATE", "Missing favorite state", null)
                         } else {
-                            KiyoraWidgetProvider.favoriteChanged(applicationContext, id, liked)
+                            KiyoraWidgetProvider.favoriteChanged(applicationContext, owner, id, profile, session, liked)
                             result.success(null)
                         }
                     }
