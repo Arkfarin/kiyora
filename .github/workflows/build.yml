@@ -53,28 +53,6 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.50.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter-sdk"
           test "$(git -C "$RUNNER_TEMP/flutter-sdk" rev-parse HEAD)" = "$FLUTTER_REVISION"
-          # Flutter's included Gradle build has no pluginManagement repositories.
-          # Gradle 9.5 can otherwise search only the Plugin Portal for the
-          # kotlin-dsl transitive Kotlin 2.3.20 artifacts, missing Maven Central.
-          python3 - "$RUNNER_TEMP/flutter-sdk/packages/flutter_tools/gradle/settings.gradle.kts" <<'PY'
-          from pathlib import Path
-          import sys
-
-          settings = Path(sys.argv[1])
-          original = settings.read_text(encoding="utf-8")
-          if not original.startswith("dependencyResolutionManagement {\n"):
-              raise SystemExit("Unexpected Flutter Gradle settings; review the pinned SDK")
-          settings.write_text(
-              "pluginManagement {\n"
-              "    repositories {\n"
-              "        google()\n"
-              "        mavenCentral()\n"
-              "        gradlePluginPortal()\n"
-              "    }\n"
-              "}\n\n" + original,
-              encoding="utf-8",
-          )
-          PY
           echo "$RUNNER_TEMP/flutter-sdk/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter-sdk/bin/flutter" --version
       - name: Install pinned Rust
@@ -102,6 +80,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Cache downloaded Gradle modules
+        if: startsWith(matrix.platform, 'android-')
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: gradle-modules-ubuntu24-${{ env.FLUTTER_REVISION }}-${{ hashFiles('flutter/android/**/*.gradle.kts', 'flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/pubspec.lock') }}
       - name: Provision Android command-line tools
         if: startsWith(matrix.platform, 'android-')
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
@@ -126,6 +112,34 @@ jobs:
           install -m 755 "$wrapper/gradlew" flutter/android/gradlew
           install -m 644 "$wrapper/gradle/wrapper/gradle-wrapper.jar" flutter/android/gradle/wrapper/gradle-wrapper.jar
           printf '\ndistributionSha256Sum=a3c4ba4aca8f0075688b9c5b18939fd28e8cb4357c227da5c1d9f38343791439\n' >> flutter/android/gradle/wrapper/gradle-wrapper.properties
+      - name: Resolve Flutter Gradle plugins
+        if: startsWith(matrix.platform, 'android-')
+        run: |
+          flutter_gradle="$RUNNER_TEMP/flutter-sdk/packages/flutter_tools/gradle"
+          settings="$flutter_gradle/settings.gradle.kts"
+          # The pinned SDK declares dependency repositories, but no plugin repositories.
+          test "$(head -n 1 "$settings")" = 'dependencyResolutionManagement {'
+          cat - "$settings" <<'KOTLIN' > "$RUNNER_TEMP/flutter-gradle.settings.gradle.kts"
+          pluginManagement {
+              repositories {
+                  exclusiveContent {
+                      forRepository { gradlePluginPortal() }
+                      filter {
+                          includeGroup("org.gradle.kotlin.kotlin-dsl")
+                          includeGroup("org.gradle.kotlin")
+                      }
+                  }
+                  mavenCentral()
+              }
+          }
+          KOTLIN
+          mv "$RUNNER_TEMP/flutter-gradle.settings.gradle.kts" "$settings"
+          resolve=(flutter/android/gradlew -p "$flutter_gradle" help --console=plain --info)
+          if ! "${resolve[@]}" 2>&1 | tee "$RUNNER_TEMP/flutter-gradle.log"; then
+            grep -Fq "could not resolve plugin artifact" "$RUNNER_TEMP/flutter-gradle.log" || exit 1
+            sleep 10
+            "${resolve[@]}" --refresh-dependencies
+          fi
       - name: Flutter analysis and tests
         if: matrix.platform == 'linux-x64'
         working-directory: flutter
