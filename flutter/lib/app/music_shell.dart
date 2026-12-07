@@ -12,6 +12,7 @@ import '../core/shortcuts/music_shortcuts.dart';
 import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
+import '../core/state/music_data_preferences.dart';
 import '../core/theme/kiyora_theme.dart';
 import '../core/theme/kiyora_motion.dart';
 import '../core/widgets/kiyora_brand.dart';
@@ -54,6 +55,8 @@ class MusicShell extends StatefulWidget {
     required this.onThemeChanged,
     this.motionIntensity = KiyoraMotionIntensity.standard,
     this.onMotionIntensityChanged,
+    this.musicDataPreferences = const MusicDataPreferences(),
+    this.onMusicDataPreferencesChanged,
     this.searchHistory = const [],
     this.onSearchHistoryChanged,
     this.lastAudibleVolume = 0.7,
@@ -68,6 +71,8 @@ class MusicShell extends StatefulWidget {
   final ValueChanged<ThemeMode> onThemeChanged;
   final KiyoraMotionIntensity motionIntensity;
   final ValueChanged<KiyoraMotionIntensity>? onMotionIntensityChanged;
+  final MusicDataPreferences musicDataPreferences;
+  final ValueChanged<MusicDataPreferences>? onMusicDataPreferencesChanged;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
   final DesktopLayout desktopLayout;
@@ -424,6 +429,8 @@ class _MusicShellState extends State<MusicShell> {
         onThemeChanged: widget.onThemeChanged,
         motionIntensity: widget.motionIntensity,
         onMotionIntensityChanged: widget.onMotionIntensityChanged,
+        musicDataPreferences: widget.musicDataPreferences,
+        onMusicDataPreferencesChanged: widget.onMusicDataPreferencesChanged,
         onLogin: _openLogin,
         shortcutRegistry: _shortcuts,
         onShortcutOverridesChanged: _setShortcutOverrides,

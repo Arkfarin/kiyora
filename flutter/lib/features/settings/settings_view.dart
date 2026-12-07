@@ -9,8 +9,10 @@ import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
+import '../../core/state/music_data_preferences.dart';
 import '../../core/shortcuts/music_shortcuts.dart';
 import 'shortcut_settings.dart';
+import 'music_data_settings.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
 import 'downloads_view.dart';
@@ -27,6 +29,8 @@ class SettingsView extends StatefulWidget {
     required this.onThemeChanged,
     this.motionIntensity = KiyoraMotionIntensity.standard,
     this.onMotionIntensityChanged,
+    this.musicDataPreferences = const MusicDataPreferences(),
+    this.onMusicDataPreferencesChanged,
     this.onLogin,
     this.mobile = false,
     this.shortcutRegistry,
@@ -37,6 +41,8 @@ class SettingsView extends StatefulWidget {
   final ValueChanged<ThemeMode> onThemeChanged;
   final KiyoraMotionIntensity motionIntensity;
   final ValueChanged<KiyoraMotionIntensity>? onMotionIntensityChanged;
+  final MusicDataPreferences musicDataPreferences;
+  final ValueChanged<MusicDataPreferences>? onMusicDataPreferencesChanged;
   final VoidCallback? onLogin;
   final bool mobile;
   final MusicShortcutRegistry? shortcutRegistry;
@@ -606,6 +612,11 @@ class _SettingsViewState extends State<SettingsView> {
                         }
                       },
                 child: const Text('Очистить незакреплённые файлы'),
+              ),
+              const Divider(height: KiyoraMetrics.space32),
+              MusicDataSettings(
+                preferences: widget.musicDataPreferences,
+                onChanged: widget.onMusicDataPreferencesChanged ?? (_) {},
               ),
               const Divider(height: KiyoraMetrics.space32),
               _title('Синхронизация'),

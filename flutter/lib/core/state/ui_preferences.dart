@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'music_data_preferences.dart';
+
 class DesktopLayout {
   const DesktopLayout({
     this.leftWidth = 280,
@@ -104,10 +106,12 @@ class UiPreferences {
     this.lastAudibleVolume = const {},
     this.shortcutOverrides = const {},
     this.motionIntensity = 'standard',
+    this.musicData = const MusicDataPreferences(),
   });
 
   final String theme;
   final String motionIntensity;
+  final MusicDataPreferences musicData;
   final int width;
   final int height;
   final bool maximized, fullscreen, minimized;
@@ -194,6 +198,7 @@ class UiPreferences {
           const ['minimal', 'standard', 'expressive'].contains(intensity)
           ? intensity as String
           : 'standard',
+      musicData: MusicDataPreferences.fromJson(json['musicData']),
       width: width is int && width >= 720 && width <= 7680 ? width : 1280,
       height: height is int && height >= 540 && height <= 4320 ? height : 720,
       maximized: json['maximized'] == true,
@@ -208,7 +213,8 @@ class UiPreferences {
 
   Map<String, Object> toJson() => {
     'theme': theme,
-    'motionIntensity': motionIntensity,
+    if (motionIntensity != 'standard') 'motionIntensity': motionIntensity,
+    if (!musicData.isDefault) 'musicData': musicData.toJson(),
     'width': width,
     'height': height,
     'maximized': maximized,
@@ -271,6 +277,10 @@ class UiPreferencesStore {
 
   Future<void> setMotionIntensity(String intensity) => _save(
     UiPreferences.fromJson({...value.toJson(), 'motionIntensity': intensity}),
+  );
+
+  Future<void> setMusicData(MusicDataPreferences data) => _save(
+    UiPreferences.fromJson({...value.toJson(), 'musicData': data.toJson()}),
   );
 
   Future<void> setWindow(Map<String, dynamic> window) => _save(

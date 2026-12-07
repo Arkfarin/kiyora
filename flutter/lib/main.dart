@@ -14,6 +14,7 @@ import 'core/bridge/generated/api/auth.dart' as auth;
 import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
 import 'core/state/library_bootstrap.dart';
+import 'core/state/music_data_preferences.dart';
 import 'core/notifications/diagnostics.dart';
 import 'core/notifications/user_error.dart';
 import 'core/performance/frame_monitor.dart';
@@ -321,6 +322,20 @@ class _KiyoraAppState extends State<KiyoraApp> {
     }
   }
 
+  Future<void> _changeMusicData(MusicDataPreferences preferences) async {
+    try {
+      final store = _preferences;
+      if (store == null)
+        throw const FileSystemException('Preferences unavailable');
+      await store.setMusicData(preferences);
+      if (mounted) setState(() {});
+    } catch (_) {
+      _reportPreferencesError(
+        'Не удалось сохранить настройки музыкальных данных.',
+      );
+    }
+  }
+
   Future<void> _saveDesktopLayout(
     String profileId,
     DesktopLayout layout,
@@ -449,6 +464,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
                         onThemeChanged: _changeTheme,
                         motionIntensity: _motion,
                         onMotionIntensityChanged: _changeMotion,
+                        musicDataPreferences:
+                            _preferences?.value.musicData ??
+                            const MusicDataPreferences(),
+                        onMusicDataPreferencesChanged: (preferences) =>
+                            unawaited(_changeMusicData(preferences)),
                         desktopLayout:
                             _preferences?.value.desktopLayouts[profileId] ??
                             const DesktopLayout(),
