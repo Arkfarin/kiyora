@@ -18,6 +18,7 @@ import 'core/notifications/diagnostics.dart';
 import 'core/notifications/user_error.dart';
 import 'core/performance/frame_monitor.dart';
 import 'core/theme/kiyora_theme.dart';
+import 'core/theme/kiyora_motion.dart';
 import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
 import 'features/onboarding/initial_library.dart';
@@ -47,6 +48,7 @@ class KiyoraApp extends StatefulWidget {
 class _KiyoraAppState extends State<KiyoraApp> {
   static const _host = MethodChannel('io.github.arkfarin.kiyora/host');
   ThemeMode _theme = ThemeMode.system;
+  KiyoraMotionIntensity _motion = KiyoraMotionIntensity.standard;
   UiPreferencesStore? _preferences;
   Future<void>? _loadingPreferences;
   bool _exiting = false;
@@ -242,6 +244,9 @@ class _KiyoraAppState extends State<KiyoraApp> {
         File('${_preferences!.file.parent.path}/diagnostics.jsonl'),
       );
       _theme = ThemeMode.values.byName(_preferences!.value.theme);
+      _motion = KiyoraMotionIntensity.values.byName(
+        _preferences!.value.motionIntensity,
+      );
     } catch (_) {
       _reportPreferencesError('Не удалось восстановить настройки интерфейса.');
     }
@@ -304,6 +309,18 @@ class _KiyoraAppState extends State<KiyoraApp> {
     }
   }
 
+  Future<void> _changeMotion(KiyoraMotionIntensity intensity) async {
+    setState(() => _motion = intensity);
+    try {
+      final store = _preferences;
+      if (store == null)
+        throw const FileSystemException('Preferences unavailable');
+      await store.setMotionIntensity(intensity.name);
+    } catch (_) {
+      _reportPreferencesError('Не удалось сохранить интенсивность анимаций.');
+    }
+  }
+
   Future<void> _saveDesktopLayout(
     String profileId,
     DesktopLayout layout,
@@ -355,8 +372,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
     scaffoldMessengerKey: _messenger,
     title: 'KIYORA',
     debugShowCheckedModeBanner: false,
-    theme: kiyoraTheme(Brightness.light),
-    darkTheme: kiyoraTheme(Brightness.dark),
+    theme: kiyoraTheme(Brightness.light, motion: _motion),
+    darkTheme: kiyoraTheme(Brightness.dark, motion: _motion),
     themeMode: _theme,
     builder: (context, child) {
       final theme = Theme.of(context);
@@ -430,6 +447,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
                         backend: widget.backend,
                         themeMode: _theme,
                         onThemeChanged: _changeTheme,
+                        motionIntensity: _motion,
+                        onMotionIntensityChanged: _changeMotion,
                         desktopLayout:
                             _preferences?.value.desktopLayouts[profileId] ??
                             const DesktopLayout(),

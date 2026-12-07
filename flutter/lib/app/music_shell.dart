@@ -13,6 +13,7 @@ import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
 import '../core/theme/kiyora_theme.dart';
+import '../core/theme/kiyora_motion.dart';
 import '../core/widgets/kiyora_brand.dart';
 import '../features/home/home_view.dart';
 import '../features/imports/import_view.dart';
@@ -51,6 +52,8 @@ class MusicShell extends StatefulWidget {
     required this.backend,
     required this.themeMode,
     required this.onThemeChanged,
+    this.motionIntensity = KiyoraMotionIntensity.standard,
+    this.onMotionIntensityChanged,
     this.searchHistory = const [],
     this.onSearchHistoryChanged,
     this.lastAudibleVolume = 0.7,
@@ -63,6 +66,8 @@ class MusicShell extends StatefulWidget {
   final BackendController backend;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeChanged;
+  final KiyoraMotionIntensity motionIntensity;
+  final ValueChanged<KiyoraMotionIntensity>? onMotionIntensityChanged;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
   final DesktopLayout desktopLayout;
@@ -279,21 +284,28 @@ class _MusicShellState extends State<MusicShell> {
     }
     Navigator.of(context).push(
       PageRouteBuilder<void>(
-        transitionDuration: MediaQuery.disableAnimationsOf(context)
-            ? Duration.zero
-            : const Duration(milliseconds: 280),
-        reverseTransitionDuration: const Duration(milliseconds: 220),
+        transitionDuration: KiyoraMotion.of(context)
+            .duration(context, KiyoraMotionRole.containerTransform),
+        reverseTransitionDuration: KiyoraMotion.of(context)
+            .duration(context, KiyoraMotionRole.panel),
         pageBuilder: (_, _, _) => FullscreenPlayer(
           backend: b,
           navigation: _navigation,
           openQueue: () => _openPanel(ContextPanel.queue),
           openLyrics: () => _openPanel(ContextPanel.lyrics),
         ),
-        transitionsBuilder: (_, animation, _, child) => SlideTransition(
-          position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(
-            CurvedAnimation(parent: animation, curve: Curves.easeOutCubic),
+        transitionsBuilder: (_, animation, _, child) => FadeTransition(
+          opacity: animation,
+          child: SlideTransition(
+            position: Tween(begin: const Offset(0, 0.08), end: Offset.zero)
+                .animate(
+                  CurvedAnimation(
+                    parent: animation,
+                    curve: Curves.easeOutCubic,
+                  ),
+                ),
+            child: child,
           ),
-          child: child,
         ),
       ),
     );
@@ -410,6 +422,8 @@ class _MusicShellState extends State<MusicShell> {
         backend: b,
         themeMode: widget.themeMode,
         onThemeChanged: widget.onThemeChanged,
+        motionIntensity: widget.motionIntensity,
+        onMotionIntensityChanged: widget.onMotionIntensityChanged,
         onLogin: _openLogin,
         shortcutRegistry: _shortcuts,
         onShortcutOverridesChanged: _setShortcutOverrides,
@@ -754,7 +768,7 @@ class _MusicShellState extends State<MusicShell> {
       );
       final content = PageStorage(
         bucket: _storage,
-        child: _content(location, mobile: mobile),
+        child: KiyoraFadeThrough(child: _content(location, mobile: mobile)),
       );
       return PopScope(
         canPop: !_navigation.canBack && !keyboard,

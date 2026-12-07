@@ -143,44 +143,6 @@ class _ArtworkRequest {
   }
 }
 
-/// Palette extraction is comparatively expensive and should happen once per
-/// digest and brightness, even when the player is repeatedly opened.
-class _PaletteCache {
-  static const _maxEntries = 64;
-  static final _entries =
-      LinkedHashMap<(String, String, Brightness), ColorScheme>();
-  static final _pending = <(String, String, Brightness), Future<ColorScheme>>{};
-
-  static Future<ColorScheme> load(
-    (String, String, Brightness) key,
-    content.ArtworkPath artwork,
-  ) {
-    final cached = _entries.remove(key);
-    if (cached != null) {
-      _entries[key] = cached;
-      return Future.value(cached);
-    }
-    return _pending.putIfAbsent(key, () async {
-      try {
-        final scheme = await ColorScheme.fromImageProvider(
-          provider: ResizeImage(
-            FileImage(File(artwork.path)),
-            width: 128,
-            height: 128,
-            policy: ResizeImagePolicy.fit,
-          ),
-          brightness: key.$3,
-        );
-        _entries[key] = scheme;
-        if (_entries.length > _maxEntries) _entries.remove(_entries.keys.first);
-        return scheme;
-      } finally {
-        _pending.remove(key);
-      }
-    });
-  }
-}
-
 class MusicArtwork extends StatefulWidget {
   const MusicArtwork({
     super.key,
@@ -189,16 +151,12 @@ class MusicArtwork extends StatefulWidget {
     this.digest,
     this.size = 48,
     this.round = false,
-    this.paletteBrightness,
-    this.onColorScheme,
   });
   final String sessionId;
   final String? trackId;
   final String? digest;
   final double size;
   final bool round;
-  final Brightness? paletteBrightness;
-  final ValueChanged<ColorScheme>? onColorScheme;
   @override
   State<MusicArtwork> createState() => _MusicArtworkState();
 }
@@ -211,7 +169,6 @@ class _MusicArtworkState extends State<MusicArtwork> {
   bool _initialized = false;
   bool _retriedMissingFile = false;
   int _generation = 0;
-  int _paletteGeneration = 0;
   @override
   void initState() {
     super.initState();
@@ -238,9 +195,6 @@ class _MusicArtworkState extends State<MusicArtwork> {
         old.size != widget.size) {
       _retriedMissingFile = false;
       _load();
-    } else if (old.paletteBrightness != widget.paletteBrightness ||
-        (old.onColorScheme == null && widget.onColorScheme != null)) {
-      _extractPalette();
     }
   }
 
@@ -290,41 +244,11 @@ class _MusicArtworkState extends State<MusicArtwork> {
         );
       }
     }
-    _extractPalette();
-  }
-
-  void _extractPalette() {
-    final paletteGeneration = ++_paletteGeneration;
-    final image = _image;
-    final brightness = widget.paletteBrightness;
-    if (image == null || brightness == null || widget.onColorScheme == null) {
-      return;
-    }
-    unawaited(() async {
-      try {
-        final artwork = await image;
-        if (artwork == null ||
-            !mounted ||
-            paletteGeneration != _paletteGeneration)
-          return;
-        final scheme = await _PaletteCache.load((
-          widget.sessionId,
-          artwork.digest,
-          brightness,
-        ), artwork);
-        if (mounted && paletteGeneration == _paletteGeneration) {
-          widget.onColorScheme?.call(scheme);
-        }
-      } catch (_) {
-        // An unavailable cover is already handled by the fallback widget.
-      }
-    }());
   }
 
   @override
   void dispose() {
     _generation++;
-    _paletteGeneration++;
     _request?.release();
     super.dispose();
   }

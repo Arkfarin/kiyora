@@ -11,6 +11,7 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/widgets/selected_builder.dart';
+import '../../core/theme/kiyora_motion.dart';
 import '../library/track_actions.dart';
 import '../library/track_details.dart';
 
@@ -524,12 +525,23 @@ class PlayerBar extends StatelessWidget {
         return const SizedBox.shrink();
       final identity = Row(
         children: [
-          MusicArtwork(
-            sessionId: backend.sessionId,
-            trackId: track?.id,
-            digest: track?.metadata.artworkDigest,
-            size: mobile ? 40 : 54,
-          ),
+          if (mobile && track != null)
+            Hero(
+              tag: 'kiyora-artwork:${backend.sessionId}:${track.id}',
+              child: MusicArtwork(
+                sessionId: backend.sessionId,
+                trackId: track.id,
+                digest: track.metadata.artworkDigest,
+                size: 40,
+              ),
+            )
+          else
+            MusicArtwork(
+              sessionId: backend.sessionId,
+              trackId: track?.id,
+              digest: track?.metadata.artworkDigest,
+              size: mobile ? 40 : 54,
+            ),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
@@ -736,8 +748,6 @@ class FullscreenPlayer extends StatefulWidget {
 class _FullscreenPlayerState extends State<FullscreenPlayer> {
   double _drag = 0;
   bool _dragging = false;
-  ColorScheme? _palette;
-  (String, String?, Brightness)? _paletteKey;
 
   BackendController get b => widget.backend;
 
@@ -811,16 +821,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
     ),
   );
 
-  Widget _artwork(
-    content.TrackDetail? track,
-    double size,
-    Brightness brightness,
-  ) {
-    final identity = (
-      track?.id ?? '',
-      track?.metadata.artworkDigest,
-      brightness,
-    );
+  Widget _artwork(content.TrackDetail? track, double size) {
     return GestureDetector(
       onHorizontalDragEnd: (details) {
         final velocity = details.primaryVelocity ?? 0;
@@ -836,25 +837,17 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
       child: Center(
         child: ClipRRect(
           borderRadius: BorderRadius.circular(16),
-          child: MusicArtwork(
-            sessionId: b.sessionId,
-            trackId: track?.id,
-            digest: track?.metadata.artworkDigest,
-            size: size,
-            paletteBrightness: brightness,
-            onColorScheme: (scheme) {
-              final current = b.currentTrack.value;
-              if (!mounted ||
-                  current?.id != identity.$1 ||
-                  current?.metadata.artworkDigest != identity.$2) {
-                return;
-              }
-              setState(() {
-                _paletteKey = identity;
-                _palette = scheme;
-              });
-            },
-          ),
+          child: track == null
+              ? MusicArtwork(sessionId: b.sessionId, trackId: null, size: size)
+              : Hero(
+                  tag: 'kiyora-artwork:${b.sessionId}:${track.id}',
+                  child: MusicArtwork(
+                    sessionId: b.sessionId,
+                    trackId: track.id,
+                    digest: track.metadata.artworkDigest,
+                    size: size,
+                  ),
+                ),
         ),
       ),
     );
@@ -872,12 +865,17 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    track?.metadata.title ?? 'Загрузка композиции…',
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.headlineSmall?.copyWith(
-                      fontWeight: FontWeight.w800,
+                  AnimatedSwitcher(
+                    duration: KiyoraMotion.of(context)
+                        .duration(context, KiyoraMotionRole.textChange),
+                    child: Text(
+                      track?.metadata.title ?? 'Загрузка композиции…',
+                      key: ValueKey('title-${track?.id}'),
+                      maxLines: 3,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.headlineSmall?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
                     ),
                   ),
                   const SizedBox(height: 4),
@@ -984,7 +982,6 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
   @override
   Widget build(BuildContext context) {
     final reduced = MediaQuery.disableAnimationsOf(context);
-    final baseTheme = Theme.of(context);
     return AnimatedContainer(
       duration: _dragging || reduced
           ? Duration.zero
@@ -994,89 +991,61 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
       child: ValueListenableBuilder(
         valueListenable: b.currentTrack,
         builder: (context, track, _) {
-          final key = (
-            track?.id ?? '',
-            track?.metadata.artworkDigest,
-            baseTheme.brightness,
-          );
-          final scheme = _paletteKey == key ? _palette : null;
-          return AnimatedTheme(
-            data: scheme == null
-                ? baseTheme
-                : baseTheme.copyWith(
-                    colorScheme: scheme,
-                    scaffoldBackgroundColor: scheme.surface,
-                    iconTheme: IconThemeData(color: scheme.onSurface),
-                  ),
-            duration: reduced
-                ? Duration.zero
-                : const Duration(milliseconds: 240),
-            child: Scaffold(
-              body: SafeArea(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    final width = constraints.maxWidth;
-                    final height = constraints.maxHeight;
-                    // On portrait tablets, preserve the phone reading order.
-                    // Two columns only fit meaningfully in landscape or a
-                    // short-window layout, even if the display width is 800dp.
-                    final wide =
-                        (width >= 720 && width >= height * .85) ||
-                        (width >= 600 && height < 500);
-                    final available = math.max(80.0, width - 32);
-                    final size = wide
-                        ? math.min(
-                            available * .44,
-                            math.max(160.0, height - 104),
-                          )
-                        : math.min(
-                            math.min(available, 440.0),
-                            math.max(160.0, height * .44),
-                          );
-                    return SingleChildScrollView(
-                      child: Center(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(
-                            maxWidth: wide ? 1040 : 520,
-                            minHeight: height,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                _header(),
-                                if (wide)
-                                  Row(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.center,
-                                    children: [
-                                      _artwork(
-                                        track,
-                                        size,
-                                        baseTheme.brightness,
-                                      ),
-                                      const SizedBox(width: 24),
-                                      Expanded(
-                                        child: _controls(context, track),
-                                      ),
-                                    ],
-                                  )
-                                else ...[
-                                  const SizedBox(height: 12),
-                                  _artwork(track, size, baseTheme.brightness),
-                                  const SizedBox(height: 24),
-                                  _controls(context, track),
-                                ],
-                                const SizedBox(height: 4),
+          return Scaffold(
+            body: SafeArea(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final width = constraints.maxWidth;
+                  final height = constraints.maxHeight;
+                  // On portrait tablets, preserve the phone reading order.
+                  // Two columns only fit meaningfully in landscape or a
+                  // short-window layout, even if the display width is 800dp.
+                  final wide =
+                      (width >= 720 && width >= height * .85) ||
+                      (width >= 600 && height < 500);
+                  final available = math.max(80.0, width - 32);
+                  final size = wide
+                      ? math.min(available * .44, math.max(160.0, height - 104))
+                      : math.min(
+                          math.min(available, 440.0),
+                          math.max(160.0, height * .44),
+                        );
+                  return SingleChildScrollView(
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: wide ? 1040 : 520,
+                          minHeight: height,
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              _header(),
+                              if (wide)
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.center,
+                                  children: [
+                                    _artwork(track, size),
+                                    const SizedBox(width: 24),
+                                    Expanded(child: _controls(context, track)),
+                                  ],
+                                )
+                              else ...[
+                                const SizedBox(height: 12),
+                                _artwork(track, size),
+                                const SizedBox(height: 24),
+                                _controls(context, track),
                               ],
-                            ),
+                              const SizedBox(height: 4),
+                            ],
                           ),
                         ),
                       ),
-                    );
-                  },
-                ),
+                    ),
+                  );
+                },
               ),
             ),
           );

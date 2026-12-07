@@ -103,9 +103,11 @@ class UiPreferences {
     this.searchHistory = const {},
     this.lastAudibleVolume = const {},
     this.shortcutOverrides = const {},
+    this.motionIntensity = 'standard',
   });
 
   final String theme;
+  final String motionIntensity;
   final int width;
   final int height;
   final bool maximized, fullscreen, minimized;
@@ -135,6 +137,7 @@ class UiPreferences {
 
   factory UiPreferences.fromJson(Map<String, dynamic> json) {
     final theme = json['theme'];
+    final intensity = json['motionIntensity'];
     final width = json['width'];
     final height = json['height'];
     final histories = <String, List<String>>{};
@@ -187,6 +190,10 @@ class UiPreferences {
       theme: ['system', 'light', 'dark'].contains(theme)
           ? theme as String
           : 'system',
+      motionIntensity:
+          const ['minimal', 'standard', 'expressive'].contains(intensity)
+          ? intensity as String
+          : 'standard',
       width: width is int && width >= 720 && width <= 7680 ? width : 1280,
       height: height is int && height >= 540 && height <= 4320 ? height : 720,
       maximized: json['maximized'] == true,
@@ -201,6 +208,7 @@ class UiPreferences {
 
   Map<String, Object> toJson() => {
     'theme': theme,
+    'motionIntensity': motionIntensity,
     'width': width,
     'height': height,
     'maximized': maximized,
@@ -260,6 +268,10 @@ class UiPreferencesStore {
 
   Future<void> setTheme(String theme) =>
       _save(UiPreferences.fromJson({...value.toJson(), 'theme': theme}));
+
+  Future<void> setMotionIntensity(String intensity) => _save(
+    UiPreferences.fromJson({...value.toJson(), 'motionIntensity': intensity}),
+  );
 
   Future<void> setWindow(Map<String, dynamic> window) => _save(
     UiPreferences.fromJson({

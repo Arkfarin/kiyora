@@ -17,6 +17,7 @@ import 'downloads_view.dart';
 import 'release_updates.dart';
 import '../../core/notifications/user_error.dart';
 import '../../core/theme/kiyora_theme.dart';
+import '../../core/theme/kiyora_motion.dart';
 
 class SettingsView extends StatefulWidget {
   const SettingsView({
@@ -24,6 +25,8 @@ class SettingsView extends StatefulWidget {
     required this.backend,
     required this.themeMode,
     required this.onThemeChanged,
+    this.motionIntensity = KiyoraMotionIntensity.standard,
+    this.onMotionIntensityChanged,
     this.onLogin,
     this.mobile = false,
     this.shortcutRegistry,
@@ -32,6 +35,8 @@ class SettingsView extends StatefulWidget {
   final BackendController backend;
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeChanged;
+  final KiyoraMotionIntensity motionIntensity;
+  final ValueChanged<KiyoraMotionIntensity>? onMotionIntensityChanged;
   final VoidCallback? onLogin;
   final bool mobile;
   final MusicShortcutRegistry? shortcutRegistry;
@@ -419,6 +424,25 @@ class _SettingsViewState extends State<SettingsView> {
                 ],
                 onChanged: (value) {
                   if (value != null) widget.onThemeChanged(value);
+                },
+              ),
+              DropdownButtonFormField<KiyoraMotionIntensity>(
+                key: ValueKey(widget.motionIntensity),
+                initialValue: widget.motionIntensity,
+                isExpanded: true,
+                decoration: const InputDecoration(
+                  labelText: 'Интенсивность анимаций',
+                ),
+                items: [
+                  for (final intensity in KiyoraMotionIntensity.values)
+                    DropdownMenuItem(
+                      value: intensity,
+                      child: Text(intensity.label),
+                    ),
+                ],
+                onChanged: (value) {
+                  if (value != null)
+                    widget.onMotionIntensityChanged?.call(value);
                 },
               ),
               if (!widget.mobile) ...[

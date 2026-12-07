@@ -1,6 +1,8 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'kiyora_motion.dart';
+
 /// OLED Blue surfaces. Album artwork retains its original colours.
 @immutable
 class KiyoraColors extends ThemeExtension<KiyoraColors> {
@@ -174,7 +176,10 @@ abstract final class KiyoraTypography {
   static const bodyLineHeight = 1.4;
 }
 
-ThemeData kiyoraTheme(Brightness brightness) {
+ThemeData kiyoraTheme(
+  Brightness brightness, {
+  KiyoraMotionIntensity motion = KiyoraMotionIntensity.standard,
+}) {
   final isDark = brightness == Brightness.dark;
   final tokens = isDark ? KiyoraColors.dark : KiyoraColors.light;
   final primary = isDark ? KiyoraColors.accent : const Color(0xFF1D4ED8);
@@ -221,7 +226,7 @@ ThemeData kiyoraTheme(Brightness brightness) {
     canvasColor: tokens.canvas,
     dividerColor: tokens.border,
     disabledColor: secondaryText.withValues(alpha: 0.42),
-    extensions: [tokens],
+    extensions: [tokens, KiyoraMotion(motion)],
     splashFactory: NoSplash.splashFactory,
     visualDensity: VisualDensity.standard,
     typography: Typography.material2021(platform: TargetPlatform.android),
