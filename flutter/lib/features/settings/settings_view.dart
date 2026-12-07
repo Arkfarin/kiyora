@@ -10,13 +10,18 @@ import '../../core/bridge/generated/api/offline.dart' as offline;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import '../../core/state/music_data_preferences.dart';
+import '../../core/state/music_data_scope.dart';
 import '../../core/shortcuts/music_shortcuts.dart';
 import 'shortcut_settings.dart';
+import 'audio_controls_page.dart';
 import 'music_data_settings.dart';
+import 'discord_presence_settings.dart';
 import 'profile_menu.dart';
 import 'diagnostics_view.dart';
 import 'downloads_view.dart';
 import 'release_updates.dart';
+import '../stats/kiyora_wrapped_page.dart';
+import '../stats/smart_playlists_page.dart';
 import '../../core/notifications/user_error.dart';
 import '../../core/theme/kiyora_theme.dart';
 import '../../core/theme/kiyora_motion.dart';
@@ -525,6 +530,22 @@ class _SettingsViewState extends State<SettingsView> {
                           'Иначе сохраняется обычный Gapless. Настройки локальны для профиля.',
                 style: Theme.of(context).textTheme.bodySmall,
               ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.equalizer_rounded),
+                title: const Text('Эквалайзер и таймер сна'),
+                subtitle: const Text(
+                  '10-полосная настройка звука, пресеты, автоматическая пауза',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: !b.hasLibrary || b.switchingProfile
+                    ? null
+                    : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => AudioControlsPage(backend: b),
+                        ),
+                      ),
+              ),
               const Divider(height: KiyoraMetrics.space32),
               _title('Хранилище и загрузки'),
               ListTile(
@@ -614,10 +635,52 @@ class _SettingsViewState extends State<SettingsView> {
                 child: const Text('Очистить незакреплённые файлы'),
               ),
               const Divider(height: KiyoraMetrics.space32),
+              _title('Музыкальная статистика'),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.insights_outlined),
+                title: const Text('KIYORA Wrapped'),
+                subtitle: const Text(
+                  'Треки, исполнители, альбомы и активность по реальным прослушиваниям',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: !b.hasLibrary || b.switchingProfile
+                    ? null
+                    : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => KiyoraWrappedPage(backend: b),
+                        ),
+                      ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.auto_awesome_outlined),
+                title: const Text('Умные плейлисты'),
+                subtitle: const Text(
+                  'Подбор музыки по жанру, исполнителю, истории и доступности офлайн',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: !b.hasLibrary || b.switchingProfile
+                    ? null
+                    : () => Navigator.of(context).push<void>(
+                        MaterialPageRoute<void>(
+                          builder: (_) => SmartPlaylistsPage(
+                            backend: b,
+                            storageDirectory: MusicDataScope.maybeOf(context)
+                                ?.cacheDirectory,
+                          ),
+                        ),
+                      ),
+              ),
+              const Divider(height: KiyoraMetrics.space32),
               MusicDataSettings(
                 preferences: widget.musicDataPreferences,
                 onChanged: widget.onMusicDataPreferencesChanged ?? (_) {},
               ),
+              if (!widget.mobile) ...[
+                const Divider(height: KiyoraMetrics.space32),
+                DiscordPresenceSettings(backend: b),
+              ],
               const Divider(height: KiyoraMetrics.space32),
               _title('Синхронизация'),
               ListTile(

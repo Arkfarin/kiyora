@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
+import 'package:kiyora/core/bridge/generated/api/music_intelligence.dart' as mi;
+import 'package:kiyora/core/state/music_data_preferences.dart';
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
@@ -13,6 +15,52 @@ import 'package:kiyora/features/lyrics/lyrics_view.dart';
 import 'backend_controller_test.dart' show TestApi;
 
 class LyricsApi extends TestApi {
+  final candidateReads =
+      <(String, Completer<List<mi.ExternalLyricsCandidate>>)>[];
+  final parsed = <(String, String)>[];
+  @override
+  Future<mi.MusicIntelligenceStatus>
+  crateApiMusicIntelligenceMusicIntelligenceStatus({
+    required String sessionId,
+  }) async => const mi.MusicIntelligenceStatus(
+    configured: true,
+    enabled: true,
+    settings: mi.MusicIntelligenceSettings(
+      lrclib: true,
+      musicBrainz: false,
+      coverArtArchive: false,
+      wikidata: false,
+      wikimedia: false,
+    ),
+  );
+  @override
+  Future<List<mi.ExternalLyricsCandidate>>
+  crateApiMusicIntelligenceLookupExternalLyricsCandidates({
+    required String sessionId,
+    required String trackId,
+    required mi.LookupPriority priority,
+  }) {
+    final reply = Completer<List<mi.ExternalLyricsCandidate>>();
+    candidateReads.add((trackId, reply));
+    return reply.future;
+  }
+
+  @override
+  Future<content.Lyrics> crateApiContentParseLyrics({
+    required String text,
+    required String format,
+  }) async {
+    parsed.add((text, format));
+    return content.Lyrics(
+      lines: [
+        content.LyricLine(
+          text: text,
+          startMs: format == 'lrc' ? BigInt.from(3420) : null,
+        ),
+      ],
+    );
+  }
+
   final reads = <(String, Completer<content.Lyrics?>)>[];
   final seeks = <api.Transport>[];
   int embeddedReads = 0;
@@ -70,15 +118,135 @@ void main() {
     backend.playback.value = native.playbackState;
   }
 
-  Widget page() => MaterialApp(
+  Widget page({
+    MusicDataPreferences preferences = const MusicDataPreferences(),
+  }) => MaterialApp(
     theme: kiyoraTheme(Brightness.dark),
-    home: Scaffold(body: LyricsView(backend: backend)),
+    home: Scaffold(
+      body: LyricsView(backend: backend, musicData: preferences),
+    ),
   );
   content.Lyrics lyrics(String text, {bool timed = false}) => content.Lyrics(
     lines: [
       content.LyricLine(text: text, startMs: timed ? BigInt.from(1000) : null),
     ],
   );
+
+  mi.ExternalLyricsCandidate candidate(String id, {bool timed = false}) =>
+      mi.ExternalLyricsCandidate(
+        id: id,
+        title: 'Song $id',
+        artist: 'Artist',
+        album: 'Album $id',
+        durationMs: BigInt.from(10000),
+        lyrics: mi.ExternalLyrics(
+          plain: timed ? null : 'Plain $id',
+          synced: timed ? '[00:03.42]Timed $id' : null,
+          instrumental: false,
+          source: mi.EnrichmentSource(
+            provider: 'LRCLIB',
+            url: 'https://lrclib.net/api/get/$id',
+            attribution: 'LRCLIB',
+          ),
+        ),
+      );
+
+  testWidgets('provider opt-out blocks manual candidate lookup', (
+    tester,
+  ) async {
+    play('one');
+    await tester.pumpWidget(
+      page(
+        preferences: const MusicDataPreferences(
+          disabledProviders: {MusicDataProvider.lrclib},
+        ),
+      ),
+    );
+    await tester.pump();
+    native.reads.single.$2.complete(null);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Найти текст автоматически'));
+    await tester.pumpAndSettle();
+    expect(native.candidateReads, isEmpty);
+    expect(find.textContaining('LRCLIB отключён'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('same-track profile switch clears old candidate response', (
+    tester,
+  ) async {
+    play('one');
+    await tester.pumpWidget(page());
+    await tester.pump();
+    native.reads.single.$2.complete(null);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Найти текст автоматически'));
+    await tester.pump();
+    backend.session = const api.Session(
+      profileId: 'second',
+      sessionId: 'second-session',
+    );
+    backend.clearError();
+    await tester.pump();
+    expect(native.reads, hasLength(2));
+    native.reads.last.$2.complete(lyrics('New profile text'));
+    native.candidateReads.single.$2.complete([candidate('1')]);
+    await tester.pumpAndSettle();
+    expect(find.text('Song 1'), findsNothing);
+    expect(find.text('New profile text'), findsOneWidget);
+    expect(native.parsed, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'manual search waits for actual candidate selection and plain stays untimed',
+    (tester) async {
+      play('one');
+      await tester.pumpWidget(page());
+      await tester.pump();
+      native.reads.single.$2.complete(null);
+      await tester.pumpAndSettle();
+      expect(native.candidateReads, isEmpty);
+      await tester.tap(find.text('Найти текст автоматически'));
+      await tester.pump();
+      native.candidateReads.single.$2.complete([
+        candidate('1', timed: true),
+        candidate('2'),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('Song 1'), findsOneWidget);
+      expect(find.text('Song 2'), findsOneWidget);
+      expect(native.parsed, isEmpty);
+      await tester.tap(find.text('Song 2'));
+      await tester.pumpAndSettle();
+      expect(native.parsed, [('Plain 2', 'plain')]);
+      expect(find.text('Plain 2'), findsOneWidget);
+      await tester.tap(find.text('Plain 2'));
+      expect(native.seeks, isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('stale candidate reply after switching song is ignored', (
+    tester,
+  ) async {
+    play('one');
+    await tester.pumpWidget(page());
+    await tester.pump();
+    native.reads.single.$2.complete(null);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Найти текст автоматически'));
+    await tester.pump();
+    play('two');
+    await tester.pump();
+    native.reads.last.$2.complete(lyrics('Current song'));
+    native.candidateReads.single.$2.complete([candidate('1')]);
+    await tester.pumpAndSettle();
+    expect(find.text('Song 1'), findsNothing);
+    expect(find.text('Current song'), findsOneWidget);
+    expect(native.parsed, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'library changes refresh lyrics without changing the playing track',

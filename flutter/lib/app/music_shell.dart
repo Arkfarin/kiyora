@@ -30,6 +30,7 @@ import '../features/queue/queue_view.dart';
 import '../features/settings/settings_view.dart';
 import '../features/settings/shortcut_settings.dart';
 import '../features/settings/profile_menu.dart';
+import '../features/stats/smart_playlists_page.dart';
 
 enum ContextPanel { playing, queue, lyrics }
 
@@ -57,6 +58,7 @@ class MusicShell extends StatefulWidget {
     this.onMotionIntensityChanged,
     this.musicDataPreferences = const MusicDataPreferences(),
     this.onMusicDataPreferencesChanged,
+    this.musicDataCacheDirectory,
     this.searchHistory = const [],
     this.onSearchHistoryChanged,
     this.lastAudibleVolume = 0.7,
@@ -73,6 +75,7 @@ class MusicShell extends StatefulWidget {
   final ValueChanged<KiyoraMotionIntensity>? onMotionIntensityChanged;
   final MusicDataPreferences musicDataPreferences;
   final ValueChanged<MusicDataPreferences>? onMusicDataPreferencesChanged;
+  final String? musicDataCacheDirectory;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
   final DesktopLayout desktopLayout;
@@ -335,7 +338,12 @@ class _MusicShellState extends State<MusicShell> {
   Widget _panelContent(ContextPanel panel, {bool mobile = false}) =>
       switch (panel) {
         ContextPanel.queue => QueueView(backend: b),
-        ContextPanel.lyrics => LyricsView(backend: b, transport: mobile),
+        ContextPanel.lyrics => LyricsView(
+          backend: b,
+          transport: mobile,
+          musicData: widget.musicDataPreferences,
+          cacheDirectory: widget.musicDataCacheDirectory,
+        ),
         ContextPanel.playing => ValueListenableBuilder(
           valueListenable: b.currentTrack,
           builder: (context, track, _) => ListView(
@@ -1026,6 +1034,32 @@ class _MusicShellState extends State<MusicShell> {
                                                     _go(Destination.favorites),
                                                 icon: const Icon(
                                                   Icons.favorite,
+                                                ),
+                                              ),
+                                              IconButton(
+                                                tooltip: 'Умные плейлисты',
+                                                onPressed:
+                                                    b.hasLibrary &&
+                                                        !b.switchingProfile
+                                                    ? () =>
+                                                          Navigator.of(
+                                                            context,
+                                                          ).push<void>(
+                                                            MaterialPageRoute<
+                                                              void
+                                                            >(
+                                                              builder: (_) =>
+                                                                  SmartPlaylistsPage(
+                                                                    backend: b,
+                                                                    storageDirectory:
+                                                                        widget
+                                                                            .musicDataCacheDirectory,
+                                                                  ),
+                                                            ),
+                                                          )
+                                                    : null,
+                                                icon: const Icon(
+                                                  Icons.auto_awesome_outlined,
                                                 ),
                                               ),
                                             ] else

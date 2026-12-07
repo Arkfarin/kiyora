@@ -15,6 +15,9 @@ import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
 import 'core/state/library_bootstrap.dart';
 import 'core/state/music_data_preferences.dart';
+import 'core/state/music_network_policy.dart';
+import 'core/state/music_data_scope.dart';
+import 'core/bridge/generated/api/music_intelligence.dart' as mi;
 import 'core/notifications/diagnostics.dart';
 import 'core/notifications/user_error.dart';
 import 'core/performance/frame_monitor.dart';
@@ -57,19 +60,20 @@ class _KiyoraAppState extends State<KiyoraApp> {
   Timer? _windowSaveTimer;
   bool _windowSaveRunning = false;
   bool _windowSaveNeedsRetry = false;
-  String? _pendingWidgetTrack;
-  String? _pendingWidgetToken;
-  String? _processedWidgetToken;
   bool _widgetFavoriteBusy = false;
+  bool _widgetFavoritePending = false;
   int _widgetFavoriteStateGeneration = 0;
+  Timer? _widgetFavoriteSyncRetry;
+  String? _musicDataSession;
+  int _musicDataRevision = 0;
 
   static final _uuidPattern = RegExp(
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
   );
 
   Future<dynamic> _onHostCall(MethodCall call) async {
-    if (call.method == 'widgetFavorite') {
-      _receiveWidgetFavorite(call.arguments);
+    if (call.method == 'widgetFavoriteAvailable') {
+      unawaited(_consumeWidgetFavorite());
       return null;
     }
     throw MissingPluginException(
@@ -77,101 +81,98 @@ class _KiyoraAppState extends State<KiyoraApp> {
     );
   }
 
-  void _receiveWidgetFavorite(Object? raw) {
-    if (raw is! Map) return;
-    final id = raw['trackId'];
-    final token = raw['token'];
-    if (id is! String ||
-        token is! String ||
-        !_uuidPattern.hasMatch(id) ||
-        !_uuidPattern.hasMatch(token) ||
-        token == _processedWidgetToken ||
-        token == _pendingWidgetToken) {
-      return;
-    }
-    _pendingWidgetTrack = id;
-    _pendingWidgetToken = token;
-    unawaited(_applyWidgetFavorite());
-  }
-
   Future<void> _consumeWidgetFavorite() async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid || !mounted) return;
+    _widgetFavoritePending = true;
+    if (_widgetFavoriteBusy || widget.backend.session == null ||
+        widget.backend.switchingProfile || !widget.backend.hasLibrary ||
+        widget.backend.currentTrack.value == null) return;
+    _widgetFavoriteBusy = true;
     try {
-      final request = await _host.invokeMapMethod<String, String>(
-        'consumeWidgetFavorite',
-      );
-      _receiveWidgetFavorite(request);
+      while (_widgetFavoritePending && mounted) {
+        _widgetFavoritePending = false;
+        final requests = await _host.invokeListMethod<dynamic>(
+          'consumeWidgetFavorite',
+        );
+        for (final request in requests ?? const []) {
+          if (!mounted) return;
+          await _applyWidgetFavorite(request);
+        }
+      }
     } catch (_) {
       // Widget state is optional; playback and profile restoration continue.
+    } finally {
+      _widgetFavoriteBusy = false;
+      if (_widgetFavoritePending && mounted) {
+        unawaited(_consumeWidgetFavorite());
+      }
     }
   }
 
   void _widgetTrackChanged() {
-    unawaited(_applyWidgetFavorite());
+    if (_widgetFavoritePending) unawaited(_consumeWidgetFavorite());
     unawaited(_syncWidgetFavoriteState());
   }
 
-  Future<void> _applyWidgetFavorite() async {
-    if (!Platform.isAndroid || _widgetFavoriteBusy) return;
-    final trackId = _pendingWidgetTrack;
-    final token = _pendingWidgetToken;
+  Future<void> _applyWidgetFavorite(Object? raw) async {
+    if (raw is! Map) return;
+    final trackId = raw['trackId'];
+    final owner = raw['owner'];
+    final profile = raw['profileId'];
+    final session = raw['sessionId'];
+    final token = raw['token'];
+    if (trackId is! String || owner is! String || profile is! String ||
+        session is! String || token is! String ||
+        ![trackId, owner, profile, session, token].every(_uuidPattern.hasMatch)) return;
     final backend = widget.backend;
-    final session = backend.session?.sessionId;
-    if (trackId == null ||
-        token == null ||
-        session == null ||
-        backend.switchingProfile ||
-        !backend.hasLibrary) {
-      return;
-    }
-    final current = backend.currentTrack.value;
-    if (current == null) return; // May be restoring the last playback snapshot.
-    if (current.id != trackId) {
-      // A widget command from a previous profile or a replaced track cannot
-      // mutate the newly selected profile's local library.
-      _pendingWidgetTrack = null;
-      _pendingWidgetToken = null;
-      return;
-    }
-    _widgetFavoriteBusy = true;
+    bool current() => mounted && !backend.switchingProfile &&
+        backend.hasLibrary && backend.session?.sessionId == session &&
+        backend.session?.profileId == profile && backend.currentTrack.value?.id == trackId;
+    if (!current()) return;
     try {
       final liked = await backend.isFavorite(trackId);
-      if (backend.session?.sessionId != session ||
-          backend.currentTrack.value?.id != trackId ||
-          _pendingWidgetToken != token) {
-        return;
-      }
+      if (!current()) return;
+      final valid = await _host.invokeMethod<bool>('widgetFavoriteCurrent', {
+        'owner': owner, 'trackId': trackId, 'profileId': profile, 'sessionId': session,
+      });
+      if (valid != true || !current()) return;
       await setTrackFavorite(backend, trackId, !liked);
-      _processedWidgetToken = token;
       await _syncWidgetFavoriteState();
     } catch (error) {
-      if (backend.session?.sessionId == session) backend.reportError(error);
-    } finally {
-      if (_pendingWidgetToken == token) {
-        _pendingWidgetTrack = null;
-        _pendingWidgetToken = null;
-      }
-      _widgetFavoriteBusy = false;
+      if (current()) backend.reportError(error);
     }
   }
 
-  Future<void> _syncWidgetFavoriteState() async {
-    if (!Platform.isAndroid) return;
+  Future<void> _syncWidgetFavoriteState({bool retry = true}) async {
+    if (!Platform.isAndroid || !mounted) return;
+    _widgetFavoriteSyncRetry?.cancel();
     final generation = ++_widgetFavoriteStateGeneration;
     final backend = widget.backend;
     final session = backend.session?.sessionId;
+    final profile = backend.session?.profileId;
     final track = backend.currentTrack.value;
-    if (track == null || session == null || !backend.hasLibrary) return;
+    if (track == null || session == null || profile == null || !backend.hasLibrary || backend.switchingProfile) return;
     try {
+      final target = {'trackId': track.id, 'profileId': profile, 'sessionId': session};
+      final owner = await _host.invokeMethod<String>('widgetFavoriteTarget', target);
+      if (owner == null) {
+        if (retry && mounted && generation == _widgetFavoriteStateGeneration) {
+          _widgetFavoriteSyncRetry = Timer(const Duration(seconds: 1), () {
+            unawaited(_syncWidgetFavoriteState(retry: false));
+          });
+        }
+        return;
+      }
       final liked = await backend.isFavorite(track.id);
       if (!mounted ||
           generation != _widgetFavoriteStateGeneration ||
-          backend.session?.sessionId != session ||
+          backend.session?.sessionId != session || backend.session?.profileId != profile || backend.switchingProfile ||
           backend.currentTrack.value?.id != track.id) {
         return;
       }
       await _host.invokeMethod<void>('widgetFavoriteState', {
-        'trackId': track.id,
+        ...target,
+        'owner': owner,
         'liked': liked,
       });
     } catch (_) {
@@ -226,7 +227,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
   }
 
   void _showLocalProfile() {
-    if (Platform.isAndroid) unawaited(_applyWidgetFavorite());
+    _observeMusicDataSession();
+    if (Platform.isAndroid && _widgetFavoritePending) unawaited(_consumeWidgetFavorite());
     if (!mounted || !_loading || widget.backend.session == null) return;
     // Local data is usable as soon as api.initialize returns. Remaining
     // snapshot, auth status and network work can continue without holding a
@@ -317,6 +319,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
         windowHandle: window == null ? null : BigInt.from(window),
       );
       _startupStage('backend_ready');
+      _observeMusicDataSession();
       if (Platform.isAndroid) {
         await _consumeWidgetFavorite();
         unawaited(_syncWidgetFavoriteState());
@@ -407,6 +410,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
 
   @override
   void dispose() {
+    _widgetFavoriteSyncRetry?.cancel();
     if (Platform.isAndroid) {
       _host.setMethodCallHandler(null);
       widget.backend.currentTrack.removeListener(_widgetTrackChanged);
@@ -466,10 +470,72 @@ class _KiyoraAppState extends State<KiyoraApp> {
         throw const FileSystemException('Preferences unavailable');
       await store.setMusicData(preferences);
       if (mounted) setState(() {});
+      _musicDataSession = null;
+      _observeMusicDataSession();
     } catch (_) {
       _reportPreferencesError(
         'Не удалось сохранить настройки музыкальных данных.',
       );
+    }
+  }
+
+  void _observeMusicDataSession() {
+    if (!mounted || !_bridgeReady) return;
+    final session = widget.backend.session?.sessionId;
+    if (session == _musicDataSession) return;
+    _musicDataSession = session;
+    final generation = ++_musicDataRevision;
+    if (session != null && _preferences != null) {
+      unawaited(_configureMusicData(session, generation));
+    }
+  }
+
+  Future<void> _configureMusicData(String session, int generation) async {
+    final preferences = _preferences?.value.musicData;
+    if (preferences == null) return;
+    final allowed = await MusicNetworkPolicy.allowsExternalLookup(preferences);
+    if (!mounted ||
+        generation != _musicDataRevision ||
+        widget.backend.session?.sessionId != session)
+      return;
+    final artist =
+        allowed && (preferences.artistPhotos || preferences.extraInfo);
+    final release = allowed && (preferences.albumArt || artist);
+    final musicBrainz =
+        release && preferences.providerEnabled(MusicDataProvider.musicBrainz);
+    final settings = mi.MusicIntelligenceSettings(
+      lrclib: preferences.providerEnabled(MusicDataProvider.lrclib),
+      musicBrainz: musicBrainz,
+      coverArtArchive:
+          allowed &&
+          preferences.albumArt &&
+          musicBrainz &&
+          preferences.providerEnabled(MusicDataProvider.coverArtArchive),
+      wikidata:
+          artist &&
+          musicBrainz &&
+          preferences.providerEnabled(MusicDataProvider.wikidata),
+      wikimedia:
+          allowed &&
+          preferences.artistPhotos &&
+          musicBrainz &&
+          preferences.providerEnabled(MusicDataProvider.commons),
+    );
+    try {
+      await mi.configureMusicIntelligence(
+        sessionId: session,
+        settings: settings,
+      );
+    } catch (error) {
+      // Enrichment is optional; failure does not stop the local library/audio.
+      if (mounted &&
+          generation == _musicDataRevision &&
+          widget.backend.session?.sessionId == session &&
+          preferences.enabled) {
+        _reportPreferencesError(
+          'Не удалось включить внешние музыкальные источники.',
+        );
+      }
     }
   }
 
@@ -589,52 +655,64 @@ class _KiyoraAppState extends State<KiyoraApp> {
             builder: (context, _) {
               final profileId = widget.backend.session?.profileId;
               return widget.backend.hasLibrary
-                  ? InitialLibraryGate(
-                      key: ValueKey(
-                        'bootstrap-${widget.backend.session?.sessionId}',
-                      ),
-                      backend: widget.backend,
-                      child: MusicShell(
-                        key: ValueKey(widget.backend.session?.sessionId),
+                  ? MusicDataScope(
+                      preferences:
+                          _preferences?.value.musicData ??
+                          const MusicDataPreferences(),
+                      cacheDirectory: _preferences?.file.parent.path,
+                      child: InitialLibraryGate(
+                        key: ValueKey(
+                          'bootstrap-${widget.backend.session?.sessionId}',
+                        ),
                         backend: widget.backend,
-                        themeMode: _theme,
-                        onThemeChanged: _changeTheme,
-                        motionIntensity: _motion,
-                        onMotionIntensityChanged: _changeMotion,
-                        musicDataPreferences:
-                            _preferences?.value.musicData ??
-                            const MusicDataPreferences(),
-                        onMusicDataPreferencesChanged: (preferences) =>
-                            unawaited(_changeMusicData(preferences)),
-                        desktopLayout:
-                            _preferences?.value.desktopLayouts[profileId] ??
-                            const DesktopLayout(),
-                        onDesktopLayoutChanged: (layout) {
-                          if (profileId != null && Platform.isLinux) {
-                            unawaited(_saveDesktopLayout(profileId, layout));
-                          }
-                        },
-                        searchHistory:
-                            _preferences?.value.searchHistory[profileId] ??
-                            const [],
-                        lastAudibleVolume:
-                            _preferences?.value.lastAudibleVolume[profileId] ??
-                            0.7,
-                        onLastAudibleVolumeChanged: (gain) {
-                          if (profileId != null) {
-                            unawaited(
-                              _rememberLastAudibleVolume(profileId, gain),
-                            );
-                          }
-                        },
-                        onSearchHistoryChanged: (queries) {
-                          if (profileId != null)
-                            unawaited(_changeSearchHistory(profileId, queries));
-                        },
-                        shortcutOverrides:
-                            _preferences?.value.shortcutOverrides ?? const {},
-                        onShortcutOverridesChanged: (bindings) =>
-                            unawaited(_changeShortcuts(bindings)),
+                        child: MusicShell(
+                          key: ValueKey(widget.backend.session?.sessionId),
+                          backend: widget.backend,
+                          themeMode: _theme,
+                          onThemeChanged: _changeTheme,
+                          motionIntensity: _motion,
+                          onMotionIntensityChanged: _changeMotion,
+                          musicDataPreferences:
+                              _preferences?.value.musicData ??
+                              const MusicDataPreferences(),
+                          musicDataCacheDirectory:
+                              _preferences?.file.parent.path,
+                          onMusicDataPreferencesChanged: (preferences) =>
+                              unawaited(_changeMusicData(preferences)),
+                          desktopLayout:
+                              _preferences?.value.desktopLayouts[profileId] ??
+                              const DesktopLayout(),
+                          onDesktopLayoutChanged: (layout) {
+                            if (profileId != null && Platform.isLinux) {
+                              unawaited(_saveDesktopLayout(profileId, layout));
+                            }
+                          },
+                          searchHistory:
+                              _preferences?.value.searchHistory[profileId] ??
+                              const [],
+                          lastAudibleVolume:
+                              _preferences
+                                  ?.value
+                                  .lastAudibleVolume[profileId] ??
+                              0.7,
+                          onLastAudibleVolumeChanged: (gain) {
+                            if (profileId != null) {
+                              unawaited(
+                                _rememberLastAudibleVolume(profileId, gain),
+                              );
+                            }
+                          },
+                          onSearchHistoryChanged: (queries) {
+                            if (profileId != null)
+                              unawaited(
+                                _changeSearchHistory(profileId, queries),
+                              );
+                          },
+                          shortcutOverrides:
+                              _preferences?.value.shortcutOverrides ?? const {},
+                          onShortcutOverridesChanged: (bindings) =>
+                              unawaited(_changeShortcuts(bindings)),
+                        ),
                       ),
                     )
                   : Scaffold(

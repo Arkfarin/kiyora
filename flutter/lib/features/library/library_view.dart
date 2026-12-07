@@ -11,12 +11,14 @@ import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/music_data_scope.dart';
 import '../../core/state/paged_query.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/theme/kiyora_theme.dart';
 import '../../core/widgets/kiyora_controls.dart';
 import '../player/player.dart';
+import '../stats/smart_playlists_page.dart';
 import 'track_actions.dart';
 
 enum LibraryFilter { tracks, playlists, albums, artists, downloaded }
@@ -104,6 +106,18 @@ class _LibraryViewState extends State<LibraryView> {
   int _favoriteFetchEpoch = 0;
   int _favoriteEditToken = 0;
   BackendController get b => widget.backend;
+  void _openSmartPlaylists() {
+    if (!b.hasLibrary || b.switchingProfile) return;
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => SmartPlaylistsPage(
+          backend: b,
+          storageDirectory: MusicDataScope.maybeOf(context)?.cacheDirectory,
+        ),
+      ),
+    );
+  }
+
   String? _lastSession;
   api.Session? _owner;
   bool _selecting = false;
@@ -1214,6 +1228,13 @@ class _LibraryViewState extends State<LibraryView> {
                           icon: const Icon(Icons.add),
                         ),
                         IconButton(
+                          tooltip: 'Умные плейлисты',
+                          onPressed: b.hasLibrary && !b.switchingProfile
+                              ? _openSmartPlaylists
+                              : null,
+                          icon: const Icon(Icons.auto_awesome_outlined),
+                        ),
+                        IconButton(
                           tooltip: 'Импорт музыки',
                           onPressed: () => widget.navigation.go(
                             const MusicLocation(Destination.imports),
@@ -1244,6 +1265,17 @@ class _LibraryViewState extends State<LibraryView> {
                             label: const Text('Плейлист'),
                             onPressed: () =>
                                 createPlaylist(context, b, widget.navigation),
+                          ),
+                          const SizedBox(width: KiyoraMetrics.space8),
+                          ActionChip(
+                            avatar: const Icon(
+                              Icons.auto_awesome_outlined,
+                              size: 20,
+                            ),
+                            label: const Text('Умные'),
+                            onPressed: b.hasLibrary && !b.switchingProfile
+                                ? _openSmartPlaylists
+                                : null,
                           ),
                           const SizedBox(width: KiyoraMetrics.space8),
                           ActionChip(

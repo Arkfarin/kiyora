@@ -4,9 +4,11 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/music_data_scope.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/theme/kiyora_theme.dart';
 import '../../core/widgets/artwork.dart';
+import 'track_enrichment.dart';
 
 /// Details are built from the local projection. Unavailable fields are omitted;
 /// the UI must never infer sample rate, channel count or listening statistics.
@@ -259,6 +261,7 @@ class TrackDetails extends StatelessWidget {
           for (final (name, value) in fields)
             if (technical.contains(name)) _field(context, name, value),
         ],
+        TrackEnrichment(backend: backend, track: detail),
         const SizedBox(height: KiyoraMetrics.space24),
       ],
     );
@@ -295,32 +298,48 @@ Future<void> showTrackDetailsSheet(
   VoidCallback? onEdit,
   VoidCallback? onOffline,
   ValueChanged<bool>? onFavorite,
-}) => showModalBottomSheet<void>(
-  context: context,
-  useSafeArea: true,
-  isScrollControlled: true,
-  showDragHandle: true,
-  builder: (context) => DraggableScrollableSheet(
-    initialChildSize: 0.7,
-    minChildSize: 0.35,
-    maxChildSize: 1,
-    expand: false,
-    builder: (context, controller) => ListView(
-      controller: controller,
-      padding: const EdgeInsets.symmetric(horizontal: KiyoraMetrics.space20),
-      children: [
-        Text('Сведения', style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: KiyoraMetrics.space20),
-        TrackDetails(
-          backend: backend,
-          track: detail,
-          navigation: navigation,
-          onLyrics: onLyrics,
-          onEdit: onEdit,
-          onOffline: onOffline,
-          onFavorite: onFavorite,
+}) {
+  // Modal sheets are inserted into Navigator's overlay, above the ordinary
+  // library subtree. Capture the device-local opt-in policy explicitly so
+  // sheet lookups enforce the same policy as the desktop details panel.
+  final dataScope = MusicDataScope.maybeOf(context);
+  return showModalBottomSheet<void>(
+    context: context,
+    useSafeArea: true,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (context) {
+      final sheet = DraggableScrollableSheet(
+        initialChildSize: 0.7,
+        minChildSize: 0.35,
+        maxChildSize: 1,
+        expand: false,
+        builder: (context, controller) => ListView(
+          controller: controller,
+          padding: const EdgeInsets.symmetric(
+            horizontal: KiyoraMetrics.space20,
+          ),
+          children: [
+            Text('Сведения', style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: KiyoraMetrics.space20),
+            TrackDetails(
+              backend: backend,
+              track: detail,
+              navigation: navigation,
+              onLyrics: onLyrics,
+              onEdit: onEdit,
+              onOffline: onOffline,
+              onFavorite: onFavorite,
+            ),
+          ],
         ),
-      ],
-    ),
-  ),
-);
+      );
+      if (dataScope == null) return sheet;
+      return MusicDataScope(
+        preferences: dataScope.preferences,
+        cacheDirectory: dataScope.cacheDirectory,
+        child: sheet,
+      );
+    },
+  );
+}
