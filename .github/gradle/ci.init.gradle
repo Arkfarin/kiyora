@@ -1,0 +1,33 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+// Shared GitHub runners can receive HTTP 429 from Maven Central.
+def mirrorCentral = { repositories ->
+    repositories.withType(MavenArtifactRepository).all { repo ->
+        if (repo.url?.host in ['repo.maven.apache.org', 'repo1.maven.org'] &&
+                repo.url.path in ['/maven2', '/maven2/']) {
+            repo.url = URI.create('https://maven-central.storage-download.googleapis.com/maven2/')
+        }
+    }
+}
+
+gradle.beforeSettings { settings ->
+    def plugins = settings.pluginManagement.repositories
+    mirrorCentral(plugins)
+    mirrorCentral(settings.dependencyResolutionManagement.repositories)
+
+    // Flutter's included build otherwise uses only the default Plugin Portal.
+    if (settings.settingsDir == new File(System.getenv('RUNNER_TEMP'), 'flutter-sdk/packages/flutter_tools/gradle')) {
+        plugins.gradlePluginPortal {
+            content {
+                includeGroup('org.gradle.kotlin.kotlin-dsl')
+                includeGroup('org.gradle.kotlin')
+            }
+        }
+        plugins.mavenCentral()
+    }
+}
+
+gradle.beforeProject { project ->
+    mirrorCentral(project.buildscript.repositories)
+    mirrorCentral(project.repositories)
+}
