@@ -12,6 +12,7 @@ import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/widgets/selected_builder.dart';
 import '../library/track_actions.dart';
+import '../library/track_details.dart';
 
 String musicTime(int milliseconds) {
   final seconds = math.max(0, milliseconds ~/ 1000);
@@ -948,6 +949,22 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
           alignment: WrapAlignment.spaceBetween,
           runSpacing: 8,
           children: [
+            TextButton.icon(
+              onPressed: track == null
+                  ? null
+                  : () => showTrackDetailsSheet(
+                      context,
+                      b,
+                      track,
+                      navigation: widget.navigation,
+                      onFavorite: (liked) =>
+                          setTrackFavorite(b, track.id, liked),
+                      onLyrics: widget.openLyrics,
+                      onEdit: () => _openTrackActions(track),
+                    ),
+              icon: const Icon(Icons.info_outline),
+              label: const Text('Сведения'),
+            ),
             TextButton.icon(
               onPressed: widget.openLyrics,
               icon: const Icon(Icons.lyrics_outlined),

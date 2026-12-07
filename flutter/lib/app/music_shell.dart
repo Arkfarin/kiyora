@@ -11,13 +11,14 @@ import '../core/notifications/notice_presenter.dart';
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
 import '../core/theme/kiyora_theme.dart';
-import '../core/widgets/artwork.dart';
 import '../core/widgets/kiyora_brand.dart';
 import '../features/home/home_view.dart';
 import '../features/imports/import_view.dart';
 import '../features/imports/import_selection.dart';
 import '../features/library/library_view.dart';
 import '../features/library/track_actions.dart';
+import '../features/library/track_details.dart';
+import '../features/library/track_offline.dart';
 import '../features/lyrics/lyrics_view.dart';
 import '../features/onboarding/onboarding.dart';
 import '../features/player/player.dart';
@@ -310,31 +311,55 @@ class _MusicShellState extends State<MusicShell> {
         ContextPanel.playing => ValueListenableBuilder(
           valueListenable: b.currentTrack,
           builder: (context, track, _) => ListView(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(KiyoraMetrics.space20),
             children: [
               Text(
-                'Сейчас играет',
+                'Сейчас играет · Сведения',
                 style: Theme.of(context).textTheme.titleLarge,
               ),
-              const SizedBox(height: 24),
-              LayoutBuilder(
-                builder: (_, c) => MusicArtwork(
-                  sessionId: b.sessionId,
-                  trackId: track?.id,
-                  digest: track?.metadata.artworkDigest,
-                  size: c.maxWidth,
-                ),
+              const SizedBox(height: KiyoraMetrics.space20),
+              TrackDetails(
+                backend: b,
+                track: track,
+                navigation: _navigation,
+                onFavorite: track == null
+                    ? null
+                    : (liked) => setTrackFavorite(b, track.id, liked),
+                onLyrics: track == null
+                    ? null
+                    : () => _openPanel(ContextPanel.lyrics),
+                onEdit: track == null
+                    ? null
+                    : () => showTrackActions(
+                        context,
+                        b,
+                        _navigation,
+                        api.Track(
+                          id: track.id,
+                          revision: track.revision,
+                          title: track.metadata.title,
+                          artist: track.metadata.artist,
+                          album: track.metadata.album,
+                          durationMs: track.metadata.durationMs,
+                          artworkDigest: track.metadata.artworkDigest,
+                        ),
+                      ),
+                onOffline: track == null
+                    ? null
+                    : () => showTrackOffline(
+                        context,
+                        b,
+                        api.Track(
+                          id: track.id,
+                          revision: track.revision,
+                          title: track.metadata.title,
+                          artist: track.metadata.artist,
+                          album: track.metadata.album,
+                          durationMs: track.metadata.durationMs,
+                          artworkDigest: track.metadata.artworkDigest,
+                        ),
+                      ),
               ),
-              const SizedBox(height: 20),
-              Text(
-                track?.metadata.title ?? 'Выберите композицию',
-                style: Theme.of(context).textTheme.headlineSmall,
-              ),
-              Text(track?.metadata.artist ?? ''),
-              if (track?.metadata.album.isNotEmpty == true) ...[
-                const SizedBox(height: 24),
-                Text(track!.metadata.album),
-              ],
             ],
           ),
         ),
@@ -727,8 +752,10 @@ class _MusicShellState extends State<MusicShell> {
                                   ],
                                 ),
                               Expanded(
-                                child: rail &&
-                                        location.destination == Destination.search
+                                child:
+                                    rail &&
+                                        location.destination ==
+                                            Destination.search
                                     ? Column(
                                         children: [
                                           _mobileSearchField(),

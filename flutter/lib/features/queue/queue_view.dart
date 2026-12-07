@@ -11,6 +11,7 @@ import '../../core/state/paged_query.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../library/track_actions.dart' show setTrackFavorite;
+import '../library/track_details.dart';
 
 class QueueView extends StatefulWidget {
   const QueueView({super.key, required this.backend});
@@ -477,33 +478,60 @@ class _QueueViewState extends State<QueueView> {
                             ),
                           ),
                           PopupMenuButton<String>(
-                            enabled: editable,
+                            enabled: editable || track != null,
                             tooltip: 'Действия с композицией',
-                            onSelected: (action) =>
-                                _edit(generation, revision, switch (action) {
-                                  'up' => api.QueueEdit.move(
-                                    from: position,
-                                    to: position - 1,
-                                  ),
-                                  'down' => api.QueueEdit.move(
-                                    from: position,
-                                    to: position + 1,
-                                  ),
-                                  _ => api.QueueEdit.remove(index: position),
-                                }),
+                            onSelected: (action) {
+                              if (action == 'details') {
+                                if (track != null &&
+                                    _session ==
+                                        widget.backend.session?.sessionId) {
+                                  showTrackDetailsSheet(
+                                    context,
+                                    widget.backend,
+                                    track,
+                                    onFavorite: (liked) => setTrackFavorite(
+                                      widget.backend,
+                                      id,
+                                      liked,
+                                    ),
+                                  );
+                                }
+                                return;
+                              }
+                              if (!editable) return;
+                              _edit(generation, revision, switch (action) {
+                                'up' => api.QueueEdit.move(
+                                  from: position,
+                                  to: position - 1,
+                                ),
+                                'down' => api.QueueEdit.move(
+                                  from: position,
+                                  to: position + 1,
+                                ),
+                                _ => api.QueueEdit.remove(index: position),
+                              });
+                            },
                             itemBuilder: (_) => [
-                              if (position > 0)
+                              if (track != null)
                                 const PopupMenuItem(
+                                  value: 'details',
+                                  child: Text('Сведения'),
+                                ),
+                              if (position > 0)
+                                PopupMenuItem(
                                   value: 'up',
+                                  enabled: editable,
                                   child: Text('Переместить выше'),
                                 ),
                               if (position + 1 < (revision?.total.toInt() ?? 0))
-                                const PopupMenuItem(
+                                PopupMenuItem(
                                   value: 'down',
+                                  enabled: editable,
                                   child: Text('Переместить ниже'),
                                 ),
-                              const PopupMenuItem(
+                              PopupMenuItem(
                                 value: 'remove',
+                                enabled: editable,
                                 child: Text('Убрать из очереди'),
                               ),
                             ],

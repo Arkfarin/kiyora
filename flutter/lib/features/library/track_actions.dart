@@ -13,6 +13,7 @@ import '../../core/state/backend_controller.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/state/paged_query.dart';
 import 'track_offline.dart';
+import 'track_details.dart';
 
 /// Append the selected occurrences in one revision-checked bridge call. Run
 /// through the existing interactive lane, but fence again at actual dispatch:
@@ -676,6 +677,7 @@ Future<void> showTrackActions(
       ? localEdit
       : online || !sharedActions.contains(id);
   final actions = <(String, IconData, String)>[
+    ('details', Icons.info_outline, 'Сведения'),
     ('next', Icons.playlist_play, 'Воспроизвести следующим'),
     ('queue', Icons.queue_music, 'Добавить в очередь'),
     ('offline', Icons.download_outlined, 'Офлайн-доступ'),
@@ -776,6 +778,32 @@ Future<void> showTrackActions(
     return;
   }
   switch (action) {
+    case 'details':
+      try {
+        final detail = await content.track(
+          sessionId: sessionId,
+          trackId: track.id,
+        );
+        if (detail == null ||
+            !context.mounted ||
+            b.session?.sessionId != sessionId) {
+          return;
+        }
+        await showTrackDetailsSheet(
+          context,
+          b,
+          detail,
+          navigation: nav,
+          onFavorite: (liked) => setTrackFavorite(b, detail.id, liked),
+          onEdit: () => showDialog<void>(
+            context: context,
+            builder: (_) => _MetadataEditor(backend: b, track: track),
+          ),
+          onOffline: () => showTrackOffline(context, b, track),
+        );
+      } catch (error) {
+        if (b.session?.sessionId == sessionId) b.reportError(error);
+      }
     case 'offline':
       await showTrackOffline(context, b, track);
     case 'next':
