@@ -14,7 +14,17 @@ use vault_telegram::{
 };
 use zeroize::Zeroizing;
 mod artwork;
+mod audio_controls;
+pub use audio_controls::EqualizerStatus;
+#[cfg(target_os = "linux")]
+mod discord;
+mod discord_config;
+pub use discord_config::{
+    DiscordConnectionState, DiscordPresenceConfig, DiscordPresencePreview, DiscordPresenceStatus,
+};
+mod intelligence_stats;
 mod lyrics;
+pub use intelligence_stats::SmartPlaylistResult;
 mod queue;
 mod runtime;
 mod storage;
@@ -150,8 +160,11 @@ struct Session {
     transport_closing: bool,
     cache: vault_media::CacheManager,
     playback: Option<vault_media::PlaybackEngine>,
+    #[cfg(target_os = "linux")]
+    discord_presence: Option<discord::DiscordPresence>,
     listening_writer: Option<tokio::task::JoinHandle<()>>,
     playback_volume: f32,
+    equalizer_config: vault_media::EqualizerConfig,
     restore_pending: bool,
     context: Context,
 }
@@ -163,6 +176,8 @@ struct PendingPlayback {
 struct ClosingPlayback {
     engine: Option<vault_media::PlaybackEngine>,
     writer: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    discord_presence: Option<discord::DiscordPresence>,
 }
 impl ClosingPlayback {
     async fn close(self) -> Result<(), ApiError> {
@@ -179,15 +194,25 @@ impl ClosingPlayback {
         } else {
             Ok(())
         };
+        #[cfg(target_os = "linux")]
+        if let Some(presence) = self.discord_presence {
+            presence.close().await;
+        }
         playback_result.and(writer_result)
     }
 }
 impl Session {
     fn take_playback(&mut self) -> ClosingPlayback {
         self.settle_staged_successor(true);
+        #[cfg(target_os = "linux")]
+        if let Some(presence) = &self.discord_presence {
+            presence.stop();
+        }
         ClosingPlayback {
             engine: self.playback.take(),
             writer: self.listening_writer.take(),
+            #[cfg(target_os = "linux")]
+            discord_presence: self.discord_presence.take(),
         }
     }
     async fn close_playback(&mut self) -> Result<(), ApiError> {
@@ -195,6 +220,9 @@ impl Session {
     }
     fn invalidate_playback(&mut self) {
         self.settle_staged_successor(true);
+        if let Some(engine) = &self.playback {
+            engine.cancel_end_of_track_timer();
+        }
         self.playback_cancel.cancel();
         self.staged_successor = None;
         self.playback_ticket = Uuid::new_v4();
@@ -370,7 +398,7 @@ impl Backend {
         // Acquire the new process lock and validate its durable binding before closing
         // the current account, so a failed switch leaves the old session usable.
         let store = self.store.clone();
-        let (lease, config, reader, cache, repair_required, jobs) =
+        let (lease, config, reader, cache, repair_required, jobs, equalizer_config) =
             tokio::task::spawn_blocking(move || {
                 let lease = store.acquire(id)?;
                 vault_media::CacheManager::recover_profile_quota(
@@ -401,7 +429,16 @@ impl Backend {
                     vault_media::CacheManager::open(lease.cache_path(), config.cache_quota_bytes)
                         .map_err(ApiError::from)?;
                 let jobs = crate::jobs::JobRegistry::open(lease.directory().join("jobs"))?;
-                Ok::<_, ApiError>((lease, config, reader, cache, repair_required, jobs))
+                let equalizer_config = audio_controls::load_equalizer(&lease);
+                Ok::<_, ApiError>((
+                    lease,
+                    config,
+                    reader,
+                    cache,
+                    repair_required,
+                    jobs,
+                    equalizer_config,
+                ))
             })
             .await
             .map_err(|_| ApiError::new(ErrorCode::Internal))??;
@@ -451,8 +488,11 @@ impl Backend {
             transport_closing: false,
             cache,
             playback: None,
+            #[cfg(target_os = "linux")]
+            discord_presence: None,
             listening_writer: None,
             playback_volume,
+            equalizer_config,
             restore_pending,
             context: context.clone(),
         };
@@ -906,11 +946,21 @@ impl Backend {
             engine.set_volume(session.playback_volume)?;
             let (crossfade_ms, normalization) = session.queue.audio_effects();
             engine.set_audio_effects(crossfade_ms, normalization)?;
+            engine.set_equalizer(session.equalizer_config)?;
             let listening = engine
                 .take_listening()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
             let mut changes = engine.state_changes();
             let progress_changes = engine.progress_changes();
+            #[cfg(target_os = "linux")]
+            {
+                session.discord_presence = discord::DiscordPresence::start(
+                    self.store.root(),
+                    reader.clone(),
+                    changes.clone(),
+                    progress_changes.clone(),
+                );
+            }
             let mut navigation = engine
                 .take_navigation()
                 .ok_or_else(|| ApiError::new(ErrorCode::Internal))?;
@@ -1389,6 +1439,9 @@ impl Backend {
             return Err(ApiError::new(ErrorCode::Conflict));
         }
         self.reconcile_staged_successor(session, true);
+        if let Some(engine) = &session.playback {
+            engine.cancel_end_of_track_timer();
+        }
         if action == PlaybackAction::Previous
             && session.playback_id.is_some()
             && let Some(engine) = &session.playback

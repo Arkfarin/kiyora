@@ -207,6 +207,7 @@ async fn offline_favorite_replays_when_service_restarts() {
 }
 
 #[tokio::test]
+#[allow(clippy::expect_used, reason = "timeout failures must fail the integration test")]
 async fn versioned_playlist_edit_is_durable_offline_and_replays_only_once() {
     let (server, binding) = fixture().await;
     let dir = tempfile::tempdir().unwrap();
@@ -343,6 +344,7 @@ async fn versioned_playlist_edit_is_durable_offline_and_replays_only_once() {
 }
 
 #[tokio::test]
+#[allow(clippy::expect_used, reason = "timeout failures must fail the integration test")]
 async fn connected_favorite_acknowledges_durable_local_change_before_telegram() {
     let (server, binding) = fixture().await;
     let service = service(&server, binding, EventBus::default());

@@ -1,6 +1,9 @@
 //! Decoder producer and nonblocking PCM consumer. Network, filesystem and codec
 //! work stay on a dedicated thread, never inside Source::next on the mixer.
-use crate::{CacheLease, PlaybackError, RemoteStream};
+use crate::{
+    CacheLease, PlaybackError, RemoteStream,
+    equalizer::{EqualizerDsp, EqualizerShared},
+};
 use rodio::Source;
 use std::{
     fs::File,
@@ -34,7 +37,7 @@ const RMS_TARGET: f32 = 0.125;
 const GAIN_SLEW: f32 = 1.0 / 4800.0;
 
 #[derive(Default)]
-pub(crate) struct AudioEffects(AtomicU32);
+pub(crate) struct AudioEffects(AtomicU32, pub(crate) EqualizerShared);
 impl AudioEffects {
     pub(crate) fn set(&self, crossfade_ms: u32, normalization: bool) {
         self.0.store(
@@ -688,9 +691,105 @@ struct StagedPcm {
 pub(crate) struct BoundarySlot {
     successor: OnceLock<StagedPcm>,
     closed: AtomicBool,
+    sleep_gate: AtomicU64,
+}
+
+// One atomic decision arbitrates timer arming and audio adoption. A hold is
+// reversible without burning the one-shot successor token. The upper bits
+// change on every transition: a callback that observed EOF before a seek
+// cannot claim the new generation's re-armed boundary (ABA).
+const GATE_OPEN: u64 = 0;
+const GATE_ARMED: u64 = 1;
+const GATE_CLAIMED: u64 = 2;
+const GATE_HELD: u64 = 3;
+const GATE_PAUSED: u64 = 4;
+const GATE_SEEKING: u64 = 5;
+const GATE_MASK: u64 = 7;
+
+fn next_gate(previous: u64, state: u64) -> u64 {
+    (previous & !GATE_MASK).wrapping_add(GATE_MASK + 1) | state
 }
 
 impl BoundarySlot {
+    fn gate(&self) -> u64 {
+        self.sleep_gate.load(Ordering::Acquire)
+    }
+    fn transition_gate(&self, previous: u64, state: u64) -> bool {
+        self.sleep_gate
+            .compare_exchange(
+                previous,
+                next_gate(previous, state),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    // Only the control side retries. The callback attempts each transition
+    // once and emits a silent frame if the control side won.
+    fn change_gate(&self, allowed: impl Fn(u64) -> bool, state: u64) -> bool {
+        loop {
+            let previous = self.gate();
+            if !allowed(previous & GATE_MASK) {
+                return false;
+            }
+            if self.transition_gate(previous, state) {
+                return true;
+            }
+        }
+    }
+    pub(crate) fn arm_sleep(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && (self.change_gate(|state| state == GATE_OPEN, GATE_ARMED)
+                || self.gate() & GATE_MASK == GATE_ARMED)
+    }
+    pub(crate) fn disarm_sleep(&self) {
+        // A pending hold is not a committed pause. Cancellation/replacement
+        // wins if the worker has not yet acknowledged the hold.
+        self.change_gate(|state| matches!(state, GATE_ARMED | GATE_HELD), GATE_OPEN);
+    }
+    pub(crate) fn acknowledge_sleep(&self) -> bool {
+        self.change_gate(|state| state == GATE_HELD, GATE_PAUSED)
+    }
+    pub(crate) fn sleep_held(&self) -> bool {
+        matches!(self.gate() & GATE_MASK, GATE_HELD | GATE_PAUSED)
+    }
+    pub(crate) fn release_sleep(&self) {
+        self.change_gate(|state| matches!(state, GATE_HELD | GATE_PAUSED), GATE_OPEN);
+    }
+    pub(crate) fn begin_seek(&self) {
+        self.change_gate(
+            |state| matches!(state, GATE_OPEN | GATE_ARMED | GATE_HELD | GATE_PAUSED),
+            GATE_SEEKING,
+        );
+    }
+    pub(crate) fn finish_seek(&self, armed: bool) {
+        self.change_gate(
+            |state| state == GATE_SEEKING,
+            if armed { GATE_ARMED } else { GATE_OPEN },
+        );
+    }
+    fn claim_overlap(&self) -> bool {
+        let previous = self.gate();
+        previous & GATE_MASK == GATE_OPEN && self.transition_gate(previous, GATE_CLAIMED)
+    }
+    fn abandon_overlap(&self) {
+        let previous = self.gate();
+        // No control operation may modify a claimed boundary.
+        self.transition_gate(previous, GATE_OPEN);
+    }
+    // False means produce one silent frame and retry, either because a hold
+    // won or because a concurrent arming/cancellation changed the gate.
+    fn claim_end(&self, previous: u64, clean: bool) -> bool {
+        match previous & GATE_MASK {
+            GATE_OPEN => self.transition_gate(previous, GATE_CLAIMED),
+            GATE_ARMED if clean => {
+                self.transition_gate(previous, GATE_HELD);
+                false
+            }
+            GATE_ARMED => self.transition_gate(previous, GATE_CLAIMED),
+            _ => false,
+        }
+    }
     pub(crate) fn attach(
         &self,
         mut source: PcmSource,
@@ -738,6 +837,8 @@ pub(crate) struct PcmSequence {
     ended: bool,
     effects: Arc<AudioEffects>,
     overlap: Option<Overlap>,
+    equalizer: EqualizerDsp,
+    boundary_silence: usize,
 }
 
 struct Overlap {
@@ -765,6 +866,8 @@ impl PcmSequence {
             ended: false,
             effects,
             overlap: None,
+            equalizer: EqualizerDsp::default(),
+            boundary_silence: 0,
         }
     }
 
@@ -821,6 +924,9 @@ impl PcmSequence {
         if reserve < remaining + CHANNELS as usize {
             return;
         }
+        if !self.slot.claim_overlap() {
+            return;
+        }
         if next
             .token
             .state
@@ -832,6 +938,7 @@ impl PcmSequence {
             )
             .is_err()
         {
+            self.slot.abandon_overlap();
             return;
         }
         let token = next.token.clone();
@@ -868,20 +975,39 @@ impl Iterator for PcmSequence {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
+        let sample = self.next_raw()?;
+        Some(self.equalizer.process(&self.effects.1, sample))
+    }
+}
+
+impl PcmSequence {
+    fn next_raw(&mut self) -> Option<f32> {
         if self.ended {
             return None;
+        }
+        // Complete the whole silent stereo frame even if resume/seek releases
+        // the hold between its two samples.
+        if self.boundary_silence > 0 {
+            self.boundary_silence -= 1;
+            return Some(0.0);
+        }
+        if matches!(
+            self.slot.gate() & GATE_MASK,
+            GATE_HELD | GATE_PAUSED | GATE_SEEKING
+        ) {
+            self.boundary_silence = usize::from(CHANNELS) - 1;
+            return Some(0.0);
         }
         let (fade_frames, normalize) = self.effects.get();
         if self.overlap.is_none() {
             self.try_overlap(fade_frames);
         }
-        if let Some(overlap) = &self.overlap {
-            if self.current.shared.stopped.load(Ordering::Acquire)
+        if let Some(overlap) = &self.overlap
+            && (self.current.shared.stopped.load(Ordering::Acquire)
                 || self.current.shared.epoch.load(Ordering::Acquire) != overlap.incoming_epoch
-                || overlap.outgoing.shared.stopped.load(Ordering::Acquire)
-            {
-                self.finish_overlap();
-            }
+                || overlap.outgoing.shared.stopped.load(Ordering::Acquire))
+        {
+            self.finish_overlap();
         }
         if let Some(overlap) = &mut self.overlap {
             let incoming = self.current.effect_sample(normalize);
@@ -900,8 +1026,16 @@ impl Iterator for PcmSequence {
                 return sample;
             }
         }
+        let gate = self.slot.gate();
         if let Some(sample) = self.current.effect_sample(normalize) {
             return Some(sample);
+        }
+        let clean = self.current.clean_remaining() == Some(0) && self.current.phase == 0
+            // A seek straight to EOF is not natural completion of audible PCM.
+            && (self.current.epoch == 0 || self.current.consumed != 0);
+        if !self.slot.claim_end(gate, clean) {
+            self.boundary_silence = usize::from(CHANNELS) - 1;
+            return Some(0.0);
         }
         self.ended = true;
         self.slot.closed.store(true, Ordering::Release);
@@ -1235,7 +1369,9 @@ mod tests {
                 // Use distinct nonzero consecutive frames to expose a lost
                 // or duplicated sample, including a stereo channel shift.
                 let expected: Vec<_> = bytes[44..]
-                    .chunks_exact_mut(2)
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
                     .enumerate()
                     .flat_map(|(i, sample)| {
                         let value = sign * (1 + (i % 8191) as i16);
@@ -1304,7 +1440,7 @@ mod tests {
         sample: i16,
     ) -> (PcmController, PcmSource) {
         let mut bytes = wav(frames);
-        for data in bytes[44..].chunks_exact_mut(2) {
+        for data in bytes[44..].as_chunks_mut::<2>().0 {
             data.copy_from_slice(&sample.to_le_bytes());
         }
         let path = dir.join(name);
@@ -1351,7 +1487,7 @@ mod tests {
         bytes[22..24].copy_from_slice(&2u16.to_le_bytes());
         bytes[28..32].copy_from_slice(&192_000u32.to_le_bytes());
         bytes[32..34].copy_from_slice(&4u16.to_le_bytes());
-        for (i, sample) in bytes[44..].chunks_exact_mut(2).enumerate() {
+        for (i, sample) in bytes[44..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
             sample.copy_from_slice(&patterned_sample(i / 2, i % 2, sign).to_le_bytes());
         }
         let path = dir.join(name);
@@ -1606,6 +1742,47 @@ mod tests {
     }
 
     #[test]
+    fn sleep_boundary_holds_exact_pcm_before_gapless_or_crossfade() {
+        for fade in [0, 10] {
+            for cancel in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+                let (first, source) = effect_tone(&cache, dir.path(), "a.wav", 960, 8192);
+                let (second, next) = effect_tone(&cache, dir.path(), "b.wav", 960, -8192);
+                let slot = Arc::new(BoundarySlot::default());
+                let token = BoundaryToken::new();
+                assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+                let effects = Arc::new(AudioEffects::default());
+                effects.set(fade, false);
+                assert!(slot.arm_sleep());
+                if cancel {
+                    slot.disarm_sleep();
+                }
+                let mut seq = PcmSequence::with_effects(source, slot.clone(), effects);
+                if cancel {
+                    let samples: Vec<_> = seq.collect();
+                    assert_eq!(samples.len(), if fade == 0 { 3840 } else { 2880 });
+                    assert!(token.switched.load(Ordering::Acquire));
+                } else {
+                    for _ in 0..1920 {
+                        assert_eq!(seq.next(), Some(0.25));
+                    }
+                    assert_eq!(seq.next(), Some(0.0));
+                    assert!(slot.acknowledge_sleep());
+                    assert!(!slot.acknowledge_sleep());
+                    assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 0);
+                    assert_eq!(token.state.load(Ordering::Acquire), BOUNDARY_PENDING);
+                    slot.release_sleep();
+                    assert_eq!(seq.next(), Some(0.0)); // complete held stereo frame
+                    assert_eq!(seq.next(), Some(-0.25));
+                    assert!(token.switched.load(Ordering::Acquire));
+                }
+                assert_eq!(first.shared.listened_samples.load(Ordering::Relaxed), 1920);
+            }
+        }
+    }
+
+    #[test]
     fn runtime_crossfade_mixes_exact_stereo_frames_and_preserves_counts() {
         for cancel in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1698,7 +1875,13 @@ mod tests {
             let samples: Vec<_> = seq.collect();
             assert_eq!(samples.len(), 11998);
             assert!((samples[0] - raw).abs() <= 0.0001);
-            assert!(samples.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+            assert!(
+                samples
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|frame| frame[0] == frame[1])
+            );
             assert!((samples[samples.len() - 1] - expected).abs() < 1e-5);
         }
     }

@@ -709,7 +709,18 @@ impl VaultService {
             cancel: job_token.clone(),
             reply,
         }) {
-            Ok(()) => Ok(DownloadSubmission::Pending(result)),
+            Ok(()) => {
+                // The pinned intent was committed to the local journal by
+                // admit_download before dispatch. A cancellation requested
+                // immediately after admission must not retroactively turn
+                // that accepted enqueue into a failed API call. Completion
+                // and errors are published separately via download status.
+                if info.pinned {
+                    Ok(DownloadSubmission::Immediate(info))
+                } else {
+                    Ok(DownloadSubmission::Pending(result))
+                }
+            }
             Err(error) => {
                 if info.pinned {
                     let job = queue
@@ -2879,6 +2890,7 @@ async fn handle<T: Telegram + Clone + 'static>(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "playback fixture and channel timeout failures are test assertions")]
 mod playback_lane_tests {
     use super::*;
     use vault_db::{Binding, Database};

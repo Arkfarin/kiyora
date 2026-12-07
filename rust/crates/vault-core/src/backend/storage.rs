@@ -249,6 +249,7 @@ impl Backend {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "temporary storage fixtures and synchronization assertions fail the test on error")]
 mod tests {
     use super::*;
     use std::time::Duration;

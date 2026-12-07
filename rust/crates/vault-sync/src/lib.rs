@@ -6,6 +6,8 @@ mod progress;
 pub use progress::*;
 mod gc;
 mod reader;
+mod intelligence;
+pub use intelligence::*;
 mod sources;
 pub use diagnostics::*;
 pub use engine::*;

@@ -32,6 +32,9 @@ sha2.workspace = true
 hex.workspace = true
 vault-testkit.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { workspace = true, features = ["net"] }
+
 [dev-dependencies]
 rqrr = { version = "0.11", default-features = false }
 

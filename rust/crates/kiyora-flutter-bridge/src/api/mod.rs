@@ -1,9 +1,13 @@
 //! Deliberately small DTO boundary; IDs retain the backend's session fencing.
 pub mod auth;
+pub mod audio_controls;
 pub mod content;
+pub mod discord;
 pub mod edits;
 pub mod imports;
+pub mod intelligence_stats;
 pub mod jobs;
+pub mod music_intelligence;
 pub mod offline;
 #[cfg(test)]
 mod tests;
@@ -147,6 +151,7 @@ async fn restore_session(state: &Runtime) -> Result<Option<Session>, BridgeError
 /// Only the application owner calls this, never a widget's dispose callback.
 pub async fn shutdown() -> Result<(), BridgeError> {
     let _lifecycle = LIFECYCLE.lock().await;
+    music_intelligence::close_session().await;
     {
         let slot = RUNTIME.read().await;
         if let Some(state) = slot.as_ref() {
@@ -190,21 +195,25 @@ pub async fn rename_profile(profile_id: String, label: String) -> Result<Profile
     })
 }
 pub async fn delete_profile(profile_id: String) -> Result<Option<Session>, BridgeError> {
-    Ok(runtime()
+    let result = runtime()
         .await?
         .backend
         .delete_profile(id(&profile_id)?)
         .await?
-        .map(|s| s.context.into()))
+        .map(|s| s.context.into());
+    music_intelligence::close_session().await;
+    Ok(result)
 }
 pub async fn switch_profile(profile_id: String) -> Result<Session, BridgeError> {
-    Ok(runtime()
+    let session = runtime()
         .await?
         .backend
         .switch_profile(id(&profile_id)?)
         .await?
         .context
-        .into())
+        .into();
+    music_intelligence::close_session().await;
+    Ok(session)
 }
 
 #[derive(Debug, Clone)]

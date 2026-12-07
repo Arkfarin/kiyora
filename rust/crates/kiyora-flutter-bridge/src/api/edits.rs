@@ -250,6 +250,10 @@ pub async fn edit_metadata(
             .await?,
     )
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing generated FRB client contract"
+)]
 pub async fn edit_playlist(
     session_id: String,
     operation_id: String,

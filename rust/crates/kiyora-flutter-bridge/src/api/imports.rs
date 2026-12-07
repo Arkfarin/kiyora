@@ -137,6 +137,10 @@ impl TryFrom<VaultResponse> for ImportResult {
     }
 }
 /// Retain preview/track/source IDs on retry; edit=None sends original metadata.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "preserve the existing generated FRB client contract"
+)]
 pub async fn commit(
     session_id: String,
     preview_id: String,

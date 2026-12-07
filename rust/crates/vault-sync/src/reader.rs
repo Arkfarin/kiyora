@@ -87,10 +87,11 @@ impl ProjectionReader {
     }
 
     pub async fn listening_history(&self) -> Result<Vec<vault_db::ListeningEntry>, SyncError> {
+        crate::intelligence::repair_pending(self).await?;
         self.read(Database::listening_history).await
     }
-    /// Persist a qualified listening occurrence atomically with its idempotency
-    /// receipt. This device-local write does not mutate shared library events.
+    /// Persist a qualified listening occurrence under its unique playback ID,
+    /// then update the legacy aggregate. No shared library events are mutated.
     pub async fn record_completed_play(
         &self,
         track: Uuid,
@@ -99,9 +100,8 @@ impl ProjectionReader {
     ) -> Result<(), SyncError> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            db.lock()
-                .map_err(|_| SyncError::Worker)?
-                .record_completed_play(track, playback, at_ms)
+            let mut db = db.lock().map_err(|_| SyncError::Worker)?;
+            crate::intelligence::record(&mut db, track, playback, at_ms)
                 .map_err(SyncError::Database)
         })
         .await
@@ -349,24 +349,39 @@ mod tests {
     use vault_domain::{ChatId, UserId};
 
     #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture and synchronization failures should fail this regression with context"
+    )]
     async fn independent_reader_does_not_wait_on_the_writer_mutex() {
-        let path = tempfile::tempdir().unwrap();
+        let path = tempfile::tempdir().expect("temporary database directory");
         let binding = Binding {
             vault_id: Uuid::new_v4(),
-            chat_id: ChatId::new(-100).unwrap(),
-            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).expect("valid chat ID"),
+            owner_id: UserId::new(42).expect("valid owner ID"),
         };
         let reader = ProjectionReader::new(
-            Database::open(path.path().join("vault.sqlite"), binding).unwrap(),
+            Database::open(path.path().join("vault.sqlite"), binding)
+                .expect("open fixture database"),
         );
-        let locked_writer = reader.db.lock().unwrap();
+        let db = reader.db.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let _guard = db.lock().expect("writer mutex");
+            locked_tx.send(()).expect("announce writer lock");
+            // Dropping the sender also releases the writer on test failure.
+            let _ = release_rx.recv();
+        });
+        locked_rx.await.expect("writer acquired lock");
         // This would block indefinitely if an interactive read held the same
         // mutex as the network replay writer.
-        let cursor = tokio::time::timeout(std::time::Duration::from_secs(2), reader.cursor())
-            .await
-            .unwrap()
-            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), reader.cursor()).await;
+        drop(release_tx);
+        writer.join().expect("writer thread completes");
+        let cursor = result
+            .expect("independent reader must not wait for writer")
+            .expect("read cursor");
         assert_eq!(cursor, 0);
-        drop(locked_writer);
     }
 }

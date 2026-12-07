@@ -329,10 +329,10 @@ impl Drop for MediaSession {
     fn drop(&mut self) {
         // Do not let a replacement connect until Kotlin has closed this owner.
         let _ = self.send("close", String::new());
-        if let Ok(mut slot) = CONTROLS.lock() {
-            if slot.as_ref().is_some_and(|(owner, _)| *owner == self.owner) {
-                *slot = None;
-            }
+        if let Ok(mut slot) = CONTROLS.lock()
+            && slot.as_ref().is_some_and(|(owner, _)| *owner == self.owner)
+        {
+            *slot = None;
         }
     }
 }

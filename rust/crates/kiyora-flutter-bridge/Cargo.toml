@@ -16,6 +16,7 @@ vault-domain.workspace = true
 vault-db.workspace = true
 vault-snapshot.workspace = true
 vault-media.workspace = true
+vault-music-intelligence = { path = "../vault-music-intelligence" }
 vault-telegram.workspace = true
 zeroize = "1"
 tokio.workspace = true

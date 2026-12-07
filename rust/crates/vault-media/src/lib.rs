@@ -18,3 +18,8 @@ mod lyrics;
 pub use lyrics::*;
 mod edit;
 pub use edit::*;
+
+mod equalizer;
+mod sleep_timer;
+pub use equalizer::{EQ_FREQUENCIES_HZ, EqualizerConfig, EqualizerPreset};
+pub use sleep_timer::{MAX_SLEEP_TIMER, SleepTimerState};

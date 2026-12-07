@@ -65,6 +65,7 @@ fn start_service(
     )
 }
 
+#[allow(clippy::expect_used, reason = "timeout is a test assertion")]
 async fn wait_online(service: &VaultService) {
     let mut status = service.status_changes();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -76,6 +77,7 @@ async fn wait_online(service: &VaultService) {
     .expect("service never became online");
 }
 
+#[allow(clippy::expect_used, reason = "timeout is a test assertion")]
 async fn wait_cached(
     service: &VaultService,
     download: Uuid,
@@ -99,6 +101,7 @@ async fn wait_cached(
 }
 
 #[tokio::test]
+#[allow(clippy::expect_used, reason = "offline decoder readiness timeout is a test assertion")]
 async fn verified_automatic_cache_survives_reopen_and_primes_decoder_without_network() {
     let binding = Binding {
         vault_id: Uuid::new_v4(),

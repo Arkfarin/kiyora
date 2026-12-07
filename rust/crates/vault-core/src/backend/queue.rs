@@ -633,19 +633,21 @@ impl Queue {
         if let Some(saved) = checkpoint {
             let count = saved.tracks.len();
             let valid_position = saved.position.is_none_or(|p| p < count);
-            if count <= 100_000 && valid_position && saved.order.len() == count {
-                if valid_occurrence_ranks(&saved.order) {
-                    if let Some(preferences) = saved.preferences {
-                        queue.repeat = preferences.repeat;
-                        queue.shuffle = preferences.shuffle;
-                        queue.crossfade_ms = preferences.crossfade_ms.min(5000);
-                        queue.normalization = preferences.normalization;
-                    }
-                    queue.tracks = Arc::new(saved.tracks);
-                    queue.order = Arc::new(saved.order);
-                    queue.position = saved.position;
-                    queue.resume_token = saved.resume_token;
+            if count <= 100_000
+                && valid_position
+                && saved.order.len() == count
+                && valid_occurrence_ranks(&saved.order)
+            {
+                if let Some(preferences) = saved.preferences {
+                    queue.repeat = preferences.repeat;
+                    queue.shuffle = preferences.shuffle;
+                    queue.crossfade_ms = preferences.crossfade_ms.min(5000);
+                    queue.normalization = preferences.normalization;
                 }
+                queue.tracks = Arc::new(saved.tracks);
+                queue.order = Arc::new(saved.order);
+                queue.position = saved.position;
+                queue.resume_token = saved.resume_token;
             }
         }
         let path = lease.directory().join("playback-progress.v1.json");
@@ -1703,7 +1705,7 @@ impl Backend {
     }
 }
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "fixture failures and timeout assertions must fail these queue tests")]
 mod tests {
     use super::*;
     async fn playback_fixture() -> (tempfile::TempDir, Backend, Uuid, Uuid) {

@@ -123,13 +123,12 @@ pub async fn discover_all(
             &operation.token,
         )
         .await?;
-    if let Some(error) = report.failure {
-        if matches!(error, vault_telegram::TelegramError::Cancelled)
+    if let Some(error) = report.failure
+        && (matches!(error, vault_telegram::TelegramError::Cancelled)
             || (report.candidates.is_empty()
-                && !matches!(error, vault_telegram::TelegramError::IncompleteHistory))
-        {
-            return Err(vault_core::ApiError::from(error).into());
-        }
+                && !matches!(error, vault_telegram::TelegramError::IncompleteHistory)))
+    {
+        return Err(vault_core::ApiError::from(error).into());
     }
     Ok(DiscoveryResult {
         complete: report.complete,

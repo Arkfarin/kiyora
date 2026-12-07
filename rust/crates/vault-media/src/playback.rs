@@ -1,9 +1,10 @@
 use crate::{
-    CacheLease, MediaError, PlaybackInput,
+    CacheLease, EqualizerConfig, MAX_SLEEP_TIMER, MediaError, PlaybackInput, SleepTimerState,
     pcm::{
         AudioEffects, BOUNDARY_ADOPTED, BOUNDARY_CANCELLED, BoundarySlot, BoundaryToken,
         MAX_CROSSFADE_MS, PcmController, PcmSequence, PcmSource,
     },
+    sleep_timer::SleepTimer,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -207,6 +208,93 @@ mod prepared_tests {
             assert_eq!(prepared.failure(), None);
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn sleep_timer_control_cancel_replace_seek_and_occurrence_fences() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(root.path().join("cache"), 1_000_000).unwrap();
+        for mode in 0..5 {
+            let first = prepare_tone(&cache, root.path(), 8192 + mode);
+            wait_ready(&first);
+            let slot = Arc::new(BoundarySlot::default());
+            let id = Uuid::new_v4();
+            let (updates, state) = watch::channel(SleepTimerState::default());
+            let mut control = TimerControl::new(updates);
+            control.replace_current(Some((id, slot.clone())));
+            control.set_end(Some(id)).unwrap();
+            let mut sequence = PcmSequence::dynamic(first.source, slot.clone());
+            let expected = f32::from(8192 + mode) / 32768.0;
+            for _ in 0..960 {
+                assert_eq!(sequence.next(), Some(expected));
+            }
+            assert_eq!(sequence.next(), Some(0.0));
+            assert!(slot.sleep_held());
+            assert!(state.borrow().active);
+            match mode {
+                0 => {
+                    control.cancel();
+                    assert!(!slot.sleep_held());
+                    assert!(!control.tick(Instant::now()));
+                    assert_eq!(*state.borrow(), SleepTimerState::default());
+                }
+                1 => {
+                    control.set_timed(Duration::from_secs(60));
+                    assert!(!slot.sleep_held());
+                    assert!(!control.tick(Instant::now()));
+                    assert!(state.borrow().active);
+                    assert!(!state.borrow().end_of_track);
+                }
+                2 => {
+                    // Explicit navigation invalidates the old occurrence before
+                    // the replacement decoder has finished resolving.
+                    control.cancel_end();
+                    let replacement = Uuid::new_v4();
+                    control.replace_current(Some((replacement, Arc::new(BoundarySlot::default()))));
+                    assert!(control.set_end(Some(id)).is_err());
+                    assert!(!control.tick(Instant::now()));
+                    assert!(!slot.sleep_held());
+                }
+                3 => {
+                    // Profile/engine teardown cannot carry an old timer into
+                    // a later occurrence.
+                    control.cancel();
+                    control.replace_current(None);
+                    assert!(control.set_end(Some(id)).is_err());
+                    assert!(!control.tick(Instant::now()));
+                    assert!(!slot.sleep_held());
+                }
+                _ => {
+                    // Seek before the worker acknowledges EOF. It retains the
+                    // same timer, but must not pause for the old PCM epoch.
+                    control.seek(&first.controller, 0).unwrap();
+                    assert!(!control.tick(Instant::now()));
+                    assert!(state.borrow().active);
+                    assert!(state.borrow().end_of_track);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut heard = 0;
+                    while heard < 960 {
+                        assert!(Instant::now() < deadline);
+                        if sequence.next() == Some(expected) {
+                            heard += 1;
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    assert_eq!(sequence.next(), Some(0.0));
+                    assert!(control.tick(Instant::now()));
+                    assert!(state.borrow().expired);
+                    assert!(!state.borrow().active);
+                    assert!(!control.tick(Instant::now()));
+                    control.release_hold();
+                    assert_eq!(*state.borrow(), SleepTimerState::default());
+                }
+            }
+            // No successor: releasing a hold must allow real EOF, not an
+            // endless silent source or another synthetic track.
+            assert_eq!(sequence.next(), Some(0.0));
+            assert_eq!(sequence.next(), None);
         }
     }
 
@@ -1077,6 +1165,113 @@ mod listening_tests {
     }
 }
 
+/// Only the control worker and command callers take this mutex. The mixer
+/// sees exclusively the atomic gate owned by its current BoundarySlot.
+struct TimerControl {
+    timer: SleepTimer,
+    current: Option<(Uuid, Arc<BoundarySlot>)>,
+    updates: watch::Sender<SleepTimerState>,
+}
+
+impl TimerControl {
+    fn new(updates: watch::Sender<SleepTimerState>) -> Self {
+        Self {
+            timer: SleepTimer::default(),
+            current: None,
+            updates,
+        }
+    }
+    fn publish(&self, now: std::time::Instant) {
+        let state = self.timer.state(now);
+        self.updates.send_if_modified(|old| {
+            if *old == state {
+                false
+            } else {
+                *old = state;
+                true
+            }
+        });
+    }
+    fn disarm(&self) {
+        if let Some((_, slot)) = &self.current {
+            slot.disarm_sleep();
+        }
+    }
+    fn cancel_end(&mut self) {
+        self.disarm();
+        if self.timer.is_end() {
+            self.timer.cancel();
+            self.publish(std::time::Instant::now());
+        }
+    }
+    fn replace_current(&mut self, next: Option<(Uuid, Arc<BoundarySlot>)>) {
+        self.cancel_end();
+        self.current = next;
+    }
+    fn set_end(&mut self, expected: Option<Uuid>) -> Result<(), PlaybackError> {
+        let (id, slot) = self.current.as_ref().ok_or(PlaybackError::Closed)?;
+        if expected.is_some_and(|expected| expected != *id) || !slot.arm_sleep() {
+            return Err(PlaybackError::Closed);
+        }
+        self.timer.set_end();
+        self.publish(std::time::Instant::now());
+        Ok(())
+    }
+    fn set_timed(&mut self, duration: std::time::Duration) {
+        self.disarm();
+        let now = std::time::Instant::now();
+        self.timer.set(now, duration);
+        self.publish(now);
+    }
+    fn cancel(&mut self) {
+        self.disarm();
+        self.timer.cancel();
+        self.publish(std::time::Instant::now());
+    }
+    fn release_hold(&mut self) {
+        if let Some((_, slot)) = &self.current
+            && slot.sleep_held()
+        {
+            slot.release_sleep();
+            self.cancel_end();
+        }
+    }
+    fn seek(&mut self, controller: &PcmController, position: u64) -> Result<(), PlaybackError> {
+        if let Some((_, slot)) = &self.current {
+            slot.begin_seek();
+        }
+        let result = controller.seek(position);
+        if let Some((_, slot)) = &self.current {
+            slot.finish_seek(
+                result.is_ok()
+                    && self.timer.is_end()
+                    && self.timer.state(std::time::Instant::now()).active,
+            );
+        }
+        result
+    }
+    fn tick(&mut self, now: std::time::Instant) -> bool {
+        let end = self.timer.is_end()
+            && self.timer.state(now).active
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|(_, slot)| slot.acknowledge_sleep());
+        if end {
+            self.timer.expire_end();
+        }
+        let timed = self.timer.tick(now);
+        self.publish(now);
+        end || timed
+    }
+}
+
+fn timer_lock(control: &Mutex<TimerControl>) -> std::sync::MutexGuard<'_, TimerControl> {
+    control
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Opens a real OS output device and keeps the cache lease while its decoder reads.
 pub struct PlaybackEngine {
     navigation: Option<tokio::sync::mpsc::Receiver<PlaybackNavigation>>,
@@ -1086,6 +1281,9 @@ pub struct PlaybackEngine {
     listening: Arc<std::sync::OnceLock<ListeningSender>>,
     closing: Arc<AtomicBool>,
     gapless_supported: bool,
+    equalizer: watch::Receiver<EqualizerConfig>,
+    sleep_timer: watch::Receiver<SleepTimerState>,
+    timer_control: Arc<Mutex<TimerControl>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 enum Command {
@@ -1099,6 +1297,8 @@ enum Command {
     Stop,
     Seek(u64),
     Volume(f32),
+    Equalizer(EqualizerConfig),
+    TimerChanged,
     AudioEffects {
         crossfade_ms: u32,
         normalization: bool,
@@ -1177,6 +1377,10 @@ impl PlaybackEngine {
         };
         let (state_tx, state) = watch::channel(PlaybackState::Idle);
         let (progress_tx, progress) = watch::channel(None);
+        let (eq_tx, equalizer) = watch::channel(EqualizerConfig::default());
+        let (timer_tx, sleep_timer) = watch::channel(SleepTimerState::default());
+        let timer_control = Arc::new(Mutex::new(TimerControl::new(timer_tx)));
+        let worker_timer = timer_control.clone();
         let listening = Arc::new(std::sync::OnceLock::new());
         let mut listening_reporter = ListeningReporter {
             sender: listening.clone(),
@@ -1230,6 +1434,7 @@ impl PlaybackEngine {
                     () => {
                         match reconcile_boundary(&mut active, &mut boundary_slot, &mut armed, &mut retired, &mut listening_reporter, &mut platform, requires_native) {
                             Ok(true) => {
+                                timer_lock(&worker_timer).replace_current(active.as_ref().zip(boundary_slot.as_ref()).map(|(active, slot)| (active.3, slot.clone())));
                                 publish_adoption = true;
                                 reported_underruns = 0;
                                 native_state = None;
@@ -1240,6 +1445,7 @@ impl PlaybackEngine {
                                 if let Some(current) = sink.take() { current.stop(); }
                                 listening_reporter.finish(&mut active);
                                 boundary_slot = None;
+                                timer_lock(&worker_timer).replace_current(None);
                                 progress_tx.send_replace(None);
                                 if let Some(native) = &mut platform { native.stop(); }
                                 paused = false;
@@ -1251,7 +1457,8 @@ impl PlaybackEngine {
                     };
                 }
                 while !closed.load(Ordering::Acquire) {
-                    let command = rx.recv_timeout(std::time::Duration::from_millis(100));
+                    let wait = timer_lock(&worker_timer).timer.wait(std::time::Instant::now(), std::time::Duration::from_millis(100));
+                    let command = rx.recv_timeout(wait);
                     if matches!(&command, Ok(Command::Play { .. } | Command::Stop | Command::Seek(_) | Command::Shutdown))
                         || (requires_native && matches!(&command, Ok(Command::Pause)))
                         || device_failed.load(Ordering::Acquire)
@@ -1259,8 +1466,9 @@ impl PlaybackEngine {
                         cancel_armed(&armed);
                     }
                     reconcile!();
-                    if matches!(&command, Ok(Command::Stop | Command::Seek(_) | Command::Shutdown)) {
-                        if let Some(old) = &retired { old._active.1.stop(); }
+                    if matches!(&command, Ok(Command::Stop | Command::Seek(_) | Command::Shutdown))
+                        && let Some(old) = &retired {
+                        old._active.1.stop();
                     }
                     match command {
                         Ok(Command::Play { playback_id, request }) => {
@@ -1337,6 +1545,7 @@ impl PlaybackEngine {
                             listening_reporter.finish(&mut active);
                             progress_tx.send_replace(None);
                             native_state = None;
+                            timer_lock(&worker_timer).replace_current(Some((playback_id, slot.clone())));
                             next.play();
                             sink = Some(next);
                             active = Some((track, controller, duration_ms, playback_id));
@@ -1386,11 +1595,17 @@ impl PlaybackEngine {
                                         continue;
                                     }
                                 }
+                                timer_lock(&worker_timer).release_hold();
                                 current.play();
                                 paused = false;
                             }
                         }
                         Ok(Command::Stop) => {
+                            {
+                                let mut timer = timer_lock(&worker_timer);
+                                timer.cancel();
+                                timer.replace_current(None);
+                            }
                             if let Some(current) = sink.take() {
                                 current.stop();
                             }
@@ -1405,7 +1620,7 @@ impl PlaybackEngine {
                         }
                         Ok(Command::Seek(position)) => {
                             if let Some((track, controller, _, _)) = &active
-                                && controller.seek(position).is_err()
+                                && timer_lock(&worker_timer).seek(controller, position).is_err()
                             {
                                 if let Some(current) = sink.take() {
                                     current.stop();
@@ -1416,6 +1631,7 @@ impl PlaybackEngine {
                                 });
                                 listening_reporter.finish(&mut active);
                                 boundary_slot = None;
+                                timer_lock(&worker_timer).replace_current(None);
                                 if let Some(native) = &mut platform {
                                     native.stop();
                                 }
@@ -1435,6 +1651,11 @@ impl PlaybackEngine {
                             if let Some((_, controller, ..)) = &active { controller.set_fade_reserve(frames); }
                             if let Some(next) = &armed { next.controller.set_fade_reserve(frames); }
                         }
+                        Ok(Command::Equalizer(config)) => {
+                            effects.1.set(config);
+                            eq_tx.send_replace(config);
+                        }
+                        Ok(Command::TimerChanged) => {}
                         Ok(Command::Volume(value)) => {
                             volume = value;
                             if let Some(current) = &sink {
@@ -1447,6 +1668,20 @@ impl PlaybackEngine {
                         Ok(Command::DeviceFailure) => device_failed.store(true, Ordering::Release),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
+                    let now = std::time::Instant::now();
+                    let pause_for_timer = {
+                        let mut timer = timer_lock(&worker_timer);
+                        if timer.tick(now) && let Some(current) = &sink {
+                            current.pause();
+                            paused = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if pause_for_timer && !transport_authorized(&mut platform, requires_native, |native| native.pause()) {
+                        tracing::warn!("native media session sleep pause failed");
+                    }
                     if device_failed.swap(false, Ordering::AcqRel) {
                         cancel_armed(&armed);
                         let _ = reconcile_boundary(&mut active, &mut boundary_slot, &mut armed, &mut retired, &mut listening_reporter, &mut platform, requires_native);
@@ -1456,6 +1691,7 @@ impl PlaybackEngine {
                         }
                         listening_reporter.finish(&mut active);
                         boundary_slot = None;
+                        timer_lock(&worker_timer).replace_current(None);
                         stream = None;
                         if let Some(native) = &mut platform {
                             native.stop();
@@ -1511,6 +1747,7 @@ impl PlaybackEngine {
                             sink = None;
                             listening_reporter.finish(&mut active);
                             boundary_slot = None;
+                            timer_lock(&worker_timer).replace_current(None);
                             if let Some(native) = &mut platform {
                                 native.stop();
                             }
@@ -1565,6 +1802,7 @@ impl PlaybackEngine {
                             sink = None;
                             listening_reporter.finish(&mut active);
                             boundary_slot = None;
+                            timer_lock(&worker_timer).replace_current(None);
                             paused = false;
                             if let Some(native) = &mut platform {
                                 native.stop();
@@ -1583,6 +1821,11 @@ impl PlaybackEngine {
                     native.stop();
                 }
                 state_tx.send_replace(PlaybackState::Idle);
+                {
+                    let mut timer = timer_lock(&worker_timer);
+                    timer.cancel();
+                    timer.replace_current(None);
+                }
             })
             .map_err(|_| PlaybackError::DeviceUnavailable)?;
         let Some(gapless_supported) = ready_rx
@@ -1600,6 +1843,9 @@ impl PlaybackEngine {
             listening,
             closing,
             gapless_supported,
+            equalizer,
+            sleep_timer,
+            timer_control,
             worker: Some(worker),
         })
     }
@@ -1728,6 +1974,10 @@ impl PlaybackEngine {
     }
     /// Transfer a ready cached successor to the current sink without replacing
     /// its device. A rejected submission returns the decoder for Ended fallback.
+    #[expect(
+        clippy::result_large_err,
+        reason = "return the existing decoder without allocating on rejection"
+    )]
     pub fn arm_successor(
         &self,
         predecessor: Uuid,
@@ -1797,6 +2047,56 @@ impl PlaybackEngine {
             crossfade_ms,
             normalization,
         })
+    }
+    pub fn set_equalizer(&self, config: EqualizerConfig) -> Result<(), PlaybackError> {
+        if !config.validate() {
+            return Err(PlaybackError::Seek);
+        }
+        self.send(Command::Equalizer(config))
+    }
+    pub fn equalizer(&self) -> EqualizerConfig {
+        *self.equalizer.borrow()
+    }
+    pub fn set_sleep_timer(&self, duration: std::time::Duration) -> Result<(), PlaybackError> {
+        if duration.is_zero() || duration > MAX_SLEEP_TIMER {
+            return Err(PlaybackError::Seek);
+        }
+        if self.closing.load(Ordering::Acquire) {
+            return Err(PlaybackError::Closed);
+        }
+        let mut timer = timer_lock(&self.timer_control);
+        self.send(Command::TimerChanged)?;
+        timer.set_timed(duration);
+        Ok(())
+    }
+    pub fn set_sleep_timer_end_of_track(&self) -> Result<(), PlaybackError> {
+        self.set_sleep_timer_end_for_occurrence(None)
+    }
+    pub fn set_sleep_timer_end_for_occurrence(
+        &self,
+        expected: Option<Uuid>,
+    ) -> Result<(), PlaybackError> {
+        if self.closing.load(Ordering::Acquire) {
+            return Err(PlaybackError::Closed);
+        }
+        timer_lock(&self.timer_control).set_end(expected)
+    }
+    /// Called when the queue invalidates an occurrence, before resolving its
+    /// replacement. A timed countdown is deliberately not affected.
+    pub fn cancel_end_of_track_timer(&self) {
+        timer_lock(&self.timer_control).cancel_end();
+    }
+    pub fn cancel_sleep_timer(&self) -> Result<(), PlaybackError> {
+        let mut timer = timer_lock(&self.timer_control);
+        self.send(Command::TimerChanged)?;
+        timer.cancel();
+        Ok(())
+    }
+    pub fn sleep_timer(&self) -> SleepTimerState {
+        *self.sleep_timer.borrow()
+    }
+    pub fn sleep_timer_changes(&self) -> watch::Receiver<SleepTimerState> {
+        self.sleep_timer.clone()
     }
     pub fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
@@ -1903,6 +2203,11 @@ mod tests {
             listening: Arc::new(std::sync::OnceLock::new()),
             closing: Arc::new(AtomicBool::new(false)),
             gapless_supported: true,
+            equalizer: watch::channel(EqualizerConfig::default()).1,
+            sleep_timer: watch::channel(SleepTimerState::default()).1,
+            timer_control: Arc::new(Mutex::new(TimerControl::new(
+                watch::channel(SleepTimerState::default()).0,
+            ))),
             worker: None,
         };
         let track_id = Uuid::new_v4();
@@ -1973,6 +2278,11 @@ mod tests {
             listening: Arc::new(std::sync::OnceLock::new()),
             closing: Arc::new(AtomicBool::new(false)),
             gapless_supported: true,
+            equalizer: watch::channel(EqualizerConfig::default()).1,
+            sleep_timer: watch::channel(SleepTimerState::default()).1,
+            timer_control: Arc::new(Mutex::new(TimerControl::new(
+                watch::channel(SleepTimerState::default()).0,
+            ))),
             worker: None,
         };
         assert!(matches!(
