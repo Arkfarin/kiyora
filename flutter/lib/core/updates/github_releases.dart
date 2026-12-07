@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-/// Stable versions are published by the tagged GitHub Release workflow.
+/// Stable versions are published as GitHub Releases with locally verified assets.
 /// Only official release URLs from the Kiyora repository can be opened.
 const kiyoraReleasesUrl = 'https://github.com/Arkfarin/kiyora/releases';
 const _latestApiUrl =
