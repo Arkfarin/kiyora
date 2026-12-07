@@ -13,12 +13,14 @@ import 'core/bridge/generated/api.dart' as api;
 import 'core/bridge/generated/api/auth.dart' as auth;
 import 'core/state/backend_controller.dart';
 import 'core/state/ui_preferences.dart';
+import 'core/state/library_bootstrap.dart';
 import 'core/notifications/diagnostics.dart';
 import 'core/notifications/user_error.dart';
 import 'core/performance/frame_monitor.dart';
 import 'core/theme/kiyora_theme.dart';
 import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
+import 'features/onboarding/initial_library.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -373,7 +375,9 @@ class _KiyoraAppState extends State<KiyoraApp> {
       );
     },
     home: _loading
-        ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+        ? const InitialLibraryScreen(
+            stage: LibraryBootstrapStage.openingLocalDatabase,
+          )
         : _startupError != null
         ? Scaffold(
             body: SafeArea(
@@ -416,40 +420,46 @@ class _KiyoraAppState extends State<KiyoraApp> {
             builder: (context, _) {
               final profileId = widget.backend.session?.profileId;
               return widget.backend.hasLibrary
-                  ? MusicShell(
-                      key: ValueKey(widget.backend.session?.sessionId),
+                  ? InitialLibraryGate(
+                      key: ValueKey(
+                        'bootstrap-${widget.backend.session?.sessionId}',
+                      ),
                       backend: widget.backend,
-                      themeMode: _theme,
-                      onThemeChanged: _changeTheme,
-                      desktopLayout:
-                          _preferences?.value.desktopLayouts[profileId] ??
-                          const DesktopLayout(),
-                      onDesktopLayoutChanged: (layout) {
-                        if (profileId != null && Platform.isLinux) {
-                          unawaited(_saveDesktopLayout(profileId, layout));
-                        }
-                      },
-                      searchHistory:
-                          _preferences?.value.searchHistory[profileId] ??
-                          const [],
-                      lastAudibleVolume:
-                          _preferences?.value.lastAudibleVolume[profileId] ??
-                          0.7,
-                      onLastAudibleVolumeChanged: (gain) {
-                        if (profileId != null) {
-                          unawaited(
-                            _rememberLastAudibleVolume(profileId, gain),
-                          );
-                        }
-                      },
-                      onSearchHistoryChanged: (queries) {
-                        if (profileId != null)
-                          unawaited(_changeSearchHistory(profileId, queries));
-                      },
-                      shortcutOverrides:
-                          _preferences?.value.shortcutOverrides ?? const {},
-                      onShortcutOverridesChanged: (bindings) =>
-                          unawaited(_changeShortcuts(bindings)),
+                      child: MusicShell(
+                        key: ValueKey(widget.backend.session?.sessionId),
+                        backend: widget.backend,
+                        themeMode: _theme,
+                        onThemeChanged: _changeTheme,
+                        desktopLayout:
+                            _preferences?.value.desktopLayouts[profileId] ??
+                            const DesktopLayout(),
+                        onDesktopLayoutChanged: (layout) {
+                          if (profileId != null && Platform.isLinux) {
+                            unawaited(_saveDesktopLayout(profileId, layout));
+                          }
+                        },
+                        searchHistory:
+                            _preferences?.value.searchHistory[profileId] ??
+                            const [],
+                        lastAudibleVolume:
+                            _preferences?.value.lastAudibleVolume[profileId] ??
+                            0.7,
+                        onLastAudibleVolumeChanged: (gain) {
+                          if (profileId != null) {
+                            unawaited(
+                              _rememberLastAudibleVolume(profileId, gain),
+                            );
+                          }
+                        },
+                        onSearchHistoryChanged: (queries) {
+                          if (profileId != null)
+                            unawaited(_changeSearchHistory(profileId, queries));
+                        },
+                        shortcutOverrides:
+                            _preferences?.value.shortcutOverrides ?? const {},
+                        onShortcutOverridesChanged: (bindings) =>
+                            unawaited(_changeShortcuts(bindings)),
+                      ),
                     )
                   : Scaffold(
                       body: SafeArea(
