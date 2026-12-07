@@ -922,7 +922,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    #[allow(clippy::unwrap_used, reason = "valid lyric fixtures must parse successfully")]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "valid lyric fixtures must parse successfully"
+    )]
     fn lyrics_search_returns_real_bounded_deduplicated_candidates() {
         let query = TrackQuery::new("Song", "Artist", Some("Album"), 180).unwrap();
         let row = |id: u64, title: &str, album: &str, duration: f64| {
@@ -965,7 +968,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::unwrap_used, reason = "valid lyric fixtures must parse successfully")]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "valid lyric fixtures must parse successfully"
+    )]
     fn lyrics_search_does_not_invent_timing_or_offer_empty_instrumental_results() {
         let query = TrackQuery::new("Song", "Artist", None, 180).unwrap();
         let rows = json!([

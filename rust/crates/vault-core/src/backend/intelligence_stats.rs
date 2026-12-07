@@ -134,7 +134,10 @@ fn intelligence_reader(session: &Session) -> Result<ProjectionReader, ApiError> 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "database fixtures and expected successful operations are test assertions")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "database fixtures and expected successful operations are test assertions"
+)]
 mod tests {
     use super::*;
     use vault_domain::{Action, ChatId, Event, MessageId, Metadata, Source, UserId};

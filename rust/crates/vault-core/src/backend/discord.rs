@@ -694,7 +694,10 @@ fn run_worker(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "IPC fixture setup and assertions must fail the test immediately")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "IPC fixture setup and assertions must fail the test immediately"
+)]
 mod tests {
     use super::*;
 

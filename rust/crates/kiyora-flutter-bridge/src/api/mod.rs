@@ -1,6 +1,6 @@
 //! Deliberately small DTO boundary; IDs retain the backend's session fencing.
-pub mod auth;
 pub mod audio_controls;
+pub mod auth;
 pub mod content;
 pub mod discord;
 pub mod edits;

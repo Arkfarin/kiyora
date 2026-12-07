@@ -219,7 +219,10 @@ pub(super) fn store(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, reason = "filesystem fixture and expected-result assertions must fail immediately")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "filesystem fixture and expected-result assertions must fail immediately"
+)]
 mod tests {
     use super::*;
     #[test]

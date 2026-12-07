@@ -101,7 +101,10 @@ async fn wait_cached(
 }
 
 #[tokio::test]
-#[allow(clippy::expect_used, reason = "offline decoder readiness timeout is a test assertion")]
+#[allow(
+    clippy::expect_used,
+    reason = "offline decoder readiness timeout is a test assertion"
+)]
 async fn verified_automatic_cache_survives_reopen_and_primes_decoder_without_network() {
     let binding = Binding {
         vault_id: Uuid::new_v4(),

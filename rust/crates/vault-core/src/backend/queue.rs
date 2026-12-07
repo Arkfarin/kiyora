@@ -1705,7 +1705,11 @@ impl Backend {
     }
 }
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "fixture failures and timeout assertions must fail these queue tests")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "fixture failures and timeout assertions must fail these queue tests"
+)]
 mod tests {
     use super::*;
     async fn playback_fixture() -> (tempfile::TempDir, Backend, Uuid, Uuid) {

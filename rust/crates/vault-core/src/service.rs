@@ -2890,7 +2890,11 @@ async fn handle<T: Telegram + Clone + 'static>(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, reason = "playback fixture and channel timeout failures are test assertions")]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "playback fixture and channel timeout failures are test assertions"
+)]
 mod playback_lane_tests {
     use super::*;
     use vault_db::{Binding, Database};
