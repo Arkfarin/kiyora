@@ -87,7 +87,7 @@ jobs:
           path: |
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
-          key: gradle-modules-ubuntu24-${{ env.FLUTTER_REVISION }}-${{ hashFiles('flutter/android/**/*.gradle.kts', 'flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/pubspec.lock') }}
+          key: gradle-modules-ubuntu24-${{ env.FLUTTER_REVISION }}-${{ hashFiles('.github/gradle/ci.init.gradle', 'flutter/android/**/*.gradle.kts', 'flutter/android/gradle/wrapper/gradle-wrapper.properties', 'flutter/pubspec.lock') }}
       - name: Provision Android command-line tools
         if: startsWith(matrix.platform, 'android-')
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
@@ -116,24 +116,8 @@ jobs:
         if: startsWith(matrix.platform, 'android-')
         run: |
           flutter_gradle="$RUNNER_TEMP/flutter-sdk/packages/flutter_tools/gradle"
-          settings="$flutter_gradle/settings.gradle.kts"
-          # The pinned SDK declares dependency repositories, but no plugin repositories.
-          test "$(head -n 1 "$settings")" = 'dependencyResolutionManagement {'
-          cat - "$settings" <<'KOTLIN' > "$RUNNER_TEMP/flutter-gradle.settings.gradle.kts"
-          pluginManagement {
-              repositories {
-                  exclusiveContent {
-                      forRepository { gradlePluginPortal() }
-                      filter {
-                          includeGroup("org.gradle.kotlin.kotlin-dsl")
-                          includeGroup("org.gradle.kotlin")
-                      }
-                  }
-                  mavenCentral()
-              }
-          }
-          KOTLIN
-          mv "$RUNNER_TEMP/flutter-gradle.settings.gradle.kts" "$settings"
+          init_dir="${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+          install -Dm644 .github/gradle/ci.init.gradle "$init_dir/kiyora-ci.gradle"
           resolve=(flutter/android/gradlew -p "$flutter_gradle" help --console=plain --info)
           if ! "${resolve[@]}" 2>&1 | tee "$RUNNER_TEMP/flutter-gradle.log"; then
             grep -Fq "could not resolve plugin artifact" "$RUNNER_TEMP/flutter-gradle.log" || exit 1
