@@ -6,23 +6,34 @@ use std::collections::VecDeque;
 const MAX_ENTRIES: usize = 64;
 #[derive(Default)]
 pub(super) struct WaveformCache {
-    values: VecDeque<(String, Vec<f32>)>,
+    values: VecDeque<(String, u32, Vec<f32>)>,
 }
 impl WaveformCache {
     fn get(&mut self, digest: &str) -> Option<Vec<f32>> {
-        let position = self.values.iter().position(|(id, _)| id == digest)?;
+        let position = self.values.iter().position(|(id, _, _)| id == digest)?;
         let pair = self.values.remove(position)?;
-        let result = pair.1.clone();
+        if pair.1 != vault_media::WAVEFORM_VERSION || !valid_envelope(&pair.2) {
+            return None;
+        }
+        let result = pair.2.clone();
         self.values.push_back(pair);
         Some(result)
     }
     fn put(&mut self, digest: String, samples: Vec<f32>) {
-        self.values.retain(|(id, _)| id != &digest);
-        self.values.push_back((digest, samples));
+        self.values.retain(|(id, _, _)| id != &digest);
+        if !valid_envelope(&samples) {
+            return;
+        }
+        self.values
+            .push_back((digest, vault_media::WAVEFORM_VERSION, samples));
         if self.values.len() > MAX_ENTRIES {
             self.values.pop_front();
         }
     }
+}
+
+fn valid_envelope(samples: &[f32]) -> bool {
+    samples.len() == vault_media::WAVEFORM_BINS && samples.iter().all(|v| (0.0..=1.0).contains(v))
 }
 
 impl Backend {
@@ -132,5 +143,27 @@ impl Backend {
                 None
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_rejects_wrong_digest_version_length_and_non_finite_values() {
+        let mut cache = WaveformCache::default();
+        let samples = vec![0.25; vault_media::WAVEFORM_BINS];
+        cache.put("current".into(), samples.clone());
+        assert!(cache.get("other").is_none());
+        assert_eq!(cache.get("current"), Some(samples.clone()));
+        cache
+            .values
+            .push_back(("stale".into(), vault_media::WAVEFORM_VERSION - 1, samples));
+        assert!(cache.get("stale").is_none());
+        cache.put("short".into(), vec![0.2]);
+        assert!(cache.get("short").is_none());
+        cache.put("invalid".into(), vec![f32::NAN; vault_media::WAVEFORM_BINS]);
+        assert!(cache.get("invalid").is_none());
     }
 }

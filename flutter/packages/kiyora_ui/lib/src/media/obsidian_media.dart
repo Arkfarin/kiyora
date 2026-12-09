@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/kiyora_theme.dart';
@@ -249,17 +251,25 @@ class _WaveformPainter extends CustomPainter {
   final Color active, inactive;
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.isEmpty || samples.isEmpty) return;
     final count = (size.width / 4).floor().clamp(1, samples.length);
     final w = size.width / count;
+    final paint = Paint();
     for (var i = 0; i < count; i++) {
       final start = i * samples.length ~/ count;
       final end = (i + 1) * samples.length ~/ count;
-      var peak = 0.0;
+      // Aggregate energy rather than maxima when the viewport is narrower
+      // than the envelope: one transient must not fill the whole bar.
+      var energy = 0.0;
       for (var j = start; j < end; j++) {
-        if (samples[j].isFinite)
-          peak = peak > samples[j].abs() ? peak : samples[j].abs();
+        final sample = samples[j];
+        if (sample.isFinite) {
+          final amplitude = sample.clamp(0.0, 1.0);
+          energy += amplitude * amplitude;
+        }
       }
-      final h = 2 + peak.clamp(0.0, 1.0) * (size.height - 8).clamp(0.0, 40.0);
+      final rms = math.sqrt(energy / (end - start));
+      final h = 2 + rms * (size.height - 8).clamp(0.0, 40.0);
       final rect = Rect.fromCenter(
         center: Offset((i + .5) * w, size.height / 2),
         width: (w - 1).clamp(1.0, 3.0),
@@ -267,7 +277,7 @@ class _WaveformPainter extends CustomPainter {
       );
       canvas.drawRRect(
         RRect.fromRectAndRadius(rect, const Radius.circular(2)),
-        Paint()..color = i / count <= progress ? active : inactive,
+        paint..color = (i + .5) / count <= progress ? active : inactive,
       );
     }
   }

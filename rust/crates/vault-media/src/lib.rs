@@ -11,7 +11,7 @@ pub use download::*;
 pub use duplicates::*;
 pub use import::*;
 pub use pcm::PlaybackInput;
-pub use pcm::waveform::{WAVEFORM_BINS, WAVEFORM_MAX_BYTES, cached_waveform};
+pub use pcm::waveform::{WAVEFORM_BINS, WAVEFORM_MAX_BYTES, WAVEFORM_VERSION, cached_waveform};
 pub use playback::*;
 pub use stream::*;
 
