@@ -67,6 +67,10 @@ void main() {
     await tester.pumpWidget(page());
     final toggle = find.byKey(const ValueKey('player-lyrics-toggle'));
     expect(find.byType(LyricsView), findsNothing);
+    final baselineOverlays = tester
+        .widgetList<Overlay>(find.byType(Overlay))
+        .length;
+    final baselineTransient = tester.binding.transientCallbackCount;
 
     await tester.ensureVisible(toggle);
     await tester.tap(toggle);
@@ -74,13 +78,20 @@ void main() {
     expect(find.byType(LyricsView), findsOneWidget);
     expect(native.reads, hasLength(1));
 
-    await tester.tap(toggle);
-    await tester.pump(const Duration(milliseconds: 25));
-    await tester.tap(toggle);
-    await tester.pump(const Duration(milliseconds: 25));
+    // Forty interruptions before the initial provider request finishes must
+    // reuse the same artwork/lyrics layers without accumulating outgoing
+    // elements, pending providers or transient route overlays.
+    for (var i = 0; i < 40; i++) {
+      await tester.tap(toggle);
+      await tester.pump(Duration(milliseconds: i.isEven ? 8 : 13));
+    }
     expect(find.byType(LyricsView), findsOneWidget);
     expect(find.text('Обложка'), findsOneWidget);
     expect(native.reads, hasLength(1), reason: 'toggles must not refetch');
+    expect(
+      tester.widgetList<Overlay>(find.byType(Overlay)),
+      hasLength(baselineOverlays),
+    );
 
     native.reads.single.$2.complete(
       const content.Lyrics(
@@ -89,6 +100,12 @@ void main() {
     );
     await tester.pump(const Duration(milliseconds: 400));
     expect(find.text('Inline source line'), findsOneWidget);
+    // The playing view can have a legitimate active ticker, but interrupted
+    // transitions must not leave dozens of separately scheduled callbacks.
+    expect(
+      tester.binding.transientCallbackCount,
+      lessThanOrEqualTo(baselineTransient + 1),
+    );
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
