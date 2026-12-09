@@ -14,6 +14,7 @@ Source branch: `feature/obsidian-ui`. This checkpoint is deliberately **not** a 
 | `flutter test --concurrency=4` | Pass (352 passing, 1 skipped) | All Flutter tests after waveform golden updates |
 | `flutter test test/backend_controller_test.dart` | Pass (25/25) | Includes permanent vs transient feed errors and profile fencing |
 | `flutter test test/settings_surfaces_visual_test.dart test/desktop_shell_test.dart test/obsidian_gallery_test.dart` | Pass (27/27) | Includes narrow-screen settings adjustment and all gallery goldens |
+| `flutter test test/player_inline_lyrics_test.dart` | Pass (4/4) | Includes 40 interrupted Artwork/Lyrics switches, overlay count and bounded scheduled callbacks |
 | `flutter build linux --release` | Pass | Native GTK Linux release build |
 | Android Gradle tests / release APK | **Blocked** | Pinned Android TDLib JNI binary absent (`arm64-v8a/libtdjson.so`); source preparation requires a slow external dependency download |
 | Physical Android QA | **Not run** | `adb devices -l` did not list a connected device |
@@ -28,6 +29,7 @@ The attached video was recorded from a **real Flutter Linux release binary**, ru
 - [Contact sheet](native-burst-contact-sheet.png): 18 frames sampled from the native video.
 - [Input timing CSV](linux-native-burst-timing.csv): click timing evidence for the rapid sequence.
 - [Library screen](native-release-library-1280x800.png): native UI with the full-collection download affordance absent.
+- [Final settings screen](native-release-settings-final-1280x800.png): native GTK release rebuilt after the directory-width fix, at 1280×800 with the info panel open. Long category labels including «Воспроизведение» fit without intraword breaks.
 
 No visible stacked context panels, duplicated controls or clipping were found in these frames. This validates that specific Linux interaction path, **not all possible animations or long-running sessions**. The synthetic profile has no Telegram credentials, so reauthentication is expected rather than proof of a successful live Telegram reconnection.
 
