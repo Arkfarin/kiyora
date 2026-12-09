@@ -824,7 +824,10 @@ impl CommandStatus {
         matches!(
             (self, next),
             (Created, Sending)
-                | (Sending, ServerAck | UnknownOnTimeout | TelegramError)
+                // Only an explicit server refusal proving the write never
+                // reached Telegram may return Sending to Created. Ambiguous
+                // failures stay UNKNOWN_ON_TIMEOUT and are reconciled first.
+                | (Sending, Created | ServerAck | UnknownOnTimeout | TelegramError)
                 | (ServerAck, Reconciling | UnknownOnTimeout)
                 | (UnknownOnTimeout, Reconciling)
                 | (Reconciling, UnknownOnTimeout)

@@ -2,7 +2,7 @@ use crate::*;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -1717,12 +1717,49 @@ fn schedule_retry(
 ) {
     if matches!(mode, RuntimeMode::Reconnecting | RuntimeMode::Syncing) {
         if retry.is_none() {
-            *retry = Some(tokio::time::Instant::now() + *backoff);
+            // A capped, bounded positive jitter keeps reconnecting sessions
+            // from hitting Telegram on the same fixed exponential cadence.
+            // This schedules only read/reconcile work; explicit mutations and
+            // FloodWait remain subject to the existing native policies.
+            let jitter_limit = backoff.as_millis() / 5;
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| u128::from(elapsed.subsec_nanos()));
+            let jitter_ms = (seed % (jitter_limit + 1)) as u64;
+            *retry =
+                Some(tokio::time::Instant::now() + *backoff + Duration::from_millis(jitter_ms));
             *backoff = (*backoff * 2).min(Duration::from_secs(60));
         }
     } else {
         *retry = None;
         *backoff = Duration::from_secs(2);
+    }
+}
+
+#[cfg(test)]
+mod reconnect_retry_policy_tests {
+    use super::*;
+
+    #[test]
+    fn retry_has_bounded_jitter_is_single_flight_and_resets_on_ready() {
+        let mut retry = None;
+        let mut backoff = Duration::from_secs(2);
+        let before = tokio::time::Instant::now();
+        schedule_retry(RuntimeMode::Reconnecting, &mut retry, &mut backoff);
+        let Some(first) = retry else {
+            panic!("a reconnecting session must schedule a retry");
+        };
+        assert!(first >= before + Duration::from_secs(2));
+        assert!(first <= tokio::time::Instant::now() + Duration::from_millis(2400));
+        assert_eq!(backoff, Duration::from_secs(4));
+
+        schedule_retry(RuntimeMode::Reconnecting, &mut retry, &mut backoff);
+        assert_eq!(retry, Some(first), "a pending retry is never multiplied");
+        assert_eq!(backoff, Duration::from_secs(4));
+
+        schedule_retry(RuntimeMode::OnlineReady, &mut retry, &mut backoff);
+        assert_eq!(retry, None);
+        assert_eq!(backoff, Duration::from_secs(2));
     }
 }
 fn relevant(update: &Update, chat: vault_domain::ChatId) -> bool {

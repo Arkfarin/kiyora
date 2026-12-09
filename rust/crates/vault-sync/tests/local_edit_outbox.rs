@@ -164,3 +164,78 @@ async fn queued_metadata_survives_restart_and_remote_version_conflict_is_not_reb
     client.flush_local_favorites(&cancel).await.unwrap();
     assert_eq!(server.messages().unwrap().len(), before + 1);
 }
+
+#[tokio::test]
+async fn telegram_flood_wait_retries_only_a_proven_unsent_local_edit() {
+    let (server, mut writer) = setup().await;
+    let cancel = CancellationToken::new();
+    let playlist = Uuid::new_v4();
+    writer
+        .execute(
+            Uuid::new_v4(),
+            playlist,
+            Action::PlaylistCreate {
+                title: "original".into(),
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let before = server.messages().unwrap().len();
+    server
+        .set_faults(Faults {
+            flood_wait_on_send: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    let op = Uuid::new_v4();
+    let expected = writer.state().await.unwrap().playlists[&playlist].updated_order;
+    let saved = writer
+        .queue_local_edit(
+            op,
+            playlist,
+            Action::PlaylistMetadataUpdate {
+                patch: PlaylistPatch {
+                    title: Some("after wait".into()),
+                    expected_order: Some(expected),
+                    ..Default::default()
+                },
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status, CommandStatus::Created);
+    assert_eq!(
+        writer.command(op).await.unwrap().unwrap().status,
+        CommandStatus::Created
+    );
+    assert_eq!(server.messages().unwrap().len(), before);
+
+    // Even a manual sync cannot shorten the server's cooldown. No network
+    // request is issued while the monotonic deadline is active.
+    let reads_before = server.history_calls().unwrap();
+    assert!(matches!(
+        writer.sync(&cancel).await,
+        Err(vault_sync::SyncError::Telegram(
+            vault_telegram::TelegramError::RateLimited { .. }
+        ))
+    ));
+    assert_eq!(server.history_calls().unwrap(), reads_before);
+
+    server.set_faults(Faults::default()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    writer.sync(&cancel).await.unwrap();
+    writer.flush_local_favorites(&cancel).await.unwrap();
+    assert_eq!(
+        writer.command(op).await.unwrap().unwrap().status,
+        CommandStatus::Applied
+    );
+    assert_eq!(
+        writer.state().await.unwrap().playlists[&playlist].title,
+        "after wait"
+    );
+    assert_eq!(server.messages().unwrap().len(), before + 1);
+    writer.flush_local_favorites(&cancel).await.unwrap();
+    assert_eq!(server.messages().unwrap().len(), before + 1);
+}

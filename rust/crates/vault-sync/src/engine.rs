@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -81,6 +84,9 @@ pub struct SyncEngine<T: Telegram> {
     // local checkpoint. Edits, deletions, disconnects and update loss revoke it.
     confirmed_head: Option<RemoteMessage>,
     full_reconcile_required: bool,
+    /// Monotonic Telegram FLOOD_WAIT deadline; only explicit rejection can
+    /// schedule a replay of the same persisted, never-sent operation.
+    retry_not_before: Option<tokio::time::Instant>,
 }
 impl<T: Telegram> SyncEngine<T> {
     pub fn new(transport: T, db: Database, device_id: String) -> Self {
@@ -106,6 +112,7 @@ impl<T: Telegram> SyncEngine<T> {
             verified: None,
             confirmed_head: None,
             full_reconcile_required: true,
+            retry_not_before: None,
         }
     }
     pub fn reader(&self) -> crate::ProjectionReader {
@@ -265,6 +272,17 @@ impl<T: Telegram> SyncEngine<T> {
         changed
     }
     pub(crate) fn fail(&mut self, error: &SyncError) {
+        if let SyncError::Telegram(TelegramError::RateLimited {
+            retry_after_seconds,
+        }) = error
+        {
+            // Never extend an active cooldown when an internal status check
+            // encounters the same deadline again.
+            let now = tokio::time::Instant::now();
+            if self.retry_not_before.is_none_or(|deadline| deadline <= now) {
+                self.retry_not_before = Some(now + Duration::from_secs(*retry_after_seconds));
+            }
+        }
         self.full_reconcile_required = true;
         self.mode = match error {
             SyncError::Telegram(TelegramError::AuthRequired | TelegramError::Closed) => {
@@ -287,6 +305,7 @@ impl<T: Telegram> SyncEngine<T> {
         }
     }
     pub async fn sync(&mut self, cancel: &CancellationToken) -> Result<(), SyncError> {
+        self.check_rate_limit()?;
         self.full_reconcile_required = true;
         self.mode = RuntimeMode::Syncing;
         let result = self.sync_inner(cancel).await;
@@ -303,8 +322,22 @@ impl<T: Telegram> SyncEngine<T> {
     /// A cold client or any loss of continuity goes through the full audit.
     /// There is no time-based freshness assumption and no persisted ready flag.
     pub async fn catch_up(&mut self, cancel: &CancellationToken) -> Result<(), SyncError> {
+        self.check_rate_limit()?;
         self.catch_up_with_expected_deletions(cancel, &std::collections::BTreeSet::new())
             .await
+    }
+
+    fn check_rate_limit(&mut self) -> Result<(), SyncError> {
+        if let Some(until) = self.retry_not_before {
+            if let Some(remaining) = until.checked_duration_since(tokio::time::Instant::now()) {
+                return Err(TelegramError::RateLimited {
+                    retry_after_seconds: remaining.as_secs().saturating_add(1),
+                }
+                .into());
+            }
+            self.retry_not_before = None;
+        }
+        Ok(())
     }
     pub(crate) async fn catch_up_with_expected_deletions(
         &mut self,
@@ -1105,7 +1138,12 @@ impl<T: Telegram> SyncEngine<T> {
                 .await?;
             }
             Err(error) => {
-                let status = if error.definitely_not_sent() {
+                let status = if matches!(error, TelegramError::RateLimited { .. }) {
+                    // TDLib explicitly rejected the send. The same durable
+                    // intent can be retried after FLOOD_WAIT without creating
+                    // another command or changing the original operation ID.
+                    CommandStatus::Created
+                } else if error.definitely_not_sent() {
                     CommandStatus::TelegramError
                 } else {
                     CommandStatus::UnknownOnTimeout

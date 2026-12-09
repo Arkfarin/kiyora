@@ -33,6 +33,9 @@ pub struct Faults {
     /// Delete after capturing the next history response, before its caller replays it.
     pub remove_after_history: Option<MessageId>,
     pub flood_wait: Option<u64>,
+    /// Explicit FLOOD_WAIT only at the send boundary, after read preflight.
+    /// A rejected send never creates a remote message.
+    pub flood_wait_on_send: Option<u64>,
     /// Fail before the Nth subsequent call (1 is next); may model a process crash.
     pub fail_call: Option<usize>,
     pub download_delay_ms: u64,
@@ -448,6 +451,11 @@ impl Telegram for FakeTelegram {
     ) -> Result<RemoteMessage, TelegramError> {
         let mut server = self.server.lock()?;
         server.gate(cancel)?;
+        if let Some(retry_after_seconds) = server.faults.flood_wait_on_send.take() {
+            return Err(TelegramError::RateLimited {
+                retry_after_seconds,
+            });
+        }
         server.append(chat, text, None)
     }
     async fn send_document(
