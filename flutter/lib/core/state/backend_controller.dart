@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
@@ -50,6 +51,11 @@ class BackendController extends ChangeNotifier {
   final jobRevision = ValueNotifier<int>(0);
   final commandResults = ValueNotifier<edits.Command?>(null);
   api.EventFeed? _feed;
+  Future<void>? _feedRecovery;
+  Timer? _feedRetryTimer;
+  Completer<void>? _feedRetryWake;
+  bool _feedRecovering = false;
+  bool get feedRecovering => _feedRecovering;
   auth.Operation? _operation;
   int _epoch = 0;
   int _trackRequest = 0;
@@ -103,7 +109,16 @@ class BackendController extends ChangeNotifier {
       notifyListeners();
       profiles = await api.profiles();
       if (_closing) return;
-      await _attach();
+      try {
+        await _attach();
+      } catch (failure) {
+        // Permanent native errors need a visible user action; repeating a
+        // corrupt projection or missing keyring indefinitely cannot heal it.
+        if (failure is api.BridgeError && !failure.retryable) rethrow;
+        // Initialization and the local profile succeeded. Recover a transient
+        // feed/snapshot error without stranding the user on the startup page.
+        unawaited(_reconnectFeed(_epoch));
+      }
       _started = true;
     } catch (e) {
       error = e;
@@ -198,6 +213,19 @@ class BackendController extends ChangeNotifier {
 
   Future<void> _detach({bool cancelOperation = true}) async {
     _epoch++;
+    // Recovery loops are fenced by the old epoch; the next profile owns its
+    // own loop and never waits for the previous profile's backoff timer.
+    _feedRecovery = null;
+    _feedRetryTimer?.cancel();
+    _feedRetryTimer = null;
+    if (_feedRetryWake case final wake?) {
+      _feedRetryWake = null;
+      if (!wake.isCompleted) wake.complete();
+    }
+    if (_feedRecovering) {
+      _feedRecovering = false;
+      notifyListeners();
+    }
     _authRequest++;
     _refreshTimer?.cancel();
     _refreshTimer = null;
@@ -370,24 +398,68 @@ class BackendController extends ChangeNotifier {
     }
   }
 
-  Future<void> _reconnectFeed(int epoch) async {
-    // Five attempts, then retain the error and expose explicit refresh/retry.
-    var delay = 1;
-    for (
-      var attempt = 0;
-      attempt < 5 && !_closing && epoch == _epoch;
-      attempt++
-    ) {
-      await Future<void>.delayed(Duration(seconds: delay));
-      if (_closing || epoch != _epoch) return;
-      try {
-        await _attach();
-        return;
-      } catch (e) {
-        if (_closing || epoch != _epoch) return;
-        error = e;
+  Future<void> _reconnectFeed(int epoch) {
+    if (_closing || epoch != _epoch || _feed != null) {
+      return Future.value();
+    }
+    // Several consumers can observe the same feed closure. Only one recovery
+    // resubscribes; Telegram connection recovery remains Rust-owned.
+    if (_feedRecovery case final active?) return active;
+    final recovery = _recoverFeed(epoch);
+    _feedRecovery = recovery;
+    unawaited(
+      recovery.whenComplete(() {
+        if (identical(_feedRecovery, recovery)) _feedRecovery = null;
+      }),
+    );
+    return recovery;
+  }
+
+  Future<void> _recoverFeed(int epoch) async {
+    _feedRecovering = true;
+    notifyListeners();
+    var seconds = 1;
+    final jitter = Random();
+    try {
+      while (!_closing && epoch == _epoch && _feed == null) {
+        // Jitter prevents several application instances from reconnecting in
+        // lockstep. This never retries an unknown-outcome user mutation.
+        final wake = Completer<void>();
+        final timer = Timer(
+          Duration(milliseconds: seconds * 1000 + jitter.nextInt(500)),
+          wake.complete,
+        );
+        _feedRetryWake = wake;
+        _feedRetryTimer = timer;
+        await wake.future;
+        timer.cancel();
+        if (identical(_feedRetryWake, wake)) _feedRetryWake = null;
+        if (identical(_feedRetryTimer, timer)) _feedRetryTimer = null;
+        if (_closing || epoch != _epoch || _feed != null) return;
+        try {
+          await _attach();
+          if (_feed != null) {
+            error = null;
+            notifyListeners();
+            return;
+          }
+        } on api.BridgeError catch (failure) {
+          if (!failure.retryable) {
+            error = failure;
+            notifyListeners();
+            return;
+          }
+          seconds = (seconds * 2).clamp(1, 60);
+        } catch (_) {
+          // A lost event subscription is recoverable. Diagnostics remain in
+          // the native layer and the shell has one passive status indicator.
+          seconds = (seconds * 2).clamp(1, 60);
+        }
+      }
+    } finally {
+      if (!_closing && epoch == _epoch) {
+        _feedRecovering = false;
         notifyListeners();
-        delay = (delay * 2).clamp(1, 30);
       }
     }
   }

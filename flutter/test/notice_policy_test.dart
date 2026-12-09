@@ -16,13 +16,13 @@ void main() {
       edits.CommandState.serverAck,
       edits.CommandState.reconciling,
       edits.CommandState.applied,
+      edits.CommandState.unknown,
     ]) {
       expect(commandNeedsAttention(state), isFalse, reason: state.name);
     }
     for (final state in [
       edits.CommandState.rejected,
       edits.CommandState.telegramError,
-      edits.CommandState.unknown,
     ]) {
       expect(commandNeedsAttention(state), isTrue, reason: state.name);
     }

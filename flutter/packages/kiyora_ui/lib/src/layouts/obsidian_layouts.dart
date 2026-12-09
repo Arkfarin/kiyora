@@ -450,6 +450,38 @@ class MediaSection extends StatelessWidget {
   );
 }
 
+/// Shared metadata layout for the gallery, the desktop details panel and the
+/// Android details sheet. Sections share one spacing rhythm across surfaces.
+class InfoTable extends StatelessWidget {
+  const InfoTable({
+    super.key,
+    required this.sections,
+    this.spacing = KiyoraMetrics.space20,
+  });
+
+  final List<Widget> sections;
+  final double spacing;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    mainAxisSize: MainAxisSize.min,
+    spacing: spacing,
+    children: sections,
+  );
+}
+
+class InfoSection extends StatelessWidget {
+  const InfoSection({super.key, required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) =>
+      SettingsGroup(title: title, children: children);
+}
+
 class InfoRow extends StatelessWidget {
   const InfoRow({super.key, required this.label, required this.value});
   final String label, value;
@@ -485,12 +517,35 @@ class InfoRow extends StatelessWidget {
 }
 
 class InfoGroup extends StatelessWidget {
+  /// Compatibility wrapper for older details screens.
   const InfoGroup({super.key, required this.title, required this.children});
   final String title;
   final List<Widget> children;
   @override
   Widget build(BuildContext context) =>
-      SettingsGroup(title: title, children: children);
+      InfoSection(title: title, children: children);
+}
+
+/// Technical metadata is supplied by the host's real local projection. The
+/// component intentionally does not guess bitrate, sample rate or file size.
+class TechnicalDetailsTable extends StatelessWidget {
+  const TechnicalDetailsTable({
+    super.key,
+    required this.fields,
+    this.title = 'Аудиофайл',
+  });
+
+  final String title;
+  final List<(String, String)> fields;
+
+  @override
+  Widget build(BuildContext context) => InfoSection(
+    title: title,
+    children: [
+      for (final (label, value) in fields)
+        if (value.trim().isNotEmpty) InfoRow(label: label, value: value),
+    ],
+  );
 }
 
 /// Intrinsic-height grid with consistent column widths; intended for bounded

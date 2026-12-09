@@ -11,10 +11,14 @@ import '../core/bridge/generated/api/edits.dart' as edits;
 import '../core/routing/navigation.dart';
 import '../core/shortcuts/music_shortcuts.dart';
 import '../core/notifications/notice_presenter.dart';
+import '../core/notifications/diagnostics.dart';
+import '../core/notifications/user_error.dart';
+import '../core/bridge/generated/api/vault.dart' as vault;
 import '../core/state/backend_controller.dart';
 import '../core/state/ui_preferences.dart';
 import '../core/state/music_data_preferences.dart';
 import '../core/widgets/kiyora_brand.dart';
+import '../core/widgets/connection_indicator.dart';
 import '../features/home/home_view.dart';
 import '../features/imports/import_view.dart';
 import '../features/imports/import_selection.dart';
@@ -166,6 +170,17 @@ class _MusicShellState extends State<MusicShell> {
     if (identical(b.error, _lastError) || !mounted) return;
     _lastError = b.error;
     if (b.errorPresentedLocally) return;
+    if (isTransientConnectivityError(b.error) &&
+        (b.feedRecovering ||
+            const {
+              vault.Mode.reconnecting,
+              vault.Mode.degradedReadonly,
+            }.contains(b.runtime?.mode))) {
+      // The passive connection strip already explains this condition. Keep a
+      // bounded diagnostic record and avoid one toast per background retry.
+      KiyoraDiagnostics.instance.recordError(b.error);
+      return;
+    }
     _notices.showError(context, b.error!);
   }
 
@@ -304,6 +319,8 @@ class _MusicShellState extends State<MusicShell> {
         pageBuilder: (_, _, _) => FullscreenPlayer(
           backend: b,
           navigation: _navigation,
+          musicData: widget.musicDataPreferences,
+          cacheDirectory: widget.musicDataCacheDirectory,
           openQueue: () => _openPanel(ContextPanel.queue),
           openLyrics: () => _openPanel(ContextPanel.lyrics),
         ),
@@ -886,6 +903,7 @@ class _MusicShellState extends State<MusicShell> {
                           ),
                         ),
                         if (!keyboard) player,
+                        if (!keyboard) ConnectionStatusStrip(backend: b),
                       ],
                     )
                   : _desktopBody(
@@ -1303,6 +1321,7 @@ class _MusicShellState extends State<MusicShell> {
           ),
         ),
       ),
+      ConnectionStatusStrip(backend: b),
       player,
     ],
   );

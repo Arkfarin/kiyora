@@ -68,6 +68,7 @@ class TestApi extends RustLibApi {
   int shutdowns = 0;
   int subscriptions = 0;
   int failedSubscriptions = 0;
+  Object? subscribeError;
   api.Notification? onSubscribe;
   final feeds = <Feed>[];
   Completer<api.Session?>? startup;
@@ -129,6 +130,7 @@ class TestApi extends RustLibApi {
   @override
   Future<api.EventFeed> crateApiSubscribe() async {
     subscriptions++;
+    if (subscribeError case final failure?) throw failure;
     if (failedSubscriptions > 0) {
       failedSubscriptions--;
       throw StateError('subscription unavailable');
@@ -230,6 +232,36 @@ void main() {
     native.startupError = null;
     await controller.start();
     expect(controller.session, TestApi.session);
+  });
+  testWidgets('offline feed at launch keeps local session and recovers', (
+    tester,
+  ) async {
+    native.failedSubscriptions = 2;
+    await controller.start();
+    expect(controller.session, TestApi.session);
+    expect(controller.starting, isFalse);
+    expect(controller.feedRecovering, isTrue);
+    expect(native.initializations, 1);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 4));
+    expect(native.feeds.where((feed) => !feed.closed), hasLength(1));
+    expect(controller.feedRecovering, isFalse);
+    expect(native.initializations, 1);
+  });
+  testWidgets('permanent native subscription errors do not spin retry loops', (
+    tester,
+  ) async {
+    native.subscribeError = const api.BridgeError(
+      code: 'DatabaseCorrupt',
+      message: 'confidential internal detail',
+      retryable: false,
+    );
+    await expectLater(controller.start(), throwsA(isA<api.BridgeError>()));
+    expect(native.subscriptions, 1);
+    await tester.pump(const Duration(minutes: 3));
+    expect(native.subscriptions, 1);
+    expect(controller.feedRecovering, isFalse);
+    expect(controller.error, isA<api.BridgeError>());
   });
   test(
     'failed profile switch restores the existing session subscription',
@@ -633,29 +665,25 @@ void main() {
     await tester.pump();
     expect(controller.error, isStateError);
     expect(native.subscriptions, 2);
-    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 2));
     expect(native.subscriptions, 3);
     expect(native.feeds.where((feed) => !feed.closed), hasLength(1));
   });
 
-  testWidgets(
-    'reconnect stops after five retries and manual retry still works',
-    (tester) async {
-      await controller.start();
-      native.failedSubscriptions = 6;
-      await controller.refresh();
-      for (final seconds in [1, 2, 4, 8, 16]) {
-        await tester.pump(Duration(seconds: seconds));
-      }
-      expect(native.subscriptions, 7);
-      await tester.pump(const Duration(minutes: 1));
-      expect(native.subscriptions, 7);
-      expect(controller.error, isStateError);
-      await controller.refresh();
-      expect(native.feeds.where((feed) => !feed.closed), hasLength(1));
-      expect(controller.error, isNull);
-    },
-  );
+  testWidgets('reconnect continues after five failures with one live feed', (
+    tester,
+  ) async {
+    await controller.start();
+    native.failedSubscriptions = 6;
+    await controller.refresh();
+    for (var attempt = 0; attempt < 7; attempt++) {
+      await tester.pump(const Duration(seconds: 66));
+    }
+    expect(native.subscriptions, 8);
+    expect(native.feeds.where((feed) => !feed.closed), hasLength(1));
+    expect(controller.feedRecovering, isFalse);
+    expect(controller.error, isNull);
+  });
 
   testWidgets(
     'another overflow during reattachment starts a fresh subscription',

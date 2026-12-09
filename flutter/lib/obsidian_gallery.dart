@@ -1083,34 +1083,38 @@ class _ObsidianGalleryState extends State<ObsidianGallery> {
           ),
         ],
       ),
-      InfoGroup(
-        title: 'Метаданные',
-        children: [
-          InfoRow(label: 'Название', value: _title),
-          InfoRow(label: 'Исполнитель', value: _artist),
-          InfoRow(label: 'Альбом', value: _album),
-          const InfoRow(label: 'Жанр', value: 'Электронная музыка'),
-          const InfoRow(label: 'Год выпуска', value: '2026'),
-        ],
-      ),
-      InfoGroup(
-        title: 'Аудиофайл',
-        children: [
-          const InfoRow(label: 'Кодек', value: 'FLAC · 24 бит · 48 кГц'),
-          InfoRow(label: 'Длительность', value: _time(_duration)),
-          const InfoRow(
-            label: 'Источник',
-            value: 'Локальная демонстрация · реальный файл не загружен',
+      InfoTable(
+        spacing: KiyoraMetrics.space24,
+        sections: [
+          InfoSection(
+            title: 'Метаданные',
+            children: [
+              InfoRow(label: 'Название', value: _title),
+              InfoRow(label: 'Исполнитель', value: _artist),
+              InfoRow(label: 'Альбом', value: _album),
+              const InfoRow(label: 'Жанр', value: 'Электронная музыка'),
+              const InfoRow(label: 'Год выпуска', value: '2026'),
+            ],
           ),
-          const InfoRow(label: 'Автор текста', value: 'Нет данных'),
-        ],
-      ),
-      const InfoGroup(
-        title: 'Текст песни',
-        children: [
-          InfoRow(
-            label: 'Внешние источники',
-            value: 'Нет подключения. Сведения не запрашиваются.',
+          TechnicalDetailsTable(
+            fields: [
+              ('Кодек', 'FLAC · 24 бит · 48 кГц'),
+              ('Длительность', _time(_duration)),
+              (
+                'Источник',
+                'Локальная демонстрация · реальный файл не загружен',
+              ),
+              ('Автор текста', 'Нет данных'),
+            ],
+          ),
+          const InfoSection(
+            title: 'Текст песни',
+            children: [
+              InfoRow(
+                label: 'Внешние источники',
+                value: 'Нет подключения. Сведения не запрашиваются.',
+              ),
+            ],
           ),
         ],
       ),

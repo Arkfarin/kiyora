@@ -25,11 +25,16 @@ class LyricsView extends StatefulWidget {
     super.key,
     required this.backend,
     this.transport = false,
+    this.embedded = false,
     this.musicData = const MusicDataPreferences(),
     this.cacheDirectory,
   });
   final BackendController backend;
   final bool transport;
+
+  /// Fits inside the artwork slot of the player; uses the same source,
+  /// synchronized seeking and follow-scroll behavior as the full panel.
+  final bool embedded;
   final MusicDataPreferences musicData;
   final String? cacheDirectory;
   @override
@@ -45,6 +50,7 @@ class _LyricsViewState extends State<LyricsView> {
   String? _session;
   int _active = -1;
   int _generation = 0;
+  int _followRevision = 0;
   bool _loading = false;
   bool _readingEmbedded = false;
   bool _follow = true;
@@ -119,6 +125,7 @@ class _LyricsViewState extends State<LyricsView> {
     String rawFormat = 'lrc',
   }) {
     if (!mounted) return;
+    ++_followRevision;
     final offset = stored?.offsetMs ?? 0;
     setState(() {
       _lyrics = lyrics;
@@ -699,6 +706,7 @@ class _LyricsViewState extends State<LyricsView> {
     bool skipExternal = false,
   }) async {
     final generation = ++_generation;
+    ++_followRevision;
     final previous = _operation;
     _operation = null;
     // Clear stale lines immediately; a slow cancellation must not leave the
@@ -783,8 +791,14 @@ class _LyricsViewState extends State<LyricsView> {
 
   void _followActive() {
     if (!_follow || _active < 0) return;
+    final revision = ++_followRevision;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !_scroll.isAttached || !_follow || _active < 0) return;
+      if (!mounted ||
+          revision != _followRevision ||
+          !_scroll.isAttached ||
+          !_follow ||
+          _active < 0)
+        return;
       final motion = KiyoraMotion.of(context);
       final duration = motion.duration(context, KiyoraMotionRole.sharedAxis);
       if (duration == Duration.zero) {
@@ -808,7 +822,7 @@ class _LyricsViewState extends State<LyricsView> {
         Padding(
           padding: const EdgeInsets.symmetric(
             horizontal: KiyoraMetrics.space16,
-            vertical: KiyoraMetrics.space8,
+            vertical: KiyoraMetrics.space4,
           ),
           child: Row(
             children: [
@@ -817,7 +831,9 @@ class _LyricsViewState extends State<LyricsView> {
                   header: true,
                   child: Text(
                     'Текст песни',
-                    style: Theme.of(context).textTheme.titleLarge,
+                    style: widget.embedded
+                        ? Theme.of(context).textTheme.titleMedium
+                        : Theme.of(context).textTheme.titleLarge,
                   ),
                 ),
               ),
@@ -926,6 +942,8 @@ class _LyricsViewState extends State<LyricsView> {
             child: Text(
               'Источник текста: $_source${_stored?.license != null ? ' · ${_stored!.license}' : ''}',
               style: Theme.of(context).textTheme.bodySmall,
+              maxLines: widget.embedded ? 2 : null,
+              overflow: widget.embedded ? TextOverflow.ellipsis : null,
             ),
           ),
         if (_externalError != null)
@@ -955,46 +973,50 @@ class _LyricsViewState extends State<LyricsView> {
                 )
               : lines.isEmpty
               ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(KiyoraMetrics.space24),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          _loading
-                              ? 'Загружаем текст…'
-                              : _track == null
-                              ? 'Включите композицию, чтобы увидеть текст'
-                              : _readingEmbedded
-                              ? 'В аудиофайле тоже нет текста'
-                              : 'Для этой композиции пока нет текста',
-                          textAlign: TextAlign.center,
-                        ),
-                        if (!_loading &&
-                            _track != null &&
-                            !_readingEmbedded) ...[
-                          const SizedBox(height: KiyoraMetrics.space16),
-                          FilledButton.icon(
-                            onPressed: _lookingExternal
-                                ? null
-                                : _openExternalSearch,
-                            icon: const Icon(Icons.travel_explore_outlined),
-                            label: const Text('Найти текст автоматически'),
-                          ),
-                          const SizedBox(height: KiyoraMetrics.space16),
-                          OutlinedButton.icon(
-                            onPressed: () => _load(readEmbedded: true),
-                            icon: const Icon(Icons.audio_file_outlined),
-                            label: const Text('Проверить текст в аудиофайле'),
-                          ),
-                          const SizedBox(height: KiyoraMetrics.space8),
+                  // Inline artwork slots can be short in landscape or with
+                  // enlarged text. Keep recovery actions reachable by scroll.
+                  child: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.all(KiyoraMetrics.space24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           Text(
-                            'При необходимости загрузим аудиофайл из Telegram.',
+                            _loading
+                                ? 'Загружаем текст…'
+                                : _track == null
+                                ? 'Включите композицию, чтобы увидеть текст'
+                                : _readingEmbedded
+                                ? 'В аудиофайле тоже нет текста'
+                                : 'Для этой композиции пока нет текста',
                             textAlign: TextAlign.center,
-                            style: Theme.of(context).textTheme.bodySmall,
                           ),
+                          if (!_loading &&
+                              _track != null &&
+                              !_readingEmbedded) ...[
+                            const SizedBox(height: KiyoraMetrics.space16),
+                            FilledButton.icon(
+                              onPressed: _lookingExternal
+                                  ? null
+                                  : _openExternalSearch,
+                              icon: const Icon(Icons.travel_explore_outlined),
+                              label: const Text('Найти текст автоматически'),
+                            ),
+                            const SizedBox(height: KiyoraMetrics.space16),
+                            OutlinedButton.icon(
+                              onPressed: () => _load(readEmbedded: true),
+                              icon: const Icon(Icons.audio_file_outlined),
+                              label: const Text('Проверить текст в аудиофайле'),
+                            ),
+                            const SizedBox(height: KiyoraMetrics.space8),
+                            Text(
+                              'При необходимости загрузим аудиофайл из Telegram.',
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 )
@@ -1039,22 +1061,30 @@ class _LyricsViewState extends State<LyricsView> {
                               vertical: KiyoraMetrics.space12,
                             ),
                             child: AnimatedDefaultTextStyle(
-                              duration: MediaQuery.disableAnimationsOf(context)
-                                  ? Duration.zero
-                                  : KiyoraMetrics.fast,
-                              style: Theme.of(context).textTheme.titleLarge!
-                                  .copyWith(
-                                    fontWeight: FontWeight.w700,
-                                    height: 1.4,
-                                    color:
-                                        i == _active || lines[i].startMs == null
-                                        ? Theme.of(context)
-                                              .colorScheme
-                                              .onSurface
-                                        : Theme.of(context)
-                                              .colorScheme
-                                              .onSurfaceVariant,
-                                  ),
+                              duration: KiyoraMotion.of(
+                                context,
+                              ).duration(context, KiyoraMotionRole.textChange),
+                              style:
+                                  (widget.embedded
+                                          ? Theme.of(context)
+                                                .textTheme
+                                                .titleMedium!
+                                          : Theme.of(context)
+                                                .textTheme
+                                                .titleLarge!)
+                                      .copyWith(
+                                        fontWeight: FontWeight.w700,
+                                        height: 1.4,
+                                        color:
+                                            i == _active ||
+                                                lines[i].startMs == null
+                                            ? Theme.of(context)
+                                                  .colorScheme
+                                                  .onSurface
+                                            : Theme.of(context)
+                                                  .colorScheme
+                                                  .onSurfaceVariant,
+                                      ),
                               child: Text(lines[i].text),
                             ),
                           ),

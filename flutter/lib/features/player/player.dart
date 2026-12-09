@@ -10,6 +10,7 @@ import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
+import '../../core/state/music_data_preferences.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/widgets/artwork.dart';
 import '../../core/widgets/selected_builder.dart';
@@ -17,6 +18,7 @@ import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../settings/audio_controls_page.dart';
 import '../library/track_actions.dart';
 import '../library/track_details.dart';
+import '../lyrics/lyrics_view.dart';
 import 'external_track_art.dart';
 
 String musicTime(int milliseconds) {
@@ -901,10 +903,14 @@ class FullscreenPlayer extends StatefulWidget {
     required this.openQueue,
     required this.openLyrics,
     required this.navigation,
+    this.musicData = const MusicDataPreferences(),
+    this.cacheDirectory,
   });
   final BackendController backend;
   final VoidCallback openQueue, openLyrics;
   final MusicNavigation navigation;
+  final MusicDataPreferences musicData;
+  final String? cacheDirectory;
   @override
   State<FullscreenPlayer> createState() => _FullscreenPlayerState();
 }
@@ -912,6 +918,8 @@ class FullscreenPlayer extends StatefulWidget {
 class _FullscreenPlayerState extends State<FullscreenPlayer> {
   double _drag = 0;
   bool _dragging = false;
+  bool _showLyrics = false;
+  bool _lyricsMounted = false;
 
   BackendController get b => widget.backend;
 
@@ -986,34 +994,92 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
   );
 
   Widget _artwork(content.TrackDetail? track, double size) {
-    return GestureDetector(
-      onHorizontalDragEnd: (details) {
-        final velocity = details.primaryVelocity ?? 0;
-        if ((b.queue.value?.total ?? BigInt.zero) > BigInt.zero &&
-            velocity.abs() > 250) {
-          b.transport(
-            velocity < 0
-                ? const api.Transport.next()
-                : const api.Transport.previous(),
-          );
-        }
-      },
-      child: Center(
+    final duration = KiyoraMotion.of(context)
+        .duration(context, KiyoraMotionRole.artworkChange);
+    return Center(
+      child: SizedBox.square(
+        dimension: size,
         child: ClipRRect(
           borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
-          child: track == null
-              ? MusicArtwork(sessionId: b.sessionId, trackId: null, size: size)
-              : Hero(
-                  tag: 'kiyora-artwork:${b.sessionId}:${track.id}',
-                  child: CurrentTrackArtwork(
-                    backend: b,
-                    track: track,
-                    size: size,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              // Both layers have a single persistent identity. Reversing the
+              // toggle mid-transition updates the current opacity instead of
+              // keeping several outgoing AnimatedSwitcher children alive.
+              IgnorePointer(
+                ignoring: _showLyrics,
+                child: ExcludeSemantics(
+                  excluding: _showLyrics,
+                  child: AnimatedOpacity(
+                    opacity: _showLyrics ? 0 : 1,
+                    duration: duration,
+                    child: GestureDetector(
+                      onHorizontalDragEnd: (details) {
+                        final velocity = details.primaryVelocity ?? 0;
+                        if ((b.queue.value?.total ?? BigInt.zero) >
+                                BigInt.zero &&
+                            velocity.abs() > 250) {
+                          b.transport(
+                            velocity < 0
+                                ? const api.Transport.next()
+                                : const api.Transport.previous(),
+                          );
+                        }
+                      },
+                      child: track == null
+                          ? MusicArtwork(
+                              sessionId: b.sessionId,
+                              trackId: null,
+                              size: size,
+                            )
+                          : Hero(
+                              tag: 'kiyora-artwork:${b.sessionId}:${track.id}',
+                              child: CurrentTrackArtwork(
+                                backend: b,
+                                track: track,
+                                size: size,
+                              ),
+                            ),
+                    ),
                   ),
                 ),
+              ),
+              if (_lyricsMounted)
+                IgnorePointer(
+                  ignoring: !_showLyrics,
+                  child: ExcludeSemantics(
+                    excluding: !_showLyrics,
+                    child: AnimatedOpacity(
+                      opacity: _showLyrics ? 1 : 0,
+                      duration: duration,
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.surface,
+                        ),
+                        child: LyricsView(
+                          key: const ValueKey('player-inline-lyrics'),
+                          backend: b,
+                          embedded: true,
+                          musicData: widget.musicData,
+                          cacheDirectory: widget.cacheDirectory,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
         ),
       ),
     );
+  }
+
+  void _toggleLyrics() {
+    setState(() {
+      _showLyrics = !_showLyrics;
+      if (_showLyrics) _lyricsMounted = true;
+    });
   }
 
   Widget _controls(BuildContext context, content.TrackDetail? track) {
@@ -1031,6 +1097,17 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                   AnimatedSwitcher(
                     duration: KiyoraMotion.of(context)
                         .duration(context, KiyoraMotionRole.textChange),
+                    // A rapid Next/Previous sequence must never leave a
+                    // stack of old titles fading over the active title.
+                    layoutBuilder: (current, _) =>
+                        current ?? const SizedBox.shrink(),
+                    transitionBuilder: (child, animation) => FadeTransition(
+                      opacity: Tween<double>(
+                        begin: .75,
+                        end: 1,
+                      ).animate(animation),
+                      child: child,
+                    ),
                     child: Text(
                       track?.metadata.title ?? 'Загрузка композиции…',
                       key: ValueKey('title-${track?.id}'),
@@ -1121,9 +1198,10 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
           ),
           secondary: [
             ObsidianButton(
-              label: 'Текст песни',
-              icon: Icons.lyrics_outlined,
-              onPressed: widget.openLyrics,
+              key: const ValueKey('player-lyrics-toggle'),
+              label: _showLyrics ? 'Обложка' : 'Текст песни',
+              icon: _showLyrics ? Icons.image_outlined : Icons.lyrics_outlined,
+              onPressed: _toggleLyrics,
             ),
           ],
           overflow: [

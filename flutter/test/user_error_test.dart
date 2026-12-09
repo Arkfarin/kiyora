@@ -15,6 +15,9 @@ void main() {
     expect(userErrorMessage(readonly), 'Дождитесь подключения к хранилищу');
     expect(userErrorMessage(readonly), isNot(contains('ONLINE_READY')));
     expect(errorDiagnosticCode(readonly), 'bridge.Readonly');
+    expect(isTransientConnectivityError(readonly), isTrue);
+    expect(isTransientConnectivityError(TimeoutException('secret')), isTrue);
+    expect(isTransientConnectivityError(StateError('fatal')), isFalse);
     expect(
       userErrorMessage(TimeoutException('secret')),
       contains('не ответил'),

@@ -256,26 +256,26 @@ class TrackDetails extends StatelessWidget {
           ],
         ),
         const SizedBox(height: KiyoraMetrics.space24),
-        if (fields.any((f) => !technical.contains(f.$1)))
-          InfoGroup(
-            title: 'Композиция',
-            children: [
-              for (final (name, value) in fields)
-                if (!technical.contains(name))
-                  InfoRow(label: name, value: value),
-            ],
-          ),
-        if (fields.any((f) => technical.contains(f.$1))) ...[
-          const SizedBox(height: KiyoraMetrics.space20),
-          InfoGroup(
-            title: 'Аудиофайл',
-            children: [
-              for (final (name, value) in fields)
-                if (technical.contains(name))
-                  InfoRow(label: name, value: value),
-            ],
-          ),
-        ],
+        InfoTable(
+          sections: [
+            if (fields.any((f) => !technical.contains(f.$1)))
+              InfoSection(
+                title: 'Композиция',
+                children: [
+                  for (final (name, value) in fields)
+                    if (!technical.contains(name))
+                      InfoRow(label: name, value: value),
+                ],
+              ),
+            if (fields.any((f) => technical.contains(f.$1)))
+              TechnicalDetailsTable(
+                fields: [
+                  for (final field in fields)
+                    if (technical.contains(field.$1)) field,
+                ],
+              ),
+          ],
+        ),
         const SizedBox(height: KiyoraMetrics.space20),
         TrackEnrichment(backend: backend, track: detail),
         const SizedBox(height: KiyoraMetrics.space24),

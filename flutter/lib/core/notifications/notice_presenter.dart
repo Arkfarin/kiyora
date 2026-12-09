@@ -12,9 +12,10 @@ enum KiyoraNoticeLevel { info, warning, recoverable, critical, connectivity }
 /// Intermediate and successful outbox states already have their own UI state.
 /// Only results that need the user's attention warrant an app-wide notice.
 bool commandNeedsAttention(edits.CommandState state) => switch (state) {
-  edits.CommandState.rejected ||
-  edits.CommandState.telegramError ||
-  edits.CommandState.unknown => true,
+  edits.CommandState.rejected || edits.CommandState.telegramError => true,
+  // An unknown server outcome is reconciled by Rust. While reconciliation is
+  // pending, a global notification would repeatedly alarm the listener.
+  edits.CommandState.unknown => false,
   _ => false,
 };
 

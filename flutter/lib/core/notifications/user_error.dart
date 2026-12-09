@@ -59,6 +59,21 @@ String userErrorMessage(Object? error) {
 bool isSilentError(Object? error) =>
     error is api.BridgeError && error.code == 'Cancelled';
 
+/// A connection problem already represented by the shell's typed runtime
+/// indicator. Callers still show an explicit operation failure when online.
+bool isTransientConnectivityError(Object? error) => switch (error) {
+  api.BridgeError(:final code) => const {
+    'Network',
+    'Timeout',
+    'RateLimited',
+    'Readonly',
+    'Closed',
+    'NotConnected',
+  }.contains(code),
+  TimeoutException() || SocketException() => true,
+  _ => false,
+};
+
 /// Safe diagnostic identity for local logs and deduplication. In particular,
 /// never serialize error.toString(), its StackTrace or TDLib payloads.
 String errorDiagnosticCode(Object? error) => switch (error) {
