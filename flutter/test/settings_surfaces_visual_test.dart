@@ -187,6 +187,31 @@ void main() {
     expect(find.byKey(const ValueKey('settings-search')), findsOneWidget);
     expect(tester.takeException(), isNull);
 
+    // In a 1280px desktop shell with the right info panel open, the center
+    // settings viewport is ~650px. A too-narrow directory splits long Russian
+    // words inside a SettingsTile even at normal 100% text scale.
+    await mount(
+      Scaffold(
+        body: SettingsView(
+          backend: backend,
+          themeMode: ThemeMode.dark,
+          onThemeChanged: (_) {},
+        ),
+      ),
+      viewport: const Size(650, 800),
+      brightness: Brightness.dark,
+    );
+    final playbackTitle = tester.renderObject<RenderParagraph>(
+      find.text('Воспроизведение'),
+    );
+    expect(
+      playbackTitle.getBoxesForSelection(
+        TextSelection(baseOffset: 0, extentOffset: 'Воспроизведение'.length),
+      ),
+      hasLength(1),
+      reason: 'Russian category titles must not break in the middle of a word',
+    );
+
     await mount(
       Scaffold(
         body: SettingsView(

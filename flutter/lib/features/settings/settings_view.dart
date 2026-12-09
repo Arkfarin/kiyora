@@ -426,7 +426,7 @@ class _SettingsViewState extends State<SettingsView> {
           // The category labels need an actual text column beside their
           // icons. A 224px directory split Russian words in the middle when
           // Linux had an open side panel, even at normal text scale.
-          final directoryWidth = constraints.maxWidth >= 1040 ? 320.0 : 280.0;
+          final directoryWidth = constraints.maxWidth >= 1040 ? 360.0 : 320.0;
           return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
