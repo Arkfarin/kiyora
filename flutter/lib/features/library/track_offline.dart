@@ -69,7 +69,8 @@ class _TrackOfflinePanel extends StatefulWidget {
   State<_TrackOfflinePanel> createState() => _TrackOfflinePanelState();
 }
 
-class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
+class _TrackOfflinePanelState extends State<_TrackOfflinePanel>
+    with WidgetsBindingObserver {
   String? _source;
   offline.Download? _status;
   Object? _error;
@@ -78,9 +79,14 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   bool _sessionChanged = false;
   int _version = 0;
   Timer? _poll;
+  bool _appVisible = true;
+  bool _routeVisible = true;
+  bool _pollInFlight = false;
+  bool _refreshOnVisible = false;
 
   bool get _valid =>
       mounted && !_sessionChanged && widget.backend.session == widget.session;
+  bool get _visible => _appVisible && _routeVisible;
   _JobKey get _key => (widget.session, widget.track.id, _source!);
   _Job? get _displayedJob {
     if (_source == null) return null;
@@ -98,8 +104,45 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appVisible = _isAppVisible(WidgetsBinding.instance.lifecycleState);
     widget.backend.addListener(_sessionChangedListener);
     unawaited(_load());
+  }
+
+  static bool _isAppVisible(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasVisible = _visible;
+    _routeVisible =
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.isCurrentOf(context) ?? true);
+    _visibilityChanged(wasVisible);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final wasVisible = _visible;
+    _appVisible = _isAppVisible(state);
+    _visibilityChanged(wasVisible);
+  }
+
+  void _visibilityChanged(bool wasVisible) {
+    if (wasVisible == _visible) return;
+    if (!_visible) {
+      _poll?.cancel();
+      _poll = null;
+      return;
+    }
+    // Rust continues downloads while the UI is hidden. Read the latest state
+    // once on return, after any already dispatched status read or command.
+    _refreshOnVisible = true;
+    _schedulePoll();
   }
 
   void _sessionChangedListener() {
@@ -114,6 +157,7 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
   @override
   void dispose() {
     _poll?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     widget.backend.removeListener(_sessionChangedListener);
     super.dispose();
   }
@@ -244,24 +288,40 @@ class _TrackOfflinePanelState extends State<_TrackOfflinePanel> {
 
   void _schedulePoll() {
     _poll?.cancel();
-    if (!_valid || _busy || _status == null) return;
+    _poll = null;
+    if (!_valid || !_visible || _busy || _pollInFlight || _status == null)
+      return;
     // Keep a failed manual action visible until the user retries or refreshes.
-    if (!_active && _error != null) return;
+    if (!_active && _error != null) {
+      _refreshOnVisible = false;
+      return;
+    }
     // Download events are not forwarded through FRB. Poll uncached sources
     // less often to discover automatic downloads started while the panel is
     // open. Do not repeatedly hash/touch a complete cached file.
-    if (!_active &&
+    if (!_refreshOnVisible &&
+        !_active &&
         _status!.state != offline.Availability.remoteOnly &&
         _status!.state != offline.Availability.partiallyCached)
       return;
-    _poll = Timer(Duration(milliseconds: _active ? 500 : 2000), () async {
+    final delay = _refreshOnVisible
+        ? Duration.zero
+        : Duration(milliseconds: _active ? 500 : 2000);
+    _poll = Timer(delay, () async {
+      _poll = null;
+      if (!_valid || !_visible || _busy || _pollInFlight) return;
+      _refreshOnVisible = false;
+      _pollInFlight = true;
       final version = _version;
       try {
         await _readStatus(version);
       } catch (error) {
         if (_valid && version == _version) setState(() => _error = error);
       } finally {
-        if (_valid && version == _version) _schedulePoll();
+        _pollInFlight = false;
+        // A user command may have superseded this read. Re-arm against the
+        // current version once it finishes, rather than losing polling.
+        if (_valid) _schedulePoll();
       }
     });
   }

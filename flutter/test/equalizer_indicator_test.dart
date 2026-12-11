@@ -64,4 +64,31 @@ void main() {
       expect(heights(tester), before);
     }
   });
+
+  testWidgets('parent lifecycle TickerMode stops and restarts the marker', (
+    tester,
+  ) async {
+    Widget scene(bool visible) => MaterialApp(
+      theme: kiyoraTheme(Brightness.dark),
+      home: TickerMode(
+        enabled: visible,
+        child: const KiyoraEqualizerIndicator(active: true),
+      ),
+    );
+
+    await tester.pumpWidget(scene(true));
+    final initial = heights(tester);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(heights(tester), isNot(initial));
+
+    await tester.pumpWidget(scene(false));
+    final hidden = heights(tester);
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(heights(tester), hidden);
+
+    await tester.pumpWidget(scene(true));
+    final resumed = heights(tester);
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(heights(tester), isNot(resumed));
+  });
 }

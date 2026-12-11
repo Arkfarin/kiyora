@@ -351,6 +351,54 @@ void main() {
     await unmount(tester);
   });
 
+  testWidgets('audio timer polling stops with screen off and resumes once', (
+    tester,
+  ) async {
+    await mount(tester);
+    play();
+    await tester.pump();
+    final reads = native.timerReads.length;
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 4));
+    expect(native.timerReads.length, reads);
+    expect(native.timerSets, isEmpty);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(native.timerReads.length, reads + 1);
+    await unmount(tester);
+  });
+
+  testWidgets('covered audio route stops timer polling and refreshes on pop', (
+    tester,
+  ) async {
+    await mount(tester);
+    play();
+    await tester.pump();
+    final navigator = Navigator.of(
+      tester.element(find.byType(AudioControlsSettings)),
+    );
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Cover')),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final reads = native.timerReads.length;
+    await tester.pump(const Duration(seconds: 4));
+    expect(native.timerReads.length, reads);
+
+    navigator.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(native.timerReads.length, reads + 1);
+    await unmount(tester);
+  });
+
   testWidgets(
     'end-of-track sleep timer waits for engine confirmation without fake countdown',
     (tester) async {

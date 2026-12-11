@@ -1,6 +1,10 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show ObsidianWaveformTrack;
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
+import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/routing/navigation.dart';
@@ -13,13 +17,28 @@ import 'package:kiyora/features/player/player.dart';
 import 'lyrics_view_test.dart' show LyricsApi;
 import 'backend_controller_test.dart' show TestApi;
 
+class _WaveformApi extends LyricsApi {
+  int waveformReads = 0;
+  Float32List? waveform;
+
+  @override
+  Future<Float32List?> crateApiContentCachedWaveform({
+    required String sessionId,
+    required String trackId,
+    required auth.Operation operation,
+  }) async {
+    waveformReads++;
+    return waveform;
+  }
+}
+
 void main() {
-  late LyricsApi native;
+  late _WaveformApi native;
   late BackendController backend;
   late MusicNavigation navigation;
 
   setUp(() {
-    native = LyricsApi();
+    native = _WaveformApi();
     RustLib.initMock(api: native);
     backend = BackendController()..session = TestApi.session;
     navigation = MusicNavigation();
@@ -38,6 +57,7 @@ void main() {
   });
 
   Widget page({
+    bool visible = true,
     bool reduceMotion = false,
     MusicDataPreferences musicData = const MusicDataPreferences(),
     String? cacheDirectory,
@@ -47,14 +67,139 @@ void main() {
       data: MediaQuery.of(context).copyWith(disableAnimations: reduceMotion),
       child: child!,
     ),
-    home: FullscreenPlayer(
-      backend: backend,
-      navigation: navigation,
-      openQueue: () {},
-      openLyrics: () => fail('Lyrics must stay inside the artwork area'),
-      musicData: musicData,
-      cacheDirectory: cacheDirectory,
+    home: TickerMode(
+      enabled: visible,
+      child: FullscreenPlayer(
+        backend: backend,
+        navigation: navigation,
+        openQueue: () {},
+        openLyrics: () => fail('Lyrics must stay inside the artwork area'),
+        musicData: musicData,
+        cacheDirectory: cacheDirectory,
+      ),
     ),
+  );
+
+  void setWaveformTrack() {
+    backend.currentTrack.value = content.TrackDetail(
+      id: 'track-one',
+      revision: 'revision-1',
+      sources: [const content.Source(id: 'local-source')],
+      metadata: content.Metadata(
+        title: 'Track',
+        artist: 'Artist',
+        album: '',
+        albumArtist: '',
+        durationMs: BigInt.from(120000),
+        year: 0,
+        genre: '',
+        trackNumber: 0,
+        discNumber: 0,
+        bitrate: 0,
+        codec: '',
+        composer: '',
+        comment: '',
+        copyright: '',
+      ),
+    );
+  }
+
+  testWidgets(
+    'hidden player ignores unrelated download waveform notifications',
+    (tester) async {
+      setWaveformTrack();
+      await tester.pumpWidget(page());
+      await tester.pump();
+      expect(native.waveformReads, 1);
+
+      await tester.pumpWidget(page(visible: false));
+      for (var i = 0; i < 3; i++) {
+        backend.jobRevision.value++;
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+      }
+      expect(native.waveformReads, 1);
+
+      await tester.pumpWidget(page());
+      await tester.pump();
+      expect(native.waveformReads, 2, reason: 'visible player catches up once');
+
+      backend.jobRevision.value++;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(
+        native.waveformReads,
+        3,
+        reason: 'visible retry still discovers waveform',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('covered player route suspends waveform refresh until uncover', (
+    tester,
+  ) async {
+    setWaveformTrack();
+    await tester.pumpWidget(page());
+    await tester.pump();
+    expect(native.waveformReads, 1);
+
+    final navigator = Navigator.of(
+      tester.element(find.byType(FullscreenPlayer)),
+    );
+    navigator.push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => const Scaffold(body: Text('Cover')),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    for (var i = 0; i < 3; i++) {
+      backend.jobRevision.value++;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+    }
+    expect(native.waveformReads, 1);
+
+    navigator.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(native.waveformReads, 2);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets(
+    'visible waveform adopts cached samples once a download finishes',
+    (tester) async {
+      setWaveformTrack();
+      await tester.pumpWidget(page());
+      await tester.pump();
+      expect(native.waveformReads, 1);
+      expect(
+        tester
+            .widget<ObsidianWaveformTrack>(find.byType(ObsidianWaveformTrack))
+            .samples,
+        isEmpty,
+      );
+
+      native.waveform = Float32List.fromList([0.125, 0.5, 0.25]);
+      backend.jobRevision.value++;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      expect(native.waveformReads, 2);
+      expect(
+        tester
+            .widget<ObsidianWaveformTrack>(find.byType(ObsidianWaveformTrack))
+            .samples,
+        [0.125, 0.5, 0.25],
+      );
+
+      backend.jobRevision.value++;
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(native.waveformReads, 2, reason: 'ready waveform is cached in UI');
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
   );
 
   testWidgets('rapid taps reverse the inline lyrics transition in place', (

@@ -31,9 +31,13 @@ class _DownloadsViewState extends State<DownloadsView>
   final _changeErrors = <String, Object>{};
   bool _loading = false;
   bool _invalid = false;
-  bool _foreground = true;
+  bool _appVisible = true;
+  bool _routeVisible = false;
+  bool _refreshAfterPendingRead = false;
   Timer? _timer;
   int _revision = 0;
+
+  bool get _visible => _appVisible && _routeVisible;
 
   bool get _valid =>
       mounted &&
@@ -61,10 +65,42 @@ class _DownloadsViewState extends State<DownloadsView>
   void initState() {
     super.initState();
     // Capture the profile before any asynchronous bridge call.
-    final session = _session;
+    _appVisible = _isAppVisible(WidgetsBinding.instance.lifecycleState);
     _backend.addListener(_profileChanged);
     WidgetsBinding.instance.addObserver(this);
-    if (session != null) unawaited(_refresh());
+  }
+
+  static bool _isAppVisible(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasVisible = _visible;
+    _routeVisible =
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.isCurrentOf(context) ?? true);
+    _visibilityChanged(wasVisible);
+  }
+
+  void _visibilityChanged(bool wasVisible) {
+    if (wasVisible == _visible) return;
+    if (!_visible) {
+      _timer?.cancel();
+      _timer = null;
+      return;
+    }
+    if (_loading) {
+      _refreshAfterPendingRead = true;
+      return;
+    }
+    _refreshAfterPendingRead = false;
+    // Route changes can arrive during build; fetch after the new route frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_valid && _visible) unawaited(_refresh());
+    });
   }
 
   void _profileChanged() {
@@ -93,12 +129,9 @@ class _DownloadsViewState extends State<DownloadsView>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _foreground = state == AppLifecycleState.resumed;
-    if (_foreground) {
-      unawaited(_refresh());
-    } else {
-      _timer?.cancel();
-    }
+    final wasVisible = _visible;
+    _appVisible = _isAppVisible(state);
+    _visibilityChanged(wasVisible);
   }
 
   @override
@@ -112,19 +145,16 @@ class _DownloadsViewState extends State<DownloadsView>
 
   void _schedule() {
     _timer?.cancel();
-    if (!_valid || !_foreground) return;
+    _timer = null;
+    if (!_valid || !_visible) return;
     _timer = Timer(const Duration(seconds: 2), () {
-      if (!_valid || !_foreground) return;
-      if (ModalRoute.of(context)?.isCurrent == false) {
-        _schedule();
-      } else {
-        unawaited(_refresh());
-      }
+      _timer = null;
+      if (_valid && _visible) unawaited(_refresh());
     });
   }
 
   Future<void> _refresh() async {
-    if (!_valid || _loading || !_foreground) return;
+    if (!_valid || _loading || !_visible) return;
     _timer?.cancel();
     final revision = ++_revision;
     setState(() => _loading = true);
@@ -148,7 +178,12 @@ class _DownloadsViewState extends State<DownloadsView>
     } finally {
       if (_valid && revision == _revision) {
         setState(() => _loading = false);
-        _schedule();
+        if (_refreshAfterPendingRead && _visible) {
+          _refreshAfterPendingRead = false;
+          unawaited(_refresh());
+        } else {
+          _schedule();
+        }
       }
     }
   }

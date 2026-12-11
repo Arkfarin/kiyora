@@ -443,4 +443,103 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'screen off stops list polling and resume reads the latest jobs',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [
+          row('job', offline.Availability.downloading, title: 'Running'),
+        ];
+      await mount(tester, native);
+      expect(native.reads, 1);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      native.rows = [
+        row('job', offline.Availability.fullyCached, title: 'Done'),
+      ];
+      await tester.pump(const Duration(seconds: 20));
+      expect(native.reads, 1);
+      expect(native.pauses, isEmpty);
+      expect(native.cancels, isEmpty);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump();
+      expect(native.reads, 2);
+      expect(find.text('Done'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'covered downloads route stops its 2s timer and refreshes on pop',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [
+          row('job', offline.Availability.downloading, title: 'Running'),
+        ];
+      await mount(tester, native);
+      final navigator = Navigator.of(tester.element(find.text('Running')));
+      unawaited(
+        navigator.push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => const Scaffold(body: Text('Cover')),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      final reads = native.reads;
+      native.rows = [
+        row('job', offline.Availability.fullyCached, title: 'Done'),
+      ];
+      await tester.pump(const Duration(seconds: 20));
+      expect(native.reads, reads);
+
+      navigator.pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(native.reads, reads + 1);
+      expect(find.text('Done'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'resume with a pending list read does not start overlapping reads',
+    (tester) async {
+      final native = _DownloadsApi()
+        ..rows = [
+          row('job', offline.Availability.downloading, title: 'Running'),
+        ];
+      await mount(tester, native);
+      native.readGate = Completer<offline.DownloadList>();
+      await tick(tester);
+      final reads = native.reads;
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      native.rows = [
+        row('job', offline.Availability.fullyCached, title: 'Done'),
+      ];
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump(const Duration(seconds: 4));
+      expect(native.reads, reads);
+
+      final gate = native.readGate!;
+      native.readGate = null;
+      gate.complete(
+        offline.DownloadList(
+          rows: [
+            row('job', offline.Availability.downloading, title: 'Running'),
+          ],
+          omittedHistory: 0,
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(native.reads, reads + 1);
+      expect(find.text('Done'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 }

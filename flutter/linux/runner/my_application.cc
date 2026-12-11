@@ -25,7 +25,41 @@ struct WindowState {
   gboolean pending_fullscreen;
   gboolean pending_minimize;
   gboolean restore_idle_pending;
+  guint state_notice_source;
+  GWeakRef host_channel;
 };
+
+static void window_state_destroy(gpointer data) {
+  auto* state = static_cast<WindowState*>(data);
+  g_weak_ref_clear(&state->host_channel);
+  g_free(state);
+}
+
+// The Flutter shell persists geometry only when GTK reports an actual change.
+// Coalesce compositor configure bursts so moving/resizing the window does not
+// turn into a stream of MethodChannel calls.
+static void schedule_window_state_notice(GtkWidget* widget, WindowState* state) {
+  if (!state->preferences_ready || state->state_notice_source) return;
+  state->state_notice_source = g_timeout_add_full(
+      G_PRIORITY_DEFAULT, 300,
+      [](gpointer data) -> gboolean {
+        auto* window = GTK_WIDGET(data);
+        auto* state = static_cast<WindowState*>(
+            g_object_get_data(G_OBJECT(window), "kiyora-window-state"));
+        if (!state) return G_SOURCE_REMOVE;
+        state->state_notice_source = 0;
+        if (gtk_widget_in_destruction(window)) return G_SOURCE_REMOVE;
+        // The runner must not keep the MethodChannel/window alive as a cycle.
+        g_autoptr(FlMethodChannel) host = FL_METHOD_CHANNEL(
+            g_weak_ref_get(&state->host_channel));
+        if (host) {
+          fl_method_channel_invoke_method(
+              host, "windowStateChanged", nullptr, nullptr, nullptr, nullptr);
+        }
+        return G_SOURCE_REMOVE;
+      },
+      g_object_ref(widget), g_object_unref);
+}
 
 static void request_restored_maximize(GtkWidget* widget, WindowState* state) {
   if (!state->first_paint_done || !gtk_widget_get_mapped(widget) ||
@@ -59,8 +93,11 @@ static gboolean window_configured(GtkWidget* widget, GdkEventConfigure* event,
       !(flags & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
                  GDK_WINDOW_STATE_ICONIFIED)) &&
       event->width >= 720 && event->height >= 540) {
-    state->width = event->width;
-    state->height = event->height;
+    if (state->width != event->width || state->height != event->height) {
+      state->width = event->width;
+      state->height = event->height;
+      schedule_window_state_notice(widget, state);
+    }
   }
   return FALSE;
 }
@@ -68,9 +105,17 @@ static gboolean window_configured(GtkWidget* widget, GdkEventConfigure* event,
 static gboolean window_state_changed(GtkWidget* widget, GdkEventWindowState* event,
                                      gpointer user_data) {
   auto* state = static_cast<WindowState*>(user_data);
+  const gboolean old_maximized = state->maximized;
+  const gboolean old_fullscreen = state->fullscreen;
+  const gboolean old_minimized = state->minimized;
   state->maximized = (event->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0;
   state->fullscreen = (event->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
   state->minimized = (event->new_window_state & GDK_WINDOW_STATE_ICONIFIED) != 0;
+  if (old_maximized != state->maximized ||
+      old_fullscreen != state->fullscreen ||
+      old_minimized != state->minimized) {
+    schedule_window_state_notice(widget, state);
+  }
   request_restored_maximize(widget, state);
   return FALSE;
 }
@@ -182,9 +227,11 @@ static void my_application_activate(GApplication* application) {
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_default_size(window, 1280, 720);
   auto* state = g_new0(WindowState, 1);
+  g_weak_ref_init(&state->host_channel, nullptr);
   state->width = 1280;
   state->height = 720;
-  g_object_set_data_full(G_OBJECT(window), "kiyora-window-state", state, g_free);
+  g_object_set_data_full(G_OBJECT(window), "kiyora-window-state", state,
+                         window_state_destroy);
   g_signal_connect(window, "configure-event", G_CALLBACK(window_configured), state);
   g_signal_connect(window, "window-state-event", G_CALLBACK(window_state_changed), state);
   // Keep the desktop transport and navigation usable when the window shrinks.
@@ -229,6 +276,7 @@ static void my_application_activate(GApplication* application) {
   g_autoptr(FlMethodChannel) host = fl_method_channel_new(
       fl_engine_get_binary_messenger(fl_view_get_engine(view)),
       "io.github.arkfarin.kiyora/host", FL_METHOD_CODEC(codec));
+  g_weak_ref_set(&state->host_channel, G_OBJECT(host));
   fl_method_channel_set_method_call_handler(host, host_method_call,
       g_object_ref(window), g_object_unref);
 

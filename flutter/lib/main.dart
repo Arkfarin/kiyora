@@ -61,6 +61,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
   bool _exiting = false;
   Timer? _windowSaveTimer;
   bool _windowSaveRunning = false;
+  bool _windowSaveQueued = false;
   bool _windowSaveNeedsRetry = false;
   bool _widgetFavoriteBusy = false;
   bool _widgetFavoritePending = false;
@@ -74,6 +75,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
   );
 
   Future<dynamic> _onHostCall(MethodCall call) async {
+    if (Platform.isLinux && call.method == 'windowStateChanged') {
+      _scheduleWindowSave();
+      return null;
+    }
     if (call.method == 'widgetFavoriteAvailable') {
       unawaited(_consumeWidgetFavorite());
       return null;
@@ -83,12 +88,28 @@ class _KiyoraAppState extends State<KiyoraApp> {
     );
   }
 
+  void _scheduleWindowSave() {
+    if (!Platform.isLinux || _exiting || !mounted || _preferences == null) {
+      return;
+    }
+    // GTK emits geometry/state changes. Coalesce resize drags and avoid any
+    // periodic MethodChannel wakeups while the window is unchanged or hidden.
+    _windowSaveTimer?.cancel();
+    _windowSaveTimer = Timer(const Duration(milliseconds: 400), () {
+      _windowSaveTimer = null;
+      unawaited(_saveWindow());
+    });
+  }
+
   Future<void> _consumeWidgetFavorite() async {
     if (!Platform.isAndroid || !mounted) return;
     _widgetFavoritePending = true;
-    if (_widgetFavoriteBusy || widget.backend.session == null ||
-        widget.backend.switchingProfile || !widget.backend.hasLibrary ||
-        widget.backend.currentTrack.value == null) return;
+    if (_widgetFavoriteBusy ||
+        widget.backend.session == null ||
+        widget.backend.switchingProfile ||
+        !widget.backend.hasLibrary ||
+        widget.backend.currentTrack.value == null)
+      return;
     _widgetFavoriteBusy = true;
     try {
       while (_widgetFavoritePending && mounted) {
@@ -123,19 +144,30 @@ class _KiyoraAppState extends State<KiyoraApp> {
     final profile = raw['profileId'];
     final session = raw['sessionId'];
     final token = raw['token'];
-    if (trackId is! String || owner is! String || profile is! String ||
-        session is! String || token is! String ||
-        ![trackId, owner, profile, session, token].every(_uuidPattern.hasMatch)) return;
+    if (trackId is! String ||
+        owner is! String ||
+        profile is! String ||
+        session is! String ||
+        token is! String ||
+        ![trackId, owner, profile, session, token].every(_uuidPattern.hasMatch))
+      return;
     final backend = widget.backend;
-    bool current() => mounted && !backend.switchingProfile &&
-        backend.hasLibrary && backend.session?.sessionId == session &&
-        backend.session?.profileId == profile && backend.currentTrack.value?.id == trackId;
+    bool current() =>
+        mounted &&
+        !backend.switchingProfile &&
+        backend.hasLibrary &&
+        backend.session?.sessionId == session &&
+        backend.session?.profileId == profile &&
+        backend.currentTrack.value?.id == trackId;
     if (!current()) return;
     try {
       final liked = await backend.isFavorite(trackId);
       if (!current()) return;
       final valid = await _host.invokeMethod<bool>('widgetFavoriteCurrent', {
-        'owner': owner, 'trackId': trackId, 'profileId': profile, 'sessionId': session,
+        'owner': owner,
+        'trackId': trackId,
+        'profileId': profile,
+        'sessionId': session,
       });
       if (valid != true || !current()) return;
       await setTrackFavorite(backend, trackId, !liked);
@@ -153,10 +185,22 @@ class _KiyoraAppState extends State<KiyoraApp> {
     final session = backend.session?.sessionId;
     final profile = backend.session?.profileId;
     final track = backend.currentTrack.value;
-    if (track == null || session == null || profile == null || !backend.hasLibrary || backend.switchingProfile) return;
+    if (track == null ||
+        session == null ||
+        profile == null ||
+        !backend.hasLibrary ||
+        backend.switchingProfile)
+      return;
     try {
-      final target = {'trackId': track.id, 'profileId': profile, 'sessionId': session};
-      final owner = await _host.invokeMethod<String>('widgetFavoriteTarget', target);
+      final target = {
+        'trackId': track.id,
+        'profileId': profile,
+        'sessionId': session,
+      };
+      final owner = await _host.invokeMethod<String>(
+        'widgetFavoriteTarget',
+        target,
+      );
       if (owner == null) {
         if (retry && mounted && generation == _widgetFavoriteStateGeneration) {
           _widgetFavoriteSyncRetry = Timer(const Duration(seconds: 1), () {
@@ -168,7 +212,9 @@ class _KiyoraAppState extends State<KiyoraApp> {
       final liked = await backend.isFavorite(track.id);
       if (!mounted ||
           generation != _widgetFavoriteStateGeneration ||
-          backend.session?.sessionId != session || backend.session?.profileId != profile || backend.switchingProfile ||
+          backend.session?.sessionId != session ||
+          backend.session?.profileId != profile ||
+          backend.switchingProfile ||
           backend.currentTrack.value?.id != track.id) {
         return;
       }
@@ -183,7 +229,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
   }
 
   Future<void> _saveWindow() async {
-    if (_windowSaveRunning || _preferences == null) return;
+    if (_preferences == null || _exiting) return;
+    if (_windowSaveRunning) {
+      _windowSaveQueued = true;
+      return;
+    }
     _windowSaveRunning = true;
     try {
       final window = await _host.invokeMapMethod<String, dynamic>(
@@ -205,6 +255,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
       debugPrint('KIYORA: unable to save window preferences');
     } finally {
       _windowSaveRunning = false;
+      if (_windowSaveQueued) {
+        _windowSaveQueued = false;
+        _scheduleWindowSave();
+      }
     }
   }
 
@@ -213,6 +267,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
   bool _bridgeReady = false;
   Object? _startupError;
   late final AppLifecycleListener _lifecycle;
+  bool _uiVisible = true;
   auth.Operation? _raiseOperation;
   Future<void>? _raiseWatcher;
   final Stopwatch _startupTimer = Stopwatch()..start();
@@ -230,7 +285,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
 
   void _showLocalProfile() {
     _observeMusicDataSession();
-    if (Platform.isAndroid && _widgetFavoritePending) unawaited(_consumeWidgetFavorite());
+    if (Platform.isAndroid && _widgetFavoritePending)
+      unawaited(_consumeWidgetFavorite());
     if (!mounted || !_loading || widget.backend.session == null) return;
     // Local data is usable as soon as api.initialize returns. Remaining
     // snapshot, auth status and network work can continue without holding a
@@ -245,8 +301,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
   @override
   void initState() {
     super.initState();
-    if (Platform.isAndroid) {
+    _uiVisible = _isUiVisible(WidgetsBinding.instance.lifecycleState);
+    if (Platform.isAndroid || Platform.isLinux) {
       _host.setMethodCallHandler(_onHostCall);
+    }
+    if (Platform.isAndroid) {
       widget.backend.currentTrack.addListener(_widgetTrackChanged);
       widget.backend.favoriteRevision.addListener(_widgetTrackChanged);
     }
@@ -255,9 +314,15 @@ class _KiyoraAppState extends State<KiyoraApp> {
       if (mounted) _startupStage('first_flutter_frame_scheduled');
     });
     _lifecycle = AppLifecycleListener(
+      onStateChange: (state) {
+        if (!mounted) return;
+        final visible = _isUiVisible(state);
+        if (_uiVisible != visible) setState(() => _uiVisible = visible);
+      },
       onExitRequested: () async {
         if (Platform.isAndroid) return AppExitResponse.exit;
         _exiting = true;
+        _windowSaveTimer?.cancel();
         if (Platform.isLinux) {
           try {
             await _loadingPreferences;
@@ -287,6 +352,11 @@ class _KiyoraAppState extends State<KiyoraApp> {
     );
     unawaited(_initialize());
   }
+
+  static bool _isUiVisible(AppLifecycleState? state) =>
+      state == null ||
+      state == AppLifecycleState.resumed ||
+      state == AppLifecycleState.inactive;
 
   Future<void> _initialize() async {
     setState(() {
@@ -401,9 +471,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
           'fullscreen': window.fullscreen,
           'minimized': window.minimized,
         });
-        _windowSaveTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
-          if (!_exiting) unawaited(_saveWindow());
-        });
+        // The Linux runner notifies us of actual GTK geometry/state changes.
+        // Saving on close remains the final authority for the last window state.
       } catch (_) {
         _reportPreferencesError('Не удалось восстановить размер окна.');
       }
@@ -413,8 +482,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
   @override
   void dispose() {
     _widgetFavoriteSyncRetry?.cancel();
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid || Platform.isLinux) {
       _host.setMethodCallHandler(null);
+    }
+    if (Platform.isAndroid) {
       widget.backend.currentTrack.removeListener(_widgetTrackChanged);
       widget.backend.favoriteRevision.removeListener(_widgetTrackChanged);
     }
@@ -608,7 +679,10 @@ class _KiyoraAppState extends State<KiyoraApp> {
               ? Brightness.light
               : Brightness.dark,
         ),
-        child: child ?? const SizedBox.shrink(),
+        child: TickerMode(
+          enabled: _uiVisible,
+          child: child ?? const SizedBox.shrink(),
+        ),
       );
     },
     home: _loading

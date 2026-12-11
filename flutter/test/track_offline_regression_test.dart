@@ -23,6 +23,7 @@ class _OfflineApi extends TestApi {
   final pins = <(String, bool)>[];
   final statusSources = <String>[];
   Completer<void>? cancelGate;
+  Completer<void>? statusGate;
   bool failStatus = false;
   bool failStatusAfterCancel = false;
   final terminalReceipts = <String, offline.Availability>{};
@@ -94,7 +95,9 @@ class _OfflineApi extends TestApi {
       failStatus = false;
       throw StateError('status failed');
     }
-    return result(downloadId, trackId);
+    final snapshot = result(downloadId, trackId);
+    await statusGate?.future;
+    return snapshot;
   }
 
   @override
@@ -186,6 +189,97 @@ Future<void> _dispose(WidgetTester tester) =>
     tester.pumpWidget(const SizedBox.shrink());
 
 void main() {
+  testWidgets('offline polling stops in background and catches up on resume', (
+    tester,
+  ) async {
+    final native = _OfflineApi();
+    await _mount(tester, native);
+    await tester.pump();
+    expect(find.text('Не скачано'), findsOneWidget);
+    final reads = native.statusSources.length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    native.automatic('background-job');
+    await tester.pump(const Duration(seconds: 10));
+    expect(native.statusSources.length, reads);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pump();
+    expect(native.statusSources.length, reads + 1);
+    expect(find.text('Загрузка…'), findsOneWidget);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(native.statusSources.length, reads + 2);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 10));
+    expect(native.statusSources.length, reads + 2);
+    expect(native.starts, isEmpty);
+    expect(native.cancels, isEmpty);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await _dispose(tester);
+  });
+
+  testWidgets('covered offline panel stops polling and refreshes on return', (
+    tester,
+  ) async {
+    final native = _OfflineApi()..automatic('background-job');
+    await _mount(tester, native);
+    final navigator = Navigator.of(tester.element(find.text('Офлайн-доступ')));
+    unawaited(
+      navigator.push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => const Scaffold(body: Text('Cover')),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    final reads = native.statusSources.length;
+    native.availability = offline.Availability.fullyCached;
+    await tester.pump(const Duration(seconds: 10));
+    expect(native.statusSources.length, reads);
+
+    navigator.pop();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(
+      find.text('В кэше, может быть удалено автоматически'),
+      findsOneWidget,
+    );
+    expect(native.starts, isEmpty);
+    expect(native.cancels, isEmpty);
+    final cachedReads = native.statusSources.length;
+    await tester.pump(const Duration(seconds: 10));
+    expect(native.statusSources.length, cachedReads);
+    await _dispose(tester);
+  });
+
+  testWidgets('resuming with pending offline read does not overlap polling', (
+    tester,
+  ) async {
+    final native = _OfflineApi();
+    await _mount(tester, native);
+    native.statusGate = Completer<void>();
+    await tester.pump(const Duration(seconds: 2));
+    final reads = native.statusSources.length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 5));
+    native.automatic('background-job');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 5));
+    expect(native.statusSources.length, reads);
+    final gate = native.statusGate!;
+    native.statusGate = null;
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pump();
+    expect(native.statusSources.length, reads + 1);
+    expect(find.text('Загрузка…'), findsOneWidget);
+    await _dispose(tester);
+  });
+
   testWidgets('download preflight adopts a newly started automatic job', (
     tester,
   ) async {

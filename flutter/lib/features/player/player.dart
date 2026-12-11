@@ -51,6 +51,7 @@ class _PlaybackProgressState extends State<PlaybackProgress>
   Duration _clockElapsed = Duration.zero;
   double _clockBase = 0;
   api.Playback? _anchoredState;
+  bool _watchingPlayback = false;
 
   @override
   void initState() {
@@ -63,18 +64,36 @@ class _PlaybackProgressState extends State<PlaybackProgress>
         setState(() {});
       }
     });
-    _listen(widget.backend);
   }
 
-  void _listen(BackendController backend) {
-    backend.playback.addListener(_invalidateGesture);
-    backend.playback.addListener(_syncClock);
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Root lifecycle and offstage routes share TickerMode. A hidden scrubber
+    // should neither run a vsync ticker nor observe Rust's progress heartbeats.
+    _setPlaybackVisible(TickerMode.valuesOf(context).enabled);
+  }
+
+  void _setPlaybackVisible(bool visible) {
+    if (_watchingPlayback == visible) return;
+    _watchingPlayback = visible;
+    if (visible) {
+      widget.backend.playback.addListener(_playbackChanged);
+      _anchoredState = null;
+      _syncClock();
+    } else {
+      widget.backend.playback.removeListener(_playbackChanged);
+      _ticker.stop();
+      _drag = null;
+      _dragTrack = null;
+      _gestureInvalid = false;
+    }
+  }
+
+  void _playbackChanged() {
+    _invalidateGesture();
     _syncClock();
-  }
-
-  void _unlisten(BackendController backend) {
-    backend.playback.removeListener(_invalidateGesture);
-    backend.playback.removeListener(_syncClock);
+    if (mounted) setState(() {});
   }
 
   double _clockPosition(int duration) {
@@ -115,10 +134,8 @@ class _PlaybackProgressState extends State<PlaybackProgress>
         _dragTrack != null &&
         (playbackTrackId(widget.backend.playback.value) != _dragTrack ||
             playbackTime(widget.backend.playback.value).$2 <= 0)) {
-      setState(() {
-        _gestureInvalid = true;
-        _drag = null;
-      });
+      _gestureInvalid = true;
+      _drag = null;
     }
   }
 
@@ -126,123 +143,129 @@ class _PlaybackProgressState extends State<PlaybackProgress>
   void didUpdateWidget(covariant PlaybackProgress oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backend != widget.backend) {
-      _unlisten(oldWidget.backend);
+      if (_watchingPlayback) {
+        oldWidget.backend.playback.removeListener(_playbackChanged);
+      }
+      _ticker.stop();
       _drag = null;
       _dragTrack = null;
       _gestureInvalid = true;
-      _listen(widget.backend);
+      _anchoredState = null;
+      if (_watchingPlayback) {
+        widget.backend.playback.addListener(_playbackChanged);
+        _syncClock();
+      }
     }
   }
 
   @override
   void dispose() {
-    _unlisten(widget.backend);
+    if (_watchingPlayback) {
+      widget.backend.playback.removeListener(_playbackChanged);
+    }
     _ticker.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.backend.playback,
-    builder: (context, _) {
-      final state = widget.backend.playback.value;
-      final track = playbackTrackId(state);
-      final (_, duration) = playbackTime(state);
-      final enabled = track != null && duration > 0;
-      final value = (_drag ?? _clockPosition(duration)).clamp(
-        0.0,
-        math.max(1, duration).toDouble(),
+  Widget build(BuildContext context) {
+    final state = widget.backend.playback.value;
+    final track = playbackTrackId(state);
+    final (_, duration) = playbackTime(state);
+    final enabled = track != null && duration > 0;
+    final value = (_drag ?? _clockPosition(duration)).clamp(
+      0.0,
+      math.max(1, duration).toDouble(),
+    );
+    if (widget.compact)
+      return LinearProgressIndicator(
+        minHeight: 2,
+        value: duration == 0 ? 0 : (value / duration).clamp(0, 1),
       );
-      if (widget.compact)
-        return LinearProgressIndicator(
-          minHeight: 2,
-          value: duration == 0 ? 0 : (value / duration).clamp(0, 1),
-        );
-      final slider = Slider(
-        value: value,
-        max: math.max(1, duration).toDouble(),
-        semanticFormatterCallback: (v) => musicTime(v.toInt()),
-        onChangeStart: !enabled
-            ? null
-            : (_) {
-                _dragTrack = track;
+    final slider = Slider(
+      value: value,
+      max: math.max(1, duration).toDouble(),
+      semanticFormatterCallback: (v) => musicTime(v.toInt()),
+      onChangeStart: !enabled
+          ? null
+          : (_) {
+              _dragTrack = track;
+              _gestureInvalid = false;
+            },
+      onChanged: !enabled
+          ? null
+          : (v) {
+              if (!_gestureInvalid && _dragTrack == track) {
+                setState(() => _drag = v);
+              }
+            },
+      onChangeEnd: !enabled
+          ? null
+          : (v) {
+              final current = widget.backend.playback.value;
+              final valid =
+                  !_gestureInvalid &&
+                  _dragTrack != null &&
+                  _dragTrack == playbackTrackId(current) &&
+                  playbackTime(current).$2 > 0;
+              setState(() {
+                _drag = null;
+                _dragTrack = null;
                 _gestureInvalid = false;
-              },
-        onChanged: !enabled
-            ? null
-            : (v) {
-                if (!_gestureInvalid && _dragTrack == track) {
-                  setState(() => _drag = v);
-                }
-              },
-        onChangeEnd: !enabled
-            ? null
-            : (v) {
-                final current = widget.backend.playback.value;
-                final valid =
-                    !_gestureInvalid &&
-                    _dragTrack != null &&
-                    _dragTrack == playbackTrackId(current) &&
-                    playbackTime(current).$2 > 0;
-                setState(() {
-                  _drag = null;
-                  _dragTrack = null;
-                  _gestureInvalid = false;
-                });
-                if (valid) {
-                  widget.backend.transport(
-                    api.Transport.seek(
-                      milliseconds: BigInt.from(
-                        v.round().clamp(0, playbackTime(current).$2),
-                      ),
+              });
+              if (valid) {
+                widget.backend.transport(
+                  api.Transport.seek(
+                    milliseconds: BigInt.from(
+                      v.round().clamp(0, playbackTime(current).$2),
                     ),
-                  );
-                }
-              },
-      );
-      final elapsed = Text(
-        musicTime(value.toInt()),
-        textAlign: TextAlign.end,
-        style: Theme.of(context).textTheme.labelSmall,
-      );
-      final total = Text(
-        widget.showRemaining
-            ? '-${musicTime(duration - value.toInt())}'
-            : musicTime(duration),
-        style: Theme.of(context).textTheme.labelSmall,
-        semanticsLabel: widget.showRemaining
-            ? 'Осталось ${musicTime(duration - value.toInt())}'
-            : null,
-      );
-      if (widget.showRemaining) {
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ObsidianWaveformTrack(
-              samples: widget.waveform,
-              progress: duration > 0 ? (value / duration).clamp(0.0, 1.0) : 0,
-              slider: slider,
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [elapsed, total],
-              ),
-            ),
-          ],
-        );
-      }
-      return Row(
+                  ),
+                );
+              }
+            },
+    );
+    final elapsed = Text(
+      musicTime(value.toInt()),
+      textAlign: TextAlign.end,
+      style: Theme.of(context).textTheme.labelSmall,
+    );
+    final total = Text(
+      widget.showRemaining
+          ? '-${musicTime(duration - value.toInt())}'
+          : musicTime(duration),
+      style: Theme.of(context).textTheme.labelSmall,
+      semanticsLabel: widget.showRemaining
+          ? 'Осталось ${musicTime(duration - value.toInt())}'
+          : null,
+    );
+    if (widget.showRemaining) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SizedBox(width: 45, child: elapsed),
-          Expanded(child: slider),
-          SizedBox(width: 45, child: total),
+          ObsidianWaveformTrack(
+            samples: widget.waveform,
+            progress: duration > 0 ? (value / duration).clamp(0.0, 1.0) : 0,
+            slider: slider,
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [elapsed, total],
+            ),
+          ),
         ],
       );
-    },
-  );
+    }
+    return Row(
+      children: [
+        SizedBox(width: 45, child: elapsed),
+        Expanded(child: slider),
+        SizedBox(width: 45, child: total),
+      ],
+    );
+  }
 }
 
 // Transport buttons depend on intent/status, not the advancing playhead.
@@ -806,39 +829,62 @@ class _TrackWaveformProgressState extends State<_TrackWaveformProgress> {
   Timer? _retry;
   int _generation = 0;
   List<double> _samples = const [];
+  bool _visible = false;
 
   @override
-  void initState() {
-    super.initState();
-    widget.backend.jobRevision.addListener(_jobChanged);
-    _refresh();
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible =
+        TickerMode.valuesOf(context).enabled &&
+        (ModalRoute.isCurrentOf(context) ?? true);
+    if (visible == _visible) return;
+    _visible = visible;
+    if (visible) {
+      widget.backend.jobRevision.addListener(_jobChanged);
+      // Native downloads continue while hidden. Recheck once on return;
+      // only active-track waveform data is read, without replaying job events.
+      _refresh(retry: true);
+    } else {
+      widget.backend.jobRevision.removeListener(_jobChanged);
+      _retry?.cancel();
+      _retry = null;
+      ++_generation;
+      final operation = _operation;
+      _operation = null;
+      if (operation != null) unawaited(operation.cancel());
+    }
   }
 
   @override
   void didUpdateWidget(covariant _TrackWaveformProgress oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.backend != widget.backend) {
-      oldWidget.backend.jobRevision.removeListener(_jobChanged);
-      widget.backend.jobRevision.addListener(_jobChanged);
+      if (_visible) {
+        oldWidget.backend.jobRevision.removeListener(_jobChanged);
+        widget.backend.jobRevision.addListener(_jobChanged);
+      }
       _key = null;
     }
-    _refresh();
+    if (_visible) _refresh();
   }
 
   void _jobChanged() {
-    if (_samples.isNotEmpty || _key == null) return;
+    if (!_visible || _samples.isNotEmpty || _key == null) return;
     _retry?.cancel();
     _retry = Timer(const Duration(seconds: 1), () => _refresh(retry: true));
   }
 
   void _refresh({bool retry = false}) {
+    if (!_visible) return;
     final track = widget.track;
     final session = widget.backend.session?.sessionId;
     final key = session == null || track == null || track.sources.isEmpty
         ? null
         : (session, track.id, track.revision);
-    if (key == _key && !retry) return;
-    if (retry && (_operation != null || _samples.isNotEmpty)) return;
+    final changed = key != _key;
+    if (!changed && !retry) return;
+    if (!changed && retry && (_operation != null || _samples.isNotEmpty))
+      return;
     _retry?.cancel();
     _key = key;
     _samples = const [];
@@ -853,6 +899,7 @@ class _TrackWaveformProgressState extends State<_TrackWaveformProgress> {
     auth.Operation? operation;
     bool current() =>
         mounted &&
+        _visible &&
         generation == _generation &&
         _key == key &&
         widget.backend.session?.sessionId == key.$1 &&
@@ -882,7 +929,7 @@ class _TrackWaveformProgressState extends State<_TrackWaveformProgress> {
   void dispose() {
     ++_generation;
     _retry?.cancel();
-    widget.backend.jobRevision.removeListener(_jobChanged);
+    if (_visible) widget.backend.jobRevision.removeListener(_jobChanged);
     final operation = _operation;
     if (operation != null) unawaited(operation.cancel());
     super.dispose();
