@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
@@ -386,7 +387,13 @@ void main() {
       await tester.pump();
       expect(find.text('-0:09'), findsOneWidget);
       expect(find.byTooltip('Добавить в любимые'), findsOneWidget);
-      final queue = find.text('Очередь');
+      // At compact widths the queue is an accessible icon-only button.
+      final queue = find
+          .descendant(
+            of: find.byType(AdaptiveActionBar),
+            matching: find.byType(ObsidianButton),
+          )
+          .first;
       await tester.ensureVisible(queue);
       await tester.pump();
       await tester.tap(queue);

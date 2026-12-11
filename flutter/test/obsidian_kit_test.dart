@@ -80,11 +80,13 @@ void main() {
       );
     }
 
-    await mount(600);
+    // Long localized labels need enough room for both full names on one line.
+    await mount(800);
     final a = find.byKey(const ValueKey('a'));
     final b = find.byKey(const ValueKey('b'));
     expect(tester.getSize(a).width, tester.getSize(b).width);
     expect(tester.getTopLeft(a).dy, tester.getTopLeft(b).dy);
+    expect(tester.getSize(a).height, greaterThanOrEqualTo(48));
     await mount(240);
     expect(tester.getSize(a).width, tester.getSize(b).width);
     expect(tester.getTopLeft(b).dy, greaterThan(tester.getTopLeft(a).dy));
