@@ -315,13 +315,19 @@ class ObsidianTransport extends StatelessWidget {
     final motion = KiyoraMotion.of(context);
     final play = Tooltip(
       message: playing ? 'Пауза' : 'Воспроизвести',
+      excludeFromSemantics: true,
       child: ObsidianPressable(
+        key: const ValueKey('transport-play-pause'),
         onPressed: onToggle,
         background: onToggle == null
             ? KiyoraColors.of(context).raised
             : theme.colorScheme.primary,
         radius: KiyoraMetrics.overlayRadius,
-        label: playing ? 'Пауза' : 'Воспроизвести',
+        label: buffering
+            ? 'Буферизация. Пауза'
+            : playing
+            ? 'Пауза'
+            : 'Воспроизвести',
         child: SizedBox.square(
           dimension: KiyoraMetrics.playlistRowHeight,
           child: Center(

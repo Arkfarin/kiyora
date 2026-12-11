@@ -226,13 +226,16 @@ class _PlaybackProgressState extends State<PlaybackProgress>
     );
     final elapsed = Text(
       musicTime(value.toInt()),
-      textAlign: TextAlign.end,
+      key: const ValueKey('playback-elapsed'),
+      textAlign: widget.showRemaining ? TextAlign.start : TextAlign.end,
       style: Theme.of(context).textTheme.labelSmall,
     );
     final total = Text(
       widget.showRemaining
           ? '-${musicTime(duration - value.toInt())}'
           : musicTime(duration),
+      key: const ValueKey('playback-duration'),
+      textAlign: widget.showRemaining ? TextAlign.end : TextAlign.start,
       style: Theme.of(context).textTheme.labelSmall,
       semanticsLabel: widget.showRemaining
           ? 'Осталось ${musicTime(duration - value.toInt())}'
@@ -251,8 +254,10 @@ class _PlaybackProgressState extends State<PlaybackProgress>
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [elapsed, total],
+              children: [
+                Expanded(child: elapsed),
+                Expanded(child: total),
+              ],
             ),
           ),
         ],
@@ -1219,17 +1224,13 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
         const SizedBox(height: 12),
         SelectedBuilder(
           listenable: b.playback,
-          select: () => switch (b.playback.value) {
-            api.Playback_Buffering() => 'Буферизация…',
-            api.Playback_Failed() => 'Не удалось воспроизвести композицию',
-            _ => null,
-          },
-          builder: (context, status) {
-            return status == null
+          select: () => b.playback.value is api.Playback_Failed,
+          builder: (context, failed) {
+            return !failed
                 ? const SizedBox.shrink()
-                : Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: Text(status, style: theme.textTheme.labelMedium),
+                : const KiyoraEmptyState(
+                    title: 'Не удалось воспроизвести композицию',
+                    message: 'Попробуйте запустить воспроизведение снова.',
                   );
           },
         ),
