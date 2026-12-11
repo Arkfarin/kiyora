@@ -1,4 +1,5 @@
-//! The entire C ABI boundary. Accessed exclusively by one native worker thread.
+//! The TDLib C ABI boundary. A single receiver owns td_receive; td_send may be
+//! called concurrently from the dedicated request sender as TDLib documents.
 use crate::TelegramError;
 use libloading::Library;
 use std::{
@@ -124,7 +125,7 @@ impl Native {
         let bytes = serde_json::to_vec(value).map_err(|_| TelegramError::InvalidInput)?;
         let request = CString::new(bytes).map_err(|_| TelegramError::InvalidInput)?;
         // SAFETY: live client id, valid NUL-terminated request, TDLib copies the
-        // request before returning. All native calls remain on this worker.
+        // request before returning. td_send is thread-safe with td_receive.
         unsafe {
             (self.send)(id, request.as_ptr());
         }
@@ -135,7 +136,9 @@ impl Native {
     pub fn receive(&self) -> Result<Option<serde_json::Value>, TelegramError> {
         // SAFETY: exactly one worker holds ReceiverPermit. TDLib bounds the wait
         // and returns a borrowed NUL-terminated pointer valid until the next call.
-        let pointer = unsafe { (self.receive)(0.05) };
+        // The send worker runs independently, so incoming TDLib events wake this
+        // receive wait without delaying outgoing requests on an idle client.
+        let pointer = unsafe { (self.receive)(1.0) };
         self.copy_response(pointer)
     }
     fn copy_response(

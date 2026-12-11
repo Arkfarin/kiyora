@@ -3,8 +3,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 static char queue[512][4096], result[4096], state[80], session_path[2048];
 static unsigned head, tail;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
 static int delay, next_method, sms, resend_calls, phone_calls, code_calls, qr_calls, qr_generation, me_calls;
 static char control_path[2048], pending_extra[80];
 
@@ -54,7 +57,7 @@ int td_create_client_id(void) {
     strcpy(state,"WaitTdlibParameters"); return 1;
 }
 const char *td_execute(const char *request) { (void)request; return "{\"@type\":\"ok\"}"; }
-void td_send(int id, const char *request) {
+static void send_locked(int id, const char *request) {
     (void)id;
     char method[128], extra[80]; field(request,"@type",method,sizeof(method)); field(request,"@extra",extra,sizeof(extra));
     if(!strcmp(method,"close")) { strcpy(state,"Closed"); update(); return; }
@@ -123,7 +126,14 @@ void td_send(int id, const char *request) {
     if(strstr(request,"INTERRUPTED_CODE_PRIVATE")) { strcpy(pending_extra,extra); return; } /* Accepted, but its reply is lost. */
     snprintf(queue[tail++%512],4096,"{\"@client_id\":1,\"@extra\":\"%s\",\"@type\":\"ok\"}",extra);
 }
+void td_send(int id, const char *request) {
+    pthread_mutex_lock(&lock);
+    send_locked(id,request);
+    pthread_cond_signal(&ready);
+    pthread_mutex_unlock(&lock);
+}
 const char *td_receive(double timeout) {
+    pthread_mutex_lock(&lock);
     if(control_path[0]) {
         FILE *f=fopen(control_path,"r");
         if(f) {
@@ -135,6 +145,19 @@ const char *td_receive(double timeout) {
             else if(command[0]) { strcpy(state,command); save(); update(); }
         }
     }
-    if(head!=tail) { strcpy(result,queue[head++%512]); return result; }
-    struct timespec ts={0,(long)(timeout*1000000000)}; nanosleep(&ts,0); return 0;
+    /* External test control files are polled separately from TDLib requests. */
+    if(control_path[0] && timeout>0.05) timeout=0.05;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME,&deadline);
+    long nanos=(long)(timeout*1000000000);
+    deadline.tv_sec+=nanos/1000000000;
+    deadline.tv_nsec+=nanos%1000000000;
+    if(deadline.tv_nsec>=1000000000) { deadline.tv_sec++; deadline.tv_nsec-=1000000000; }
+    while(head==tail) {
+        if(pthread_cond_timedwait(&ready,&lock,&deadline)) break;
+    }
+    const char *value=0;
+    if(head!=tail) { strcpy(result,queue[head++%512]); value=result; }
+    pthread_mutex_unlock(&lock);
+    return value;
 }

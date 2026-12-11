@@ -1457,8 +1457,24 @@ impl PlaybackEngine {
                     };
                 }
                 while !closed.load(Ordering::Acquire) {
-                    let wait = timer_lock(&worker_timer).timer.wait(std::time::Instant::now(), std::time::Duration::from_millis(100));
-                    let command = rx.recv_timeout(wait);
+                    let now = std::time::Instant::now();
+                    let wait = {
+                        let timer = timer_lock(&worker_timer);
+                        if sink.is_some() && !paused {
+                            // Active audio still needs bounded polling for
+                            // track boundaries, buffering and device failure.
+                            Some(timer.timer.wait(now, std::time::Duration::from_millis(100)))
+                        } else {
+                            // No audio is being consumed. Commands wake the
+                            // worker, including TimerChanged when a deadline
+                            // is added, replaced or cancelled.
+                            timer.timer.deadline_wait(now)
+                        }
+                    };
+                    let command = match wait {
+                        Some(wait) => rx.recv_timeout(wait),
+                        None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+                    };
                     if matches!(&command, Ok(Command::Play { .. } | Command::Stop | Command::Seek(_) | Command::Shutdown))
                         || (requires_native && matches!(&command, Ok(Command::Pause)))
                         || device_failed.load(Ordering::Acquire)
@@ -1573,6 +1589,7 @@ impl PlaybackEngine {
                                 continue;
                             }
                             controller.set_fade_reserve(effects.get().0);
+                            controller.set_paused(paused);
                             let next_slot = Arc::new(BoundarySlot::default());
                             if slot.attach(source, request.seek_revision, request.transition.token.clone(), next_slot.clone()) {
                                 armed = Some(ArmedPlayback { transition: request.transition.clone(), metadata, controller, slot: next_slot });
@@ -1582,6 +1599,8 @@ impl PlaybackEngine {
                             if let Some(current) = &sink {
                                 current.pause();
                                 paused = true;
+                                if let Some((_, controller, ..)) = &active { controller.set_paused(true); }
+                                if let Some(next) = &armed { next.controller.set_paused(true); }
                                 if !transport_authorized(&mut platform, requires_native, |native| native.pause()) {
                                     tracing::warn!("native media session pause failed");
                                 }
@@ -1596,6 +1615,8 @@ impl PlaybackEngine {
                                     }
                                 }
                                 timer_lock(&worker_timer).release_hold();
+                                if let Some((_, controller, ..)) = &active { controller.set_paused(false); }
+                                if let Some(next) = &armed { next.controller.set_paused(false); }
                                 current.play();
                                 paused = false;
                             }
@@ -1674,6 +1695,8 @@ impl PlaybackEngine {
                         if timer.tick(now) && let Some(current) = &sink {
                             current.pause();
                             paused = true;
+                            if let Some((_, controller, ..)) = &active { controller.set_paused(true); }
+                            if let Some(next) = &armed { next.controller.set_paused(true); }
                             true
                         } else {
                             false

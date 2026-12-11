@@ -1,13 +1,16 @@
-/* Test-only pinned tdjson send lifecycle. All calls occur on the receive worker. */
+/* Test-only pinned tdjson send lifecycle, including concurrent send/receive. */
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 static char queue[32][2048], result[2048];
 static unsigned head, tail;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready = PTHREAD_COND_INITIALIZER;
 static const char *audio = "\"content\":{\"@type\":\"messageAudio\",\"caption\":{\"text\":\"\"},\"audio\":{\"audio\":{\"id\":1,\"size\":42},\"file_name\":\"song.mp3\",\"mime_type\":\"audio/mpeg\"}}";
 int td_create_client_id(void) { head=tail=0; return 1; }
 const char *td_execute(const char *request) { (void)request; return "{\"@type\":\"ok\"}"; }
-void td_send(int id, const char *request) {
+static void send_locked(int id, const char *request) {
     (void)id;
     if (strstr(request,"\"close\"")) {
         snprintf(queue[tail++%32],2048,"{\"@client_id\":1,\"@type\":\"updateAuthorizationState\",\"authorization_state\":{\"@type\":\"authorizationStateClosed\"}}");
@@ -54,9 +57,25 @@ void td_send(int id, const char *request) {
         snprintf(queue[tail++%32],2048,"{\"@client_id\":1,\"@extra\":\"%s\",\"@type\":\"messages\",\"messages\":[{\"@type\":\"message\",\"id\":-7,\"chat_id\":%d,\"sending_state\":{\"@type\":\"messageSendingStatePending\"}}]}",correlation,chat);
     }
 }
+void td_send(int id, const char *request) {
+    pthread_mutex_lock(&lock);
+    send_locked(id,request);
+    pthread_cond_signal(&ready);
+    pthread_mutex_unlock(&lock);
+}
 const char *td_receive(double timeout) {
-    if(head!=tail) { strcpy(result,queue[head++%32]); return result; }
-    struct timespec ts={0,(long)(timeout*1000000000)};
-    nanosleep(&ts,0);
-    return 0;
+    struct timespec deadline;
+    clock_gettime(CLOCK_REALTIME,&deadline);
+    long nanos=(long)(timeout*1000000000);
+    deadline.tv_sec+=nanos/1000000000;
+    deadline.tv_nsec+=nanos%1000000000;
+    if(deadline.tv_nsec>=1000000000) { deadline.tv_sec++; deadline.tv_nsec-=1000000000; }
+    pthread_mutex_lock(&lock);
+    while(head==tail) {
+        if(pthread_cond_timedwait(&ready,&lock,&deadline)) break;
+    }
+    const char *value=0;
+    if(head!=tail) { strcpy(result,queue[head++%32]); value=result; }
+    pthread_mutex_unlock(&lock);
+    return value;
 }

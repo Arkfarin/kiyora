@@ -12,7 +12,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 mod opus;
@@ -200,6 +200,7 @@ struct Shared {
     reserve_blocks: AtomicUsize,
     wake: Condvar,
     stopped: AtomicBool,
+    paused: AtomicBool,
     epoch: AtomicU64,
     terminal_epoch: AtomicU64,
     terminal_sequence: AtomicUsize,
@@ -210,6 +211,8 @@ struct Shared {
     consumed_samples: AtomicU64,
     listened_samples: AtomicU64,
     underruns: AtomicU64,
+    #[cfg(test)]
+    worker_wakes: AtomicU64,
     buffering: AtomicBool,
     duration_ms: u64,
     lifetime: CancellationToken,
@@ -286,6 +289,7 @@ impl PcmController {
             reserve_blocks: AtomicUsize::new(BLOCKS),
             wake: Condvar::new(),
             stopped: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             terminal_epoch: AtomicU64::new(u64::MAX),
             terminal_sequence: AtomicUsize::new(0),
@@ -296,6 +300,8 @@ impl PcmController {
             consumed_samples: AtomicU64::new(0),
             listened_samples: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            #[cfg(test)]
+            worker_wakes: AtomicU64::new(0),
             buffering: AtomicBool::new(true),
             duration_ms,
             lifetime: CancellationToken::new(),
@@ -317,6 +323,9 @@ impl PcmController {
     /// Control-thread only. Decreasing the target drains existing PCM without
     /// discarding it or moving either cursor; producer waits for room.
     pub(crate) fn set_fade_reserve(&self, frames: usize) {
+        // A paused worker can wait indefinitely; hold the predicate mutex
+        // when changing a reserve that may require further decoding.
+        let _queue = self.shared.queue.lock();
         self.shared
             .reserve_blocks
             .store(reserve_blocks(frames), Ordering::Release);
@@ -392,11 +401,24 @@ impl PcmController {
     pub fn stop(&self) {
         stop(&self.shared);
     }
+    /// Audio-control thread only. A paused decoder may fill its bounded
+    /// reserve once, then park until playback, seek or shutdown notifies it.
+    pub(crate) fn set_paused(&self, paused: bool) {
+        // Match the producer's condvar mutex, so resume notification cannot
+        // race between its condition check and wait registration.
+        let _queue = self.shared.queue.lock();
+        if self.shared.paused.swap(paused, Ordering::AcqRel) != paused {
+            self.shared.wake.notify_all();
+        }
+    }
 }
 fn stop(shared: &Shared) {
+    // Synchronize shutdown with the producer's indefinite EOF/pause wait.
+    let queue = shared.queue.lock();
     shared.stopped.store(true, Ordering::Release);
-    shared.lifetime.cancel();
     shared.wake.notify_all();
+    drop(queue);
+    shared.lifetime.cancel();
 }
 
 /// Only one blocking reaper is created for the process. A full queue never
@@ -1114,6 +1136,8 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
     let mut produced = 0u64;
+    let mut last_consumed = shared.consumed_samples.load(Ordering::Relaxed);
+    let mut last_consumption = Instant::now();
     loop {
         let (seek, cancel, epoch) = {
             let Ok(mut queue) = shared.queue.lock() else {
@@ -1125,13 +1149,38 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                     || queue.eof
                     || queue.failure.is_some())
             {
-                // Poll only on the producer. The mixer performs no OS wake
-                // operation when freeing a slot. The default eight blocks
-                // buffer 341 ms; an enabled fade increases the bounded target.
-                queue = match shared.wake.wait_timeout(queue, Duration::from_millis(5)) {
-                    Ok((queue, _)) => queue,
-                    Err(_) => return,
-                };
+                if queue.eof || queue.failure.is_some() || shared.paused.load(Ordering::Acquire) {
+                    // The terminal condition can only change through seek or
+                    // stop. Both notify this condition variable from the
+                    // control thread; no periodic wakeup is necessary.
+                    queue = match shared.wake.wait(queue) {
+                        Ok(queue) => queue,
+                        Err(_) => return,
+                    };
+                } else {
+                    // The realtime mixer must never take a lock or make an OS
+                    // wake call on block release. Observe its atomic cursor
+                    // instead. Eight PCM blocks cover ~341 ms; the short
+                    // bounded wait reserves ample time to refill a streaming
+                    // decoder when playback resumes after an idle period.
+                    let consumed = shared.consumed_samples.load(Ordering::Relaxed);
+                    if consumed != last_consumed {
+                        last_consumed = consumed;
+                        last_consumption = Instant::now();
+                    }
+                    let idle = last_consumption.elapsed() >= Duration::from_millis(120);
+                    let wait = if idle {
+                        Duration::from_millis(64)
+                    } else {
+                        Duration::from_millis(24)
+                    };
+                    queue = match shared.wake.wait_timeout(queue, wait) {
+                        Ok((queue, _)) => queue,
+                        Err(_) => return,
+                    };
+                }
+                #[cfg(test)]
+                shared.worker_wakes.fetch_add(1, Ordering::Relaxed);
             }
             if shared.stopped.load(Ordering::Acquire) {
                 return;
@@ -1906,6 +1955,47 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+    #[test]
+    fn paused_pcm_worker_parks_until_resume_or_seek() {
+        let (_dir, _cache, input) = input();
+        let (controller, mut source) = PcmController::start(input, 1000).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while controller.shared.ring.len() < BLOCKS {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        controller.set_paused(true);
+        std::thread::sleep(Duration::from_millis(80));
+        let before = controller.shared.worker_wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            controller.shared.worker_wakes.load(Ordering::Relaxed),
+            before,
+            "paused decoder must remain parked"
+        );
+        controller.seek(250).unwrap();
+        wait_block(&controller);
+        controller.set_paused(false);
+        assert_eq!(next_audio(&controller, &mut source), 0.25);
+        assert_eq!(controller.underruns(), 0);
+    }
+    #[test]
+    fn full_pcm_buffer_idle_worker_wakeups_are_bounded() {
+        let (_dir, _cache, input) = input();
+        let (controller, source) = PcmController::start(input, 1000).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while controller.shared.ring.len() < BLOCKS {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let before = controller.shared.worker_wakes.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(300));
+        let observed = controller.shared.worker_wakes.load(Ordering::Relaxed) - before;
+        eprintln!("idle full ring PCM worker wakeups/300ms: {observed}");
+        assert!(observed <= 12, "producer has unexpectedly high wakeups");
+        drop(source);
+        drop(controller);
     }
     #[test]
     fn producer_decodes_real_audio_with_bounded_queue_and_retains_cache_lease() {

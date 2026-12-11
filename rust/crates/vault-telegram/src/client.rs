@@ -68,6 +68,39 @@ struct Pending {
     authorization: bool,
 }
 
+#[derive(Default)]
+struct PendingRequests {
+    requests: BTreeMap<String, Pending>,
+    // Keep this correlation until TDLib replies, even if its caller times out.
+    pending_auth: Option<String>,
+}
+
+impl PendingRequests {
+    fn expire(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<_> = self
+            .requests
+            .iter()
+            .filter(|(_, pending)| {
+                pending.reply.is_closed() || pending.deadline.is_some_and(|end| end <= now)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired {
+            if let Some(pending) = self.requests.remove(&key) {
+                // A cancelled auth attempt stays busy until the late reply.
+                let _ = pending.reply.send(Err(TelegramError::Timeout));
+            }
+        }
+    }
+
+    fn close(&mut self) {
+        for (_, pending) in std::mem::take(&mut self.requests) {
+            let _ = pending.reply.send(Err(TelegramError::Closed));
+        }
+    }
+}
+
 /// Cloneable request handle; the sole receive worker closes after the last handle
 /// is dropped. Raw updates are internal backend data, never emitted directly to UI.
 #[derive(Clone)]
@@ -101,15 +134,15 @@ impl TdClient {
         let known_chats = Arc::new(Mutex::new(KnownChats::default()));
         let worker = Worker {
             known_chats: known_chats.clone(),
-            rx,
+            rx: Some(rx),
             updates: updates.clone(),
             auth: auth_tx,
             connection: conn_tx,
             closed: closed_tx,
             shutdown: shutdown.clone(),
-            pending: BTreeMap::new(),
-            pending_auth: None,
+            pending: Arc::new(Mutex::new(PendingRequests::default())),
         };
+        let runtime = tokio::runtime::Handle::current();
         std::thread::Builder::new()
             .name("kiyora-tdjson".into())
             .spawn(move || {
@@ -119,7 +152,7 @@ impl TdClient {
                 {
                     Ok((native, id)) => {
                         let _ = started_tx.send(Ok(()));
-                        worker.run(native, id);
+                        worker.run(native, id, runtime);
                     }
                     Err(error) => {
                         let _ = started_tx.send(Err(error));
@@ -328,20 +361,16 @@ impl TdClient {
 
 struct Worker {
     known_chats: Arc<Mutex<KnownChats>>,
-    rx: mpsc::Receiver<Request>,
+    rx: Option<mpsc::Receiver<Request>>,
     updates: broadcast::Sender<Value>,
     auth: watch::Sender<Value>,
     connection: watch::Sender<Value>,
     closed: watch::Sender<bool>,
     shutdown: CancellationToken,
-    pending: BTreeMap<String, Pending>,
-    // Kept until the native reply, even when the caller cancels or times out.
-    // Dropping a Rust future does not cancel Telegram's pending query.
-    pending_auth: Option<String>,
+    pending: Arc<Mutex<PendingRequests>>,
 }
 impl Worker {
-    fn run(mut self, native: Native, id: i32) {
-        let mut closing = false;
+    fn run(mut self, native: Native, id: i32, runtime: tokio::runtime::Handle) {
         // Starts update delivery even before any caller request.
         if native
             .send(id, &json!({"@type":"getAuthorizationState"}))
@@ -349,83 +378,54 @@ impl Worker {
         {
             self.shutdown.cancel();
         }
+        let Some(requests) = self.rx.take() else {
+            return;
+        };
+        let sender_shutdown = self.shutdown.clone();
+        let sender_pending = self.pending.clone();
+        let sender_native = native.clone();
+        // TDLib documents td_send as thread-safe. Keep the only td_receive on
+        // this worker, while a separate sender sleeps on the request channel.
+        // This avoids 50 ms native polls just to notice a new request.
+        let sender = std::thread::Builder::new()
+            .name("kiyora-tdjson-send".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    Self::send_requests(
+                        sender_native,
+                        id,
+                        requests,
+                        sender_pending,
+                        sender_shutdown,
+                    )
+                    .await;
+                });
+            });
+        let Ok(sender) = sender else {
+            self.shutdown.cancel();
+            let _ = native.send(id, &json!({"@type":"close"}));
+            return;
+        };
         loop {
-            if !closing && (self.shutdown.is_cancelled() || self.rx.is_closed()) {
-                closing = true;
-                self.rx.close();
-                let _ = native.send(id, &json!({"@type":"close"}));
-                for (_, pending) in std::mem::take(&mut self.pending) {
-                    let _ = pending.reply.send(Err(TelegramError::Closed));
-                }
-            }
-            if !closing {
-                for _ in 0..32 {
-                    let Ok(mut request) = self.rx.try_recv() else {
-                        break;
-                    };
-                    if request.reply.is_closed() {
-                        continue;
-                    }
-                    if request
-                        .deadline
-                        .is_some_and(|deadline| deadline <= Instant::now())
-                    {
-                        let _ = request.reply.send(Err(TelegramError::Timeout));
-                        continue;
-                    }
-                    if self.pending.len() >= CAPACITY {
-                        let _ = request.reply.send(Err(TelegramError::Backpressure));
-                        continue;
-                    }
-                    let auth_mutation = matches!(
-                        request.value["@type"].as_str(),
-                        Some(
-                            "setAuthenticationPhoneNumber"
-                                | "checkAuthenticationCode"
-                                | "checkAuthenticationPassword"
-                                | "requestQrCodeAuthentication"
-                                | "setAuthenticationEmailAddress"
-                                | "checkAuthenticationEmailCode"
-                                | "resendAuthenticationCode"
-                        )
-                    );
-                    if auth_mutation && self.pending_auth.is_some() {
-                        let _ = request.reply.send(Err(TelegramError::AuthBusy));
-                        continue;
-                    }
-                    let correlation = Uuid::new_v4().to_string();
-                    request.value["@extra"] = json!(correlation);
-                    match native.send(id, &request.value) {
-                        Ok(()) => {
-                            if auth_mutation {
-                                self.pending_auth = Some(correlation.clone());
-                            }
-                            self.pending.insert(
-                                correlation,
-                                Pending {
-                                    deadline: request.deadline,
-                                    reply: request.reply,
-                                    authorization: request.value["@type"]
-                                        == "getAuthorizationState",
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            let _ = request.reply.send(Err(error));
-                        }
-                    }
-                }
-            }
             match native.receive() {
                 Ok(Some(value)) => {
                     if value["@client_id"].as_i64() != Some(i64::from(id)) {
                         continue;
                     }
                     if let Some(correlation) = value["@extra"].as_str() {
-                        if self.pending_auth.as_deref() == Some(correlation) {
-                            self.pending_auth = None;
-                        }
-                        if let Some(pending) = self.pending.remove(correlation) {
+                        let pending = match self.pending.lock() {
+                            Ok(mut state) => {
+                                if state.pending_auth.as_deref() == Some(correlation) {
+                                    state.pending_auth = None;
+                                }
+                                state.requests.remove(correlation)
+                            }
+                            Err(_) => {
+                                self.shutdown.cancel();
+                                break;
+                            }
+                        };
+                        if let Some(pending) = pending {
                             if pending.authorization
                                 && value["@type"]
                                     .as_str()
@@ -455,31 +455,107 @@ impl Worker {
                 }
                 Ok(None) => {}
                 Err(_) => {
+                    // An invalid native response is fatal for this receiver:
+                    // another immediate td_receive cannot repair a broken ABI
+                    // or malformed JSON. Cancel the sender, reject pending
+                    // calls and release the singleton receiver permit.
                     self.shutdown.cancel();
-                    std::thread::sleep(Duration::from_millis(50));
+                    break;
                 }
             }
-            let expired: Vec<_> = self
-                .pending
-                .iter()
-                .filter(|(_, p)| {
-                    p.deadline
-                        .is_some_and(|deadline| deadline <= Instant::now())
-                        || p.reply.is_closed()
-                })
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in expired {
-                if let Some(p) = self.pending.remove(&key) {
-                    let _ = p.reply.send(Err(TelegramError::Timeout));
+            match self.pending.lock() {
+                Ok(mut pending) => pending.expire(),
+                Err(_) => {
+                    self.shutdown.cancel();
+                    break;
                 }
             }
         }
-        self.rx.close();
-        for (_, p) in self.pending {
-            let _ = p.reply.send(Err(TelegramError::Closed));
+        self.shutdown.cancel();
+        let _ = sender.join();
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.close();
         }
         // Dropping the permit happens only after authorizationStateClosed.
+    }
+
+    async fn send_requests(
+        native: Native,
+        id: i32,
+        mut rx: mpsc::Receiver<Request>,
+        pending: Arc<Mutex<PendingRequests>>,
+        shutdown: CancellationToken,
+    ) {
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                request = rx.recv() => request,
+            };
+            let Some(mut request) = next else { break };
+            if request.reply.is_closed() {
+                continue;
+            }
+            if request.deadline.is_some_and(|end| end <= Instant::now()) {
+                let _ = request.reply.send(Err(TelegramError::Timeout));
+                continue;
+            }
+            let auth_mutation = matches!(
+                request.value["@type"].as_str(),
+                Some(
+                    "setAuthenticationPhoneNumber"
+                        | "checkAuthenticationCode"
+                        | "checkAuthenticationPassword"
+                        | "requestQrCodeAuthentication"
+                        | "setAuthenticationEmailAddress"
+                        | "checkAuthenticationEmailCode"
+                        | "resendAuthenticationCode"
+                )
+            );
+            let Ok(mut state) = pending.lock() else {
+                shutdown.cancel();
+                break;
+            };
+            state.expire();
+            if state.requests.len() >= CAPACITY {
+                let _ = request.reply.send(Err(TelegramError::Backpressure));
+                continue;
+            }
+            if auth_mutation && state.pending_auth.is_some() {
+                let _ = request.reply.send(Err(TelegramError::AuthBusy));
+                continue;
+            }
+            let correlation = Uuid::new_v4().to_string();
+            request.value["@extra"] = json!(correlation);
+            // Register before td_send: the receiver runs concurrently and a
+            // very fast TDLib reply must never outrun its correlation entry.
+            if auth_mutation {
+                state.pending_auth = Some(correlation.clone());
+            }
+            state.requests.insert(
+                correlation.clone(),
+                Pending {
+                    deadline: request.deadline,
+                    reply: request.reply,
+                    authorization: request.value["@type"] == "getAuthorizationState",
+                },
+            );
+            if let Err(error) = native.send(id, &request.value) {
+                if auth_mutation {
+                    state.pending_auth = None;
+                }
+                if let Some(pending) = state.requests.remove(&correlation) {
+                    let _ = pending.reply.send(Err(error));
+                }
+            }
+        }
+        rx.close();
+        // The native close is intentionally sent from this same sender thread.
+        // TDLib wakes the sole blocking receiver with authorizationStateClosed.
+        let _ = native.send(id, &json!({"@type":"close"}));
+        if let Ok(mut pending) = pending.lock() {
+            pending.close();
+        }
     }
     fn update_authorization(&self, mut state: Value) {
         // Correlation metadata is transport data, not authorization state.

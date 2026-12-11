@@ -65,6 +65,12 @@ impl SleepTimer {
         self.deadline
             .map_or(max, |d| d.saturating_duration_since(now).min(max))
     }
+
+    /// None means the control worker can block until a command arrives.
+    /// Timer mutation sends TimerChanged to wake the worker immediately.
+    pub(crate) fn deadline_wait(&self, now: Instant) -> Option<Duration> {
+        self.deadline.map(|d| d.saturating_duration_since(now))
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -74,6 +80,7 @@ mod tests {
         let now = Instant::now();
         let mut t = SleepTimer::default();
         t.set(now, Duration::from_secs(3));
+        assert_eq!(t.deadline_wait(now), Some(Duration::from_secs(3)));
         assert_eq!(t.state(now).remaining_ms, 3000);
         assert!(!t.tick(now + Duration::from_secs(2)));
         t.set(now + Duration::from_secs(2), Duration::from_secs(5));
@@ -83,5 +90,6 @@ mod tests {
         assert!(t.state(now).expired);
         t.cancel();
         assert_eq!(t.state(now), SleepTimerState::default());
+        assert_eq!(t.deadline_wait(now), None);
     }
 }
