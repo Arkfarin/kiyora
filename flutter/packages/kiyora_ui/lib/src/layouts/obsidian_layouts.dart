@@ -16,9 +16,19 @@ class ActionGroup extends StatelessWidget {
   final List<Widget> children;
   final double minActionWidth;
 
-  // Keep long localized words intact. Multi-word labels may wrap at spaces,
-  // but a narrow equal-width row must not split a word just to fit an icon.
+  // Keep each label on one line in equal-width rows. If that is impossible,
+  // stack the actions or let AdaptiveActionBar move secondaries into its menu.
   double _minimumWidth(BuildContext context, Widget child) {
+    // Callers may add a tooltip around a button without changing how much
+    // room its label needs in the equal-width row.
+    if (child is Tooltip && child.child != null) {
+      return _minimumWidth(context, child.child!);
+    }
+    if (child is ObsidianButton &&
+        child.iconOnly &&
+        (child.icon != null || child.loading)) {
+      return KiyoraMetrics.interactiveTarget;
+    }
     final (label, hasIcon) = switch (child) {
       ObsidianButton button => (
         button.label,
@@ -36,18 +46,18 @@ class ActionGroup extends StatelessWidget {
       textScaler: scaler,
       maxLines: 1,
     );
-    for (final word in label.split(RegExp(r'\s+'))) {
-      painter.text = TextSpan(
-        text: word,
-        style: Theme.of(context).textTheme.titleMedium,
-      );
-      painter.layout();
-      final required =
-          painter.width +
-          KiyoraMetrics.space32 +
-          (hasIcon ? KiyoraMetrics.iconNormal + KiyoraMetrics.space8 : 0);
-      if (required > width) width = required;
-    }
+    painter.text = TextSpan(
+      text: label,
+      style: Theme.of(context).textTheme.titleMedium,
+    );
+    painter.layout();
+    final required =
+        painter.width +
+        (child is ObsidianButton && child.compact
+            ? KiyoraMetrics.space16
+            : KiyoraMetrics.space32) +
+        (hasIcon ? KiyoraMetrics.iconNormal + KiyoraMetrics.space8 : 0);
+    if (required > width) width = required;
     painter.dispose();
     return width;
   }
@@ -72,12 +82,28 @@ class ActionGroup extends StatelessWidget {
           children: children,
         );
       }
-      return IntrinsicHeight(
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: KiyoraMetrics.space8,
-          children: [for (final child in children) Expanded(child: child)],
-        ),
+      // A single table row gives actions equal widths and top alignment while
+      // measuring each child once. IntrinsicHeight would query intrinsic sizes
+      // of LayoutBuilder-based controls, which Flutter does not support.
+      return Table(
+        defaultVerticalAlignment: TableCellVerticalAlignment.top,
+        columnWidths: {
+          for (var i = 0; i < children.length * 2 - 1; i++)
+            i: i.isEven
+                ? const FlexColumnWidth()
+                : const FixedColumnWidth(KiyoraMetrics.space8),
+        },
+        children: [
+          TableRow(
+            children: [
+              for (var i = 0; i < children.length; i++) ...[
+                children[i],
+                if (i != children.length - 1)
+                  const SizedBox(width: KiyoraMetrics.space8),
+              ],
+            ],
+          ),
+        ],
       );
     },
   );
@@ -152,37 +178,208 @@ class AdaptiveActionBar extends StatelessWidget {
     required this.primary,
     this.secondary = const [],
     this.overflow = const [],
+    this.keepSecondaryInlineWhenCompact = false,
   });
   final Widget primary;
   final List<Widget> secondary;
   final List<ObsidianMenuAction> overflow;
+
+  /// Critical secondary controls may retain a short visible label on phones.
+  final bool keepSecondaryInlineWhenCompact;
+
+  ObsidianMenuAction? _toMenuAction(Widget child) => switch (child) {
+    ObsidianButton button => ObsidianMenuAction(
+      label: button.label,
+      icon: button.icon,
+      onPressed: button.loading ? null : button.onPressed,
+    ),
+    KiyoraPrimaryButton button => ObsidianMenuAction(
+      label: button.label,
+      icon: button.icon,
+      onPressed: button.onPressed,
+    ),
+    KiyoraSecondaryButton button => ObsidianMenuAction(
+      label: button.label,
+      onPressed: button.onPressed,
+    ),
+    Tooltip tooltip when tooltip.child != null => _toMenuAction(tooltip.child!),
+    _ => null,
+  };
+
   @override
-  Widget build(BuildContext context) => Row(
-    spacing: KiyoraMetrics.space8,
-    children: [
-      Expanded(child: ActionGroup(children: [primary, ...secondary])),
-      if (overflow.isNotEmpty)
-        PopupMenuButton<int>(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, constraints) {
+      final sizing = ActionGroup(children: const []);
+      var visibleCount = secondary.length;
+
+      // Prefer to keep early secondary actions visible. Move the remaining
+      // button actions into the menu as soon as the whole row stops fitting.
+      for (var count = secondary.length; count >= 0; count--) {
+        final hidden = secondary.skip(count);
+        if (hidden.any((child) => _toMenuAction(child) == null)) continue;
+        final visible = [primary, ...secondary.take(count)];
+        var actionWidth = 0.0;
+        for (final child in visible) {
+          final required = sizing._minimumWidth(context, child);
+          if (required > actionWidth) actionWidth = required;
+        }
+        final hasMenu = overflow.isNotEmpty || count != secondary.length;
+        final requiredWidth =
+            actionWidth * visible.length +
+            KiyoraMetrics.space8 * (visible.length - 1) +
+            (hasMenu
+                ? KiyoraMetrics.space8 + KiyoraMetrics.interactiveTarget
+                : 0);
+        if (!constraints.hasBoundedWidth ||
+            constraints.maxWidth >= requiredWidth) {
+          visibleCount = count;
+          break;
+        }
+        if (count == 0) visibleCount = 0;
+      }
+
+      var visible = <Widget>[primary, ...secondary.take(visibleCount)];
+      var actionMinWidth = 132.0;
+      var useCompactRow = false;
+      if (keepSecondaryInlineWhenCompact &&
+          visibleCount < secondary.length &&
+          primary is ObsidianButton &&
+          (primary as ObsidianButton).icon != null &&
+          secondary.every(
+            (action) => action is ObsidianButton && action.compactLabel != null,
+          )) {
+        final main = primary as ObsidianButton;
+        final compactActions = <Widget>[
+          Tooltip(
+            message: main.label,
+            child: ObsidianButton(
+              key: main.key,
+              label: main.label,
+              semanticsLabel: main.semanticsLabel,
+              icon: main.icon,
+              onPressed: main.onPressed,
+              loading: main.loading,
+              variant: main.variant,
+              focusNode: main.focusNode,
+              compact: true,
+              iconOnly: true,
+            ),
+          ),
+          for (final action in secondary.cast<ObsidianButton>())
+            Tooltip(
+              message: action.label,
+              child: ObsidianButton(
+                key: action.key,
+                label: action.compactLabel!,
+                semanticsLabel: action.semanticsLabel ?? action.label,
+                onPressed: action.onPressed,
+                loading: action.loading,
+                variant: action.variant,
+                focusNode: action.focusNode,
+                compact: true,
+              ),
+            ),
+        ];
+        final compactSizing = ActionGroup(
+          children: const [],
+          minActionWidth: 96,
+        );
+        var compactSecondaryWidth = 0.0;
+        for (final child in compactActions.skip(1)) {
+          final required = compactSizing._minimumWidth(context, child);
+          if (required > compactSecondaryWidth) {
+            compactSecondaryWidth = required;
+          }
+        }
+        final compactRequired =
+            KiyoraMetrics.interactiveTarget +
+            compactSecondaryWidth * (compactActions.length - 1) +
+            KiyoraMetrics.space8 * (compactActions.length - 1) +
+            (overflow.isNotEmpty
+                ? KiyoraMetrics.space8 + KiyoraMetrics.interactiveTarget
+                : 0);
+        if (!constraints.hasBoundedWidth ||
+            constraints.maxWidth >= compactRequired) {
+          visible = compactActions;
+          visibleCount = secondary.length;
+          actionMinWidth = 96;
+          useCompactRow = true;
+        }
+      }
+
+      final actions = useCompactRow
+          ? Row(
+              spacing: KiyoraMetrics.space8,
+              children: [
+                SizedBox(
+                  width: KiyoraMetrics.interactiveTarget,
+                  child: visible.first,
+                ),
+                for (final child in visible.skip(1)) Expanded(child: child),
+              ],
+            )
+          : ActionGroup(minActionWidth: actionMinWidth, children: visible);
+      final menuActions = [
+        ...secondary
+            .skip(visibleCount)
+            .map(_toMenuAction)
+            .whereType<ObsidianMenuAction>(),
+        ...overflow,
+      ];
+      if (menuActions.isEmpty) return actions;
+
+      final menu = SizedBox(
+        width: KiyoraMetrics.interactiveTarget,
+        height: KiyoraMetrics.interactiveTarget,
+        child: PopupMenuButton<int>(
           tooltip: 'Дополнительные действия',
           icon: const Icon(Icons.more_horiz_rounded),
-          onSelected: (i) => overflow[i].onPressed?.call(),
+          onSelected: (i) => menuActions[i].onPressed?.call(),
           itemBuilder: (_) => [
-            for (var i = 0; i < overflow.length; i++)
-              PopupMenuItem(
+            for (var i = 0; i < menuActions.length; i++)
+              PopupMenuItem<int>(
                 value: i,
-                enabled: overflow[i].onPressed != null,
+                enabled: menuActions[i].onPressed != null,
                 child: Row(
                   spacing: KiyoraMetrics.space12,
                   children: [
-                    if (overflow[i].icon != null)
-                      Icon(overflow[i].icon, size: KiyoraMetrics.iconNormal),
-                    Expanded(child: Text(overflow[i].label)),
+                    if (menuActions[i].icon != null)
+                      Icon(menuActions[i].icon, size: KiyoraMetrics.iconNormal),
+                    Expanded(child: Text(menuActions[i].label)),
                   ],
                 ),
               ),
           ],
         ),
-    ],
+      );
+      final primaryWidth = ActionGroup(
+        children: const [],
+        minActionWidth: actionMinWidth,
+      )._minimumWidth(context, visible.first);
+      if (constraints.hasBoundedWidth &&
+          constraints.maxWidth <
+              primaryWidth +
+                  KiyoraMetrics.space8 +
+                  KiyoraMetrics.interactiveTarget) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          spacing: KiyoraMetrics.space8,
+          children: [
+            actions,
+            Align(alignment: AlignmentDirectional.centerEnd, child: menu),
+          ],
+        );
+      }
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: KiyoraMetrics.space8,
+        children: [
+          Expanded(child: actions),
+          menu,
+        ],
+      );
+    },
   );
 }
 
@@ -228,6 +425,7 @@ class SettingsGroup extends StatelessWidget {
           borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
           clipBehavior: Clip.antiAlias,
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
               for (var i = 0; i < children.length; i++) ...[
@@ -489,26 +687,46 @@ class InfoRow extends StatelessWidget {
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, c) {
       final theme = Theme.of(context);
-      final small = Text(label, style: theme.textTheme.bodySmall);
-      final content = SelectableText(value, style: theme.textTheme.bodyMedium);
+      final small = Text(
+        label,
+        style: theme.textTheme.bodySmall,
+        textAlign: TextAlign.start,
+      );
+      final content = SelectableText(
+        value,
+        style: theme.textTheme.bodyMedium,
+        textAlign: TextAlign.start,
+      );
+      final scaler = MediaQuery.textScalerOf(context);
+      final labelSize = theme.textTheme.bodySmall?.fontSize ?? 12;
+      final valueSize = theme.textTheme.bodyMedium?.fontSize ?? 14;
+      // Preserve the same columns on phones and desktop panels. Reflow only
+      // when the actual scaled text would have too little room to wrap.
+      final available = c.maxWidth - 3 * KiyoraMetrics.space12;
+      final stack =
+          !c.hasBoundedWidth ||
+          available * .44 < 85 * scaler.scale(labelSize) / labelSize ||
+          available * .56 < 110 * scaler.scale(valueSize) / valueSize;
       return Padding(
         padding: const EdgeInsets.symmetric(
           vertical: KiyoraMetrics.space8,
           horizontal: KiyoraMetrics.space12,
         ),
-        child:
-            c.maxWidth < 350 || MediaQuery.textScalerOf(context).scale(1) > 1.3
+        child: stack
             ? Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: c.hasBoundedWidth
+                    ? CrossAxisAlignment.stretch
+                    : CrossAxisAlignment.start,
                 spacing: KiyoraMetrics.space4,
                 children: [small, content],
               )
             : Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: KiyoraMetrics.space16,
+                spacing: KiyoraMetrics.space12,
                 children: [
-                  Expanded(child: small),
-                  Expanded(flex: 2, child: content),
+                  Expanded(flex: 44, child: small),
+                  Expanded(flex: 56, child: content),
                 ],
               ),
       );

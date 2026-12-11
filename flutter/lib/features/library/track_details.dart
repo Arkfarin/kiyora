@@ -35,10 +35,7 @@ List<(String, String)> knownTrackFields(content.TrackDetail track) {
     final seconds = metadata.durationMs ~/ BigInt.from(1000);
     final minutes = seconds ~/ BigInt.from(60);
     final remainder = seconds % BigInt.from(60);
-    add(
-      'Продолжительность',
-      '$minutes:${remainder.toString().padLeft(2, '0')}',
-    );
+    add('Длительность', '$minutes:${remainder.toString().padLeft(2, '0')}');
   }
   add('Кодек', metadata.codec);
   if (metadata.bitrate > 0) {
@@ -129,7 +126,7 @@ class TrackDetails extends StatelessWidget {
     final metadata = detail.metadata;
     final fields = knownTrackFields(detail);
     final technical = <String>{
-      'Продолжительность',
+      'Длительность',
       'Кодек',
       'Битрейт',
       'Размер файла',

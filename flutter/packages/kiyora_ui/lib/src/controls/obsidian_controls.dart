@@ -114,6 +114,10 @@ class ObsidianButton extends StatelessWidget {
     this.loading = false,
     this.variant = ObsidianButtonVariant.secondary,
     this.focusNode,
+    this.compactLabel,
+    this.semanticsLabel,
+    this.compact = false,
+    this.iconOnly = false,
   });
   final String label;
   final VoidCallback? onPressed;
@@ -121,6 +125,12 @@ class ObsidianButton extends StatelessWidget {
   final bool loading;
   final ObsidianButtonVariant variant;
   final FocusNode? focusNode;
+
+  /// A shorter visible label that an adaptive action bar can choose.
+  final String? compactLabel;
+  final String? semanticsLabel;
+  final bool compact;
+  final bool iconOnly;
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -138,44 +148,74 @@ class ObsidianButton extends StatelessWidget {
       _ => Colors.transparent,
     };
     // Keep primary button contrast when hovered; use the same base foreground.
-    final child = Row(
-      mainAxisSize: MainAxisSize.min,
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        if (loading) ...[
-          SizedBox.square(
+    final text = Text(
+      label,
+      textAlign: TextAlign.center,
+      softWrap: false,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: theme.textTheme.titleMedium?.copyWith(
+        color: enabled || loading ? foreground : c.muted,
+      ),
+    );
+    final leading = loading
+        ? SizedBox.square(
             dimension: KiyoraMetrics.iconNormal,
             child: CircularProgressIndicator(strokeWidth: 2, color: foreground),
-          ),
-          const SizedBox(width: KiyoraMetrics.space8),
-        ] else if (icon != null) ...[
-          Icon(
+          )
+        : Icon(
             icon,
             size: KiyoraMetrics.iconNormal,
             color: enabled ? foreground : c.muted,
-          ),
-          const SizedBox(width: KiyoraMetrics.space8),
-        ],
-        Flexible(
-          child: Text(
-            label,
-            textAlign: TextAlign.center,
-            style: theme.textTheme.titleMedium?.copyWith(
-              color: enabled || loading ? foreground : c.muted,
-            ),
-          ),
+          );
+    final hasLeading = loading || icon != null;
+    final content = iconOnly && hasLeading
+        ? leading
+        : Row(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              if (hasLeading) ...[
+                leading,
+                const SizedBox(width: KiyoraMetrics.space8),
+              ],
+              Flexible(child: text),
+            ],
+          );
+
+    // An icon-only action shares the text action's height at enlarged text
+    // scales. Measuring a TextPainter does not query a child's intrinsics.
+    var minimumHeight = KiyoraMetrics.interactiveTarget;
+    if (iconOnly && hasLeading) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: theme.textTheme.titleMedium),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        maxLines: 1,
+      )..layout();
+      final lineHeight = painter.height + KiyoraMetrics.space24;
+      if (lineHeight > minimumHeight) minimumHeight = lineHeight;
+      painter.dispose();
+    }
+    return ConstrainedBox(
+      constraints: BoxConstraints(minHeight: minimumHeight),
+      child: ObsidianPressable(
+        onPressed: enabled ? onPressed : null,
+        focusNode: focusNode,
+        label: loading
+            ? '${semanticsLabel ?? label}, загрузка'
+            : semanticsLabel ?? label,
+        background: enabled || loading ? background : c.raised,
+        padding: EdgeInsets.symmetric(
+          horizontal: compact || iconOnly
+              ? KiyoraMetrics.space8
+              : KiyoraMetrics.space16,
+          vertical: KiyoraMetrics.space12,
         ),
-      ],
-    );
-    return ObsidianPressable(
-      onPressed: enabled ? onPressed : null,
-      focusNode: focusNode,
-      background: enabled || loading ? background : c.raised,
-      padding: const EdgeInsets.symmetric(
-        horizontal: KiyoraMetrics.space16,
-        vertical: KiyoraMetrics.space12,
+        child: ExcludeSemantics(
+          child: Center(widthFactor: 1, heightFactor: 1, child: content),
+        ),
       ),
-      child: Center(widthFactor: 1, heightFactor: 1, child: child),
     );
   }
 }

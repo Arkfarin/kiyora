@@ -1239,6 +1239,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
         TransportControls(backend: b, large: true),
         const SizedBox(height: 18),
         AdaptiveActionBar(
+          keepSecondaryInlineWhenCompact: true,
           primary: ObsidianButton(
             label: 'Очередь',
             icon: Icons.queue_music_rounded,
@@ -1248,6 +1249,7 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
             ObsidianButton(
               key: const ValueKey('player-lyrics-toggle'),
               label: _showLyrics ? 'Обложка' : 'Текст песни',
+              compactLabel: _showLyrics ? 'Обложка' : 'Текст',
               icon: _showLyrics ? Icons.image_outlined : Icons.lyrics_outlined,
               onPressed: _toggleLyrics,
             ),
