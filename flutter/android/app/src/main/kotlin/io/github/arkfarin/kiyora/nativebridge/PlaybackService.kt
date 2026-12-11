@@ -148,6 +148,90 @@ internal class TransportPromotionDeadline {
         startedAt != null && foreground && !allowed
 }
 
+/** Android extrapolates a playing MediaSession position from its elapsed-realtime
+ * timestamp. Rust's frequent heartbeats should not each trigger a Binder update. */
+internal class MediaSessionPositionGate {
+    private var trackId: String? = null
+    private var kind: String? = null
+    private var positionMs = 0L
+    private var publishedAtMs = 0L
+
+    fun invalidate() { kind = null }
+
+    fun record(track: String?, state: String, position: Long, now: Long) {
+        trackId = track
+        kind = state
+        positionMs = position
+        publishedAtMs = now
+    }
+
+    fun shouldPublish(track: String?, state: String, position: Long, now: Long): Boolean {
+        val elapsed = (now - publishedAtMs).coerceAtLeast(0L)
+        val estimated = positionMs + if (kind == "playing") elapsed else 0L
+        val discontinuity = if (state == "playing" && kind == "playing") {
+            kotlin.math.abs(position - estimated) >= 1_500L
+        } else position != positionMs
+        // A paused/buffering position does not advance on Android's clock;
+        // publishing an identical position every ten seconds only wakes IPC.
+        if (kind == state && trackId == track && !discontinuity &&
+            (state != "playing" || elapsed < 10_000L)) return false
+        record(track, state, position, now)
+        return true
+    }
+}
+
+/** Cheap accounting of the service's own WakeLock calls. Android's actual
+ * kernel-held time must still be measured with batterystats / Perfetto. */
+internal class PlaybackWakeAccounting {
+    var acquisitions = 0L
+        private set
+    var renewals = 0L
+        private set
+    var releases = 0L
+        private set
+    var unobservedExpirations = 0L
+        private set
+    var totalHeldMs = 0L
+        private set
+    var longestHeldMs = 0L
+        private set
+    private var beganAt: Long? = null
+    private val reasons = linkedMapOf<String, Long>()
+
+    fun acquired(now: Long, reason: String) {
+        if (beganAt == null) {
+            beganAt = now
+            acquisitions++
+        } else {
+            renewals++
+        }
+        reasons[reason] = (reasons[reason] ?: 0L) + 1L
+    }
+
+    fun released(now: Long, reason: String) {
+        val start = beganAt ?: return
+        val elapsed = (now - start).coerceAtLeast(0L)
+        totalHeldMs += elapsed
+        longestHeldMs = maxOf(longestHeldMs, elapsed)
+        releases++
+        beganAt = null
+        reasons[reason] = (reasons[reason] ?: 0L) + 1L
+    }
+
+    fun noLongerHeld(reason: String) {
+        if (beganAt == null) return
+        // A timed Android WakeLock may have expired while the service was not
+        // scheduled. Its exact end time is unknown; don't fabricate duration.
+        beganAt = null
+        unobservedExpirations++
+        reasons[reason] = (reasons[reason] ?: 0L) + 1L
+    }
+
+    fun summary(): String = "acquire=$acquisitions renew=$renewals release=$releases " +
+        "unobservedExpirations=$unobservedExpirations " +
+        "observedHeldMs=$totalHeldMs observedLongestMs=$longestHeldMs reasons=$reasons"
+}
+
 /** OS integration for the Rust PCM engine. No WebView audio and no second decoder. */
 class PlaybackService : Service() {
     companion object {
@@ -178,10 +262,14 @@ class PlaybackService : Service() {
     private var receiverRegistered = false
     private var lastPublishedState: String? = null
     private var wakeRenewedAt = 0L
+    private val wakeAccounting = PlaybackWakeAccounting()
     private val transportPromotion = TransportPromotionDeadline()
+    private val mediaPositionGate = MediaSessionPositionGate()
     private val pendingIntents = mutableListOf<PendingIntent>()
+    private var watchdogScheduled = false
     private val watchdog = object : Runnable {
         override fun run() {
+            watchdogScheduled = false
             val now = SystemClock.elapsedRealtime()
             val player = active
             if (player != null && NativePlayback.owns(player, this@PlaybackService) &&
@@ -200,10 +288,23 @@ class PlaybackService : Service() {
             // its queue, position or ability to resume.
             if (player != null && focus.allowed && now - player.lastUpdateMs > 30_000) {
                 NativePlayback.control(player, "stop")
+                releasePlaybackWake("stale_playback_registration")
                 stopPlayback()
                 return
             }
-            main.postDelayed(this, 10_000)
+            scheduleWatchdog()
+        }
+    }
+
+    private fun scheduleWatchdog() {
+        val shouldRun = active != null && (focus.allowed ||
+            transportPromotion.awaitingAuthorization(foreground, focus.allowed))
+        if (shouldRun && !watchdogScheduled) {
+            watchdogScheduled = true
+            main.postDelayed(watchdog, 10_000L)
+        } else if (!shouldRun && watchdogScheduled) {
+            main.removeCallbacks(watchdog)
+            watchdogScheduled = false
         }
     }
     private val noisy = object : BroadcastReceiver() {
@@ -227,7 +328,6 @@ class PlaybackService : Service() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED)
         else registerReceiver(noisy, filter)
         receiverRegistered = true
-        main.postDelayed(watchdog, 10_000)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -268,7 +368,7 @@ class PlaybackService : Service() {
     internal fun attach(registration: NativePlayback.Registration) {
         if (active != null && active !== registration) {
             releaseFocus()
-            if (wake.isHeld) wake.release()
+            releasePlaybackWake("registration_switch")
             lastPublishedState = null
             artwork = null
             artworkTrack = null
@@ -280,6 +380,7 @@ class PlaybackService : Service() {
         if (active !== registration) {
             transportPromotion.clear()
             focus = focusStates.getOrPut(registration) { PlaybackFocusState() }
+            mediaPositionGate.invalidate()
         }
         active = registration
         if (session == null) {
@@ -310,7 +411,10 @@ class PlaybackService : Service() {
                         pausePlayback()
                     }
                     override fun onSeekTo(pos: Long) {
-                        if (pos >= 0 && NativePlayback.owns(registration, this@PlaybackService)) NativePlayback.control(registration, "seek", pos)
+                        if (pos >= 0 && NativePlayback.owns(registration, this@PlaybackService)) {
+                            mediaPositionGate.invalidate()
+                            NativePlayback.control(registration, "seek", pos)
+                        }
                     }
                 }, main)
                 setPlaybackToLocal(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
@@ -321,6 +425,7 @@ class PlaybackService : Service() {
         if (trackId != artworkTrack) { artwork = null; artworkTrack = trackId }
         publishMetadata()
         updatePlayback(publishNotification = false)
+        scheduleWatchdog()
     }
 
     private fun publishMetadata() {
@@ -397,6 +502,7 @@ class PlaybackService : Service() {
     internal fun promoteForTransport() {
         promote()
         if (!focus.allowed) transportPromotion.arm(SystemClock.elapsedRealtime())
+        scheduleWatchdog()
     }
 
     private fun promoteAndControl(registration: NativePlayback.Registration, action: String, automaticResume: Boolean = false) {
@@ -464,6 +570,7 @@ class PlaybackService : Service() {
                                 // an already queued resume. Start its deadline
                                 // only once the OS returns focus again.
                                 transportPromotion.arm(SystemClock.elapsedRealtime())
+                                scheduleWatchdog()
                             }
                         }
                         AudioManager.AUDIOFOCUS_LOSS,
@@ -491,6 +598,7 @@ class PlaybackService : Service() {
             renewWakeLock()
             session?.isActive = true
         }
+        scheduleWatchdog()
         return focus.allowed
     }
 
@@ -505,9 +613,15 @@ class PlaybackService : Service() {
             "failed" -> PlaybackState.STATE_ERROR
             else -> PlaybackState.STATE_STOPPED
         }
-        session?.setPlaybackState(PlaybackState.Builder()
-            .setActions(transportActions)
-            .setState(code, state.optLong("position_ms", 0), if (kind == "playing") 1f else 0f, SystemClock.elapsedRealtime()).build())
+        val position = state.optLong("position_ms", 0)
+        val now = SystemClock.elapsedRealtime()
+        session?.let { currentSession ->
+            if (mediaPositionGate.shouldPublish(active?.metadata?.optString("track_id"), kind, position, now)) {
+                currentSession.setPlaybackState(PlaybackState.Builder()
+                    .setActions(transportActions)
+                    .setState(code, position, if (kind == "playing") 1f else 0f, now).build())
+            }
+        }
         KiyoraWidgetProvider.publish(this, active, artwork.takeIf { artworkTrack == active?.metadata?.optString("track_id") }, kind == "playing")
         // Attaching for a notification command must not repeat pause/stop side
         // effects before that command has even reached the Rust player.
@@ -532,6 +646,7 @@ class PlaybackService : Service() {
             "paused" -> if (stateChanged && !transportPromotion.awaitingAuthorization(foreground, focus.allowed)) pausePlayback()
             "idle", "failed" -> if (stateChanged) stopPlayback()
         }
+        scheduleWatchdog()
     }
 
     internal fun pausePlayback() {
@@ -545,11 +660,13 @@ class PlaybackService : Service() {
             transportPromotion.clear()
             releaseFocus()
         }
-        if (wake.isHeld) wake.release()
+        releasePlaybackWake("pause")
         active?.state?.put("state", "paused")
         session?.setPlaybackState(PlaybackState.Builder()
             .setActions(transportActions)
             .setState(PlaybackState.STATE_PAUSED, active?.state?.optLong("position_ms", 0) ?: 0, 0f, SystemClock.elapsedRealtime()).build())
+        mediaPositionGate.record(active?.metadata?.optString("track_id"), "paused",
+            active?.state?.optLong("position_ms", 0) ?: 0, SystemClock.elapsedRealtime())
         KiyoraWidgetProvider.publish(this, active, artwork.takeIf { artworkTrack == active?.metadata?.optString("track_id") }, false)
         if (foreground) {
             // startForeground posts through ActivityManager asynchronously.
@@ -574,21 +691,24 @@ class PlaybackService : Service() {
         } else if (session != null) {
             notifications.notify(NOTIFICATION, notification())
         }
+        scheduleWatchdog()
     }
 
     internal fun stopPlayback() {
         transportPromotion.clear()
         lastPublishedState = "idle"
+        mediaPositionGate.invalidate()
         KiyoraWidgetProvider.clear(this)
         NativePlayback.retiring(this)
         releaseFocus()
-        if (wake.isHeld) wake.release()
+        releasePlaybackWake("stop")
         session?.isActive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         foreground = false
         notifications.cancel(NOTIFICATION)
         pendingIntents.forEach { it.cancel() }
         pendingIntents.clear()
+        scheduleWatchdog()
         stopSelf()
     }
 
@@ -605,14 +725,26 @@ class PlaybackService : Service() {
         focus.released()
     }
 
+    private fun releasePlaybackWake(reason: String) {
+        if (!wake.isHeld) {
+            wakeAccounting.noLongerHeld("lock_no_longer_held:$reason")
+            return
+        }
+        wake.release()
+        wakeAccounting.released(SystemClock.elapsedRealtime(), reason)
+    }
+
     private fun renewWakeLock() {
         // Rust reports state once per second; the timeout bounds a dead bridge.
         // Refresh before expiration so a locked device cannot suspend the
         // engine between the timeout and the next state update.
         val now = SystemClock.elapsedRealtime()
-        if (!wake.isHeld || now - wakeRenewedAt >= 60_000L) {
+        val alreadyHeld = wake.isHeld
+        if (!alreadyHeld || now - wakeRenewedAt >= 60_000L) {
+            if (!alreadyHeld) wakeAccounting.noLongerHeld("lock_expired_before_renewal")
             wake.acquire(10 * 60 * 1000L)
             wakeRenewedAt = now
+            wakeAccounting.acquired(now, if (alreadyHeld) "playback_renewal" else "active_playback")
         }
     }
 
@@ -665,8 +797,12 @@ class PlaybackService : Service() {
             }
         }
         main.removeCallbacks(watchdog)
+        watchdogScheduled = false
         releaseFocus()
-        if (wake.isHeld) wake.release()
+        releasePlaybackWake("service_destroyed")
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            android.util.Log.d("KiyoraWakeLock", wakeAccounting.summary())
+        }
         if (receiverRegistered) unregisterReceiver(noisy)
         session?.release()
         session = null
