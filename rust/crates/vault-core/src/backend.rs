@@ -1939,7 +1939,14 @@ impl Backend {
                             result
                         };
                         if let Err(error) = result {
+                            // Keep the first activation attempt for offline
+                            // local profiles, but do not repeatedly retry a
+                            // network-dependent failure while TDLib itself
+                            // reports no connection. Its readiness watch
+                            // wakes this loop immediately when connectivity
+                            // returns.
                             retry = auth == AuthStatus::Ready
+                                && update.connected
                                 && (error.retryable
                                     || matches!(
                                         error.code,

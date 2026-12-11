@@ -1548,7 +1548,12 @@ async fn run<T: Telegram + Clone + 'static>(
         &connection_gate,
     )
     .await;
-    schedule_retry(status.borrow().mode, &mut retry, &mut backoff);
+    schedule_retry(
+        status.borrow().mode,
+        connection_gate().is_some(),
+        &mut retry,
+        &mut backoff,
+    );
     let mut maintenance = match crate::maintenance::load(&engine).await {
         Ok(config) => config,
         Err(error) => {
@@ -1560,8 +1565,14 @@ async fn run<T: Telegram + Clone + 'static>(
         }
     };
     let mut last_activity = tokio::time::Instant::now();
-    let mut next_maintenance =
-        last_activity + Duration::from_secs(maintenance.check_interval_seconds);
+    // Initial reconciliation can uncover work while no UI requests are active.
+    // Once assessed, a clean vault has no periodic maintenance wakeups.
+    let mut next_maintenance = if !initial_sync_pending && engine.mode() == RuntimeMode::OnlineReady
+    {
+        maintenance_after_activity(&maintenance, last_activity)
+    } else {
+        None
+    };
     loop {
         let deadline =
             retry.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400));
@@ -1581,11 +1592,15 @@ async fn run<T: Telegram + Clone + 'static>(
                     report_background_error(result, engine.mode(), &context, &events);
                 }
                 refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+                next_maintenance = maintenance_after_activity(&maintenance, last_activity);
+                schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
             },
             job=jobs.recv()=> {
                 let Some(job)=job else {break};
-                last_activity = tokio::time::Instant::now();
+                let maintenance_relevant = maintenance_relevant_request(&job.request);
+                if maintenance_relevant {
+                    last_activity = tokio::time::Instant::now();
+                }
                 if matches!(&job.request, VaultRequest::Sync | VaultRequest::Initialize) {
                     let mut syncing = status.borrow().clone();
                     syncing.mode = RuntimeMode::Syncing;
@@ -1621,10 +1636,12 @@ async fn run<T: Telegram + Clone + 'static>(
                 }
                 if result.is_ok() && let Some(config) = new_maintenance {
                     maintenance = config;
-                    next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
                 }
                 refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+                if maintenance_relevant {
+                    next_maintenance = maintenance_after_activity(&maintenance, last_activity);
+                }
+                schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
                 let _=job.reply.send(result);
             },
             _=download_wake.notified(),if !initial_sync_pending && connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady => {
@@ -1646,7 +1663,8 @@ async fn run<T: Telegram + Clone + 'static>(
                     // A second eligible job may fit; yield to playback on the next select.
                     download_wake.notify_one();
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+                    next_maintenance = maintenance_after_activity(&maintenance, last_activity);
+                    schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
                 }
             },
             update=updates.recv(),if listening=> {
@@ -1662,27 +1680,58 @@ async fn run<T: Telegram + Clone + 'static>(
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
                     background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+                    next_maintenance = maintenance_after_activity(&maintenance, last_activity);
+                    schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
                 }
             },
             _=tokio::time::sleep_until(deadline),if retry.is_some()=>{
                 retry = None;
                 background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
                 refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+                next_maintenance = maintenance_after_activity(&maintenance, last_activity);
+                schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
             },
-            _=tokio::time::sleep_until(next_maintenance),if maintenance.enabled=>{
-                if !initial_sync_pending && connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady && last_activity.elapsed() >= Duration::from_secs(maintenance.idle_seconds) {
-                    let result = match crate::maintenance::due(&mut engine, &maintenance).await {
-                        Ok(true) => handle(&mut engine, VaultRequest::Snapshot, &cancel, &context, &events, cache.as_ref(), &downloads, &import_storage, None).await.map(|_| ()),
-                        Ok(false) => Ok(()),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result { events.emit(&context, EventData::Warning(error)); }
-                    refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                    schedule_retry(status.borrow().mode,&mut retry,&mut backoff);
+            _=tokio::time::sleep_until(next_maintenance.unwrap_or_else(||tokio::time::Instant::now()+Duration::from_secs(86400))),if next_maintenance.is_some()=>{
+                next_maintenance = None;
+                if initial_sync_pending || connection_gate().is_some() || engine.mode() != RuntimeMode::OnlineReady {
+                    continue;
                 }
-                next_maintenance = tokio::time::Instant::now() + Duration::from_secs(maintenance.check_interval_seconds);
+                let idle_at = last_activity + Duration::from_secs(maintenance.idle_seconds);
+                if idle_at > tokio::time::Instant::now() {
+                    next_maintenance = Some(idle_at);
+                    continue;
+                }
+                let assessment = crate::maintenance::assess(&mut engine, &maintenance).await;
+                match assessment {
+                    Ok(assessment) if assessment.due => {
+                        let result = handle(&mut engine, VaultRequest::Snapshot, &cancel, &context, &events, cache.as_ref(), &downloads, &import_storage, None).await;
+                        if let Err(error) = &result { events.emit(&context, EventData::Warning(error.clone())); }
+                        // A snapshot can race another device's event. Re-read
+                        // its verified barrier before arming the next age timer.
+                        next_maintenance = if result.is_ok() {
+                            match crate::maintenance::assess(&mut engine, &maintenance).await {
+                                Ok(next) if next.due => Some(tokio::time::Instant::now()+Duration::from_secs(maintenance.check_interval_seconds)),
+                                Ok(next) => next.next_check.map(|delay|tokio::time::Instant::now()+delay),
+                                Err(error) => {events.emit(&context,EventData::Warning(error));Some(tokio::time::Instant::now()+Duration::from_secs(maintenance.check_interval_seconds))},
+                            }
+                        } else {
+                            Some(tokio::time::Instant::now()+Duration::from_secs(maintenance.check_interval_seconds))
+                        };
+                    }
+                    Ok(assessment) => {
+                        next_maintenance = assessment.next_check.map(|delay|tokio::time::Instant::now()+delay);
+                    }
+                    Err(error) => {
+                        events.emit(&context, EventData::Warning(error));
+                        // Only a failed assessment needs a timed re-check.
+                        next_maintenance = Some(tokio::time::Instant::now()+Duration::from_secs(maintenance.check_interval_seconds));
+                    }
+                }
+                refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
+                schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
+                if engine.mode() != RuntimeMode::OnlineReady || connection_gate().is_some() {
+                    next_maintenance = None;
+                }
             }
         }
     }
@@ -1710,12 +1759,46 @@ async fn run<T: Telegram + Clone + 'static>(
     events.emit(&context, EventData::Runtime(final_status));
     closed.send_replace(true);
 }
+fn maintenance_after_activity(
+    config: &MaintenanceConfig,
+    last_activity: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    config
+        .enabled
+        .then_some(last_activity + Duration::from_secs(config.idle_seconds))
+}
+
+/// Read-only status/inspection calls can be frequent (for example download
+/// progress polling). They do not change snapshot eligibility or idle time.
+fn maintenance_relevant_request(request: &VaultRequest) -> bool {
+    !matches!(
+        request,
+        VaultRequest::GetMaintenanceConfig
+            | VaultRequest::ListImportPreviews
+            | VaultRequest::PreviewImport { .. }
+            | VaultRequest::PreviewIncomingAudio { .. }
+            | VaultRequest::Diagnose
+            | VaultRequest::CheckSources { .. }
+            | VaultRequest::InspectOrphanMedia
+            | VaultRequest::InspectGc { .. }
+            | VaultRequest::GetDownloadStatus { .. }
+            | VaultRequest::GetCacheStats
+            | VaultRequest::GetShareStatus { .. }
+    )
+}
+
 fn schedule_retry(
     mode: RuntimeMode,
+    native_connection_blocked: bool,
     retry: &mut Option<tokio::time::Instant>,
     backoff: &mut Duration,
 ) {
-    if matches!(mode, RuntimeMode::Reconnecting | RuntimeMode::Syncing) {
+    // A TDLib connection gate emits its own readiness updates. Repeatedly
+    // attempting sync while the gate is blocked cannot make progress. Generic
+    // transports retain timed recovery for missed Connected updates.
+    if !native_connection_blocked
+        && matches!(mode, RuntimeMode::Reconnecting | RuntimeMode::Syncing)
+    {
         if retry.is_none() {
             // A capped, bounded positive jitter keeps reconnecting sessions
             // from hitting Telegram on the same fixed exponential cadence.
@@ -1745,7 +1828,7 @@ mod reconnect_retry_policy_tests {
         let mut retry = None;
         let mut backoff = Duration::from_secs(2);
         let before = tokio::time::Instant::now();
-        schedule_retry(RuntimeMode::Reconnecting, &mut retry, &mut backoff);
+        schedule_retry(RuntimeMode::Reconnecting, false, &mut retry, &mut backoff);
         let Some(first) = retry else {
             panic!("a reconnecting session must schedule a retry");
         };
@@ -1753,13 +1836,65 @@ mod reconnect_retry_policy_tests {
         assert!(first <= tokio::time::Instant::now() + Duration::from_millis(2400));
         assert_eq!(backoff, Duration::from_secs(4));
 
-        schedule_retry(RuntimeMode::Reconnecting, &mut retry, &mut backoff);
+        schedule_retry(RuntimeMode::Reconnecting, false, &mut retry, &mut backoff);
         assert_eq!(retry, Some(first), "a pending retry is never multiplied");
         assert_eq!(backoff, Duration::from_secs(4));
 
-        schedule_retry(RuntimeMode::OnlineReady, &mut retry, &mut backoff);
+        schedule_retry(RuntimeMode::OnlineReady, false, &mut retry, &mut backoff);
         assert_eq!(retry, None);
         assert_eq!(backoff, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn native_connection_gate_prevents_network_retry_until_readiness_update() {
+        let mut retry = None;
+        let mut backoff = Duration::from_secs(2);
+        schedule_retry(RuntimeMode::Reconnecting, true, &mut retry, &mut backoff);
+        assert!(retry.is_none());
+        assert_eq!(backoff, Duration::from_secs(2));
+
+        schedule_retry(RuntimeMode::Reconnecting, false, &mut retry, &mut backoff);
+        assert!(retry.is_some());
+        assert_eq!(backoff, Duration::from_secs(4));
+
+        schedule_retry(RuntimeMode::Reconnecting, true, &mut retry, &mut backoff);
+        assert!(retry.is_none(), "blocked gate cancels an earlier retry");
+        assert_eq!(backoff, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn inactive_maintenance_has_no_timer_and_activity_respects_idle_gate() {
+        let start = tokio::time::Instant::now();
+        let enabled = MaintenanceConfig::default();
+        assert_eq!(
+            maintenance_after_activity(&enabled, start),
+            Some(start + Duration::from_secs(15))
+        );
+        assert_eq!(
+            maintenance_after_activity(
+                &MaintenanceConfig {
+                    enabled: false,
+                    ..enabled
+                },
+                start
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn read_only_polling_does_not_reset_maintenance_idle_timer() {
+        assert!(!maintenance_relevant_request(&VaultRequest::GetCacheStats));
+        assert!(!maintenance_relevant_request(
+            &VaultRequest::GetMaintenanceConfig
+        ));
+        assert!(!maintenance_relevant_request(&VaultRequest::Diagnose));
+        assert!(maintenance_relevant_request(&VaultRequest::Sync));
+        assert!(maintenance_relevant_request(
+            &VaultRequest::SetMaintenanceConfig {
+                config: MaintenanceConfig::default(),
+            }
+        ));
     }
 }
 fn relevant(update: &Update, chat: vault_domain::ChatId) -> bool {

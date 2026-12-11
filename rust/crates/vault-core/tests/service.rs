@@ -530,6 +530,10 @@ async fn automatic_snapshot_is_verified_and_keeps_all_history() {
         )
         .await
         .unwrap();
+    // Event-driven maintenance may execute immediately once the threshold is
+    // lowered, even before SetMaintenanceConfig returns. Anchor the baseline
+    // before enabling the one-event threshold to avoid racing the worker.
+    let before = server.messages().unwrap();
     let config = MaintenanceConfig {
         max_events: 1,
         idle_seconds: 0,
@@ -548,7 +552,6 @@ async fn automatic_snapshot_is_verified_and_keeps_all_history() {
     assert!(
         matches!(service.request(VaultRequest::GetMaintenanceConfig, &cancel).await.unwrap(), VaultResponse::MaintenanceConfig(actual) if actual == config)
     );
-    let before = server.messages().unwrap();
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(2)).await;
     tokio::time::resume();
