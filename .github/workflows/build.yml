@@ -47,6 +47,15 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Install host packages
         run: |
+          # Runner images sometimes ship a Microsoft APT feed that returns 403.
+          # Nothing in this build needs that third-party feed; keep failures
+          # in the Ubuntu repositories fatal instead of masking apt errors.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            [[ -f "$source" ]] || continue
+            if grep -qE 'https?://packages\.microsoft\.com/' "$source"; then
+              sudo mv "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config build-essential gperf perl curl libgtk-3-dev libasound2-dev libdbus-1-dev libssl-dev libsecret-1-dev dbus-x11 gnome-keyring xvfb xauth x11-utils openbox wmctrl
       - name: Install pinned Flutter
