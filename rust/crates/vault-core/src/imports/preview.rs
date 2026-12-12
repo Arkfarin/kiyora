@@ -137,24 +137,38 @@ pub(crate) async fn commit<T: Telegram + Clone + 'static>(
     engine: &mut SyncEngine<T>,
     storage: &Storage,
     id: Uuid,
+    op_id: Uuid,
     track_id: Uuid,
     source_id: Uuid,
     edit: Option<MediaEdit>,
     write_tags: bool,
     allow_duplicate: bool,
+    replacement_order: Option<vault_domain::MessageId>,
     cancel: &CancellationToken,
     context: &Context,
     events: &EventBus,
 ) -> Result<VaultResponse, ApiError> {
-    if id.is_nil() || track_id.is_nil() || source_id.is_nil() {
+    if id.is_nil() || op_id.is_nil() || track_id.is_nil() || source_id.is_nil() {
+        return Err(ApiError::new(ErrorCode::InvalidInput));
+    }
+    if replacement_order.is_some() == (op_id == id) {
         return Err(ApiError::new(ErrorCode::InvalidInput));
     }
     engine.require_online(cancel).await?;
-    let fingerprint = vault_snapshot::digest(
-        &serde_json::to_vec(&(track_id, source_id, &edit, write_tags))
-            .map_err(|_| ApiError::new(ErrorCode::InvalidInput))?,
-    );
-    let intent_key = format!("prepared-import.v1:{id}");
+    // Preserve the original fingerprint for imports whose journal was written
+    // by an earlier release. Replacement uses a separate operation ID/key.
+    let intent = if replacement_order.is_some() {
+        serde_json::to_vec(&(track_id, source_id, &edit, write_tags, replacement_order))
+    } else {
+        serde_json::to_vec(&(track_id, source_id, &edit, write_tags))
+    }
+    .map_err(|_| ApiError::new(ErrorCode::InvalidInput))?;
+    let fingerprint = vault_snapshot::digest(&intent);
+    let intent_key = if replacement_order.is_some() {
+        format!("prepared-import-replace.v1:{op_id}")
+    } else {
+        format!("prepared-import.v1:{op_id}")
+    };
     if let Some(saved) = engine.local_setting(intent_key.clone()).await? {
         if saved != fingerprint {
             return Err(ApiError::new(ErrorCode::Conflict));
@@ -163,8 +177,8 @@ pub(crate) async fn commit<T: Telegram + Clone + 'static>(
         engine.set_local_setting(intent_key, fingerprint).await?;
     }
     // Check request identity even when an existing journal has already uploaded.
-    if pending(engine, id).await? {
-        return resume(engine, storage, id, cancel, context, events).await;
+    if pending(engine, op_id).await? {
+        return resume(engine, storage, op_id, cancel, context, events).await;
     }
     let dir = preview_dir(storage, id)?;
     let load_dir = dir.clone();
@@ -187,7 +201,7 @@ pub(crate) async fn commit<T: Telegram + Clone + 'static>(
     }
     let raw_cover = edit.artwork.clone();
     let lyrics = edit.lyrics.clone();
-    let patch = crate::metadata::prepare_patch(engine, id, edit, cancel).await?;
+    let patch = crate::metadata::prepare_patch(engine, op_id, edit, cancel).await?;
     patch.apply_to(&mut metadata);
     if !vault_domain::valid_metadata(&metadata) {
         return Err(ApiError::new(ErrorCode::InvalidInput));
@@ -230,10 +244,10 @@ pub(crate) async fn commit<T: Telegram + Clone + 'static>(
         None,
         track_id,
         source_id,
-        id,
+        op_id,
         allow_duplicate,
         Some(metadata),
-        None,
+        replacement_order,
         cancel,
         context,
         events,
@@ -247,22 +261,84 @@ pub(crate) async fn commit<T: Telegram + Clone + 'static>(
 }
 
 pub(crate) async fn list(storage: &Storage) -> Result<Vec<ImportPreview>, ApiError> {
+    list_page(storage, 0, 50).await
+}
+
+/// Stable, bounded pages allow recovery of thousands of previews without
+/// loading every metadata/cover blob into one response. Sorting directory
+/// names makes offset-based pages reproducible across process restarts.
+pub(crate) async fn list_page(
+    storage: &Storage,
+    offset: u32,
+    limit: u32,
+) -> Result<Vec<ImportPreview>, ApiError> {
+    if limit == 0 || limit > 50 || offset > 100_000 {
+        return Err(ApiError::new(ErrorCode::InvalidInput));
+    }
     let root = storage.root();
     blocking(move || {
-        let mut previews = Vec::new();
+        let mut directories = Vec::new();
         for item in std::fs::read_dir(root)? {
             let item = item?;
             if item.file_name().to_string_lossy().starts_with("preview-")
                 && item.file_type()?.is_dir()
                 && !item.file_type()?.is_symlink()
             {
-                previews.push(load(&item.path())?);
-                if previews.len() >= 50 {
-                    break;
-                }
+                directories.push(item.path());
             }
         }
-        Ok(previews)
+        directories.sort_unstable();
+        directories
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit as usize)
+            .map(|directory| load(&directory))
+            .collect()
     })
     .await
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staged_previews_are_paginated_in_stable_order_past_fifty() {
+        let storage = Storage::open(None, Uuid::new_v4()).unwrap();
+        let ids = (1..=123).map(Uuid::from_u128).collect::<Vec<_>>();
+        for id in &ids {
+            let folder = storage.root().join(format!("preview-{id}"));
+            std::fs::create_dir(&folder).unwrap();
+            let preview = ImportPreview {
+                preview_id: *id,
+                filename: format!("{id}.flac"),
+                metadata: Metadata::default(),
+                sha256: String::new(),
+                size_bytes: 0,
+                artwork: None,
+                lyrics: None,
+                warnings: Vec::new(),
+            };
+            std::fs::write(
+                folder.join("preview.json"),
+                serde_json::to_vec(&preview).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let first = list_page(&storage, 0, 50).await.unwrap();
+        let second = list_page(&storage, 50, 50).await.unwrap();
+        let third = list_page(&storage, 100, 50).await.unwrap();
+        assert_eq!((first.len(), second.len(), third.len()), (50, 50, 23));
+        let returned = first
+            .into_iter()
+            .chain(second)
+            .chain(third)
+            .map(|item| item.preview_id)
+            .collect::<Vec<_>>();
+        assert_eq!(returned, ids);
+        assert!(list_page(&storage, 0, 0).await.is_err());
+        assert!(list_page(&storage, 0, 51).await.is_err());
+    }
 }

@@ -1851,6 +1851,7 @@ fn maintenance_relevant_request(request: &VaultRequest) -> bool {
         request,
         VaultRequest::GetMaintenanceConfig
             | VaultRequest::ListImportPreviews
+            | VaultRequest::ListImportPreviewsPage { .. }
             | VaultRequest::PreviewImport { .. }
             | VaultRequest::PreviewIncomingAudio { .. }
             | VaultRequest::Diagnose
@@ -2329,9 +2330,11 @@ async fn handle<T: Telegram + Clone + 'static>(
         &request,
         VaultRequest::ResumeImport { .. }
             | VaultRequest::ListImportPreviews
+            | VaultRequest::ListImportPreviewsPage { .. }
             | VaultRequest::PreviewImport { .. }
             | VaultRequest::DiscardImportPreview { .. }
             | VaultRequest::ImportPrepared { .. }
+            | VaultRequest::ImportPreparedReplace { .. }
             | VaultRequest::RewriteTrack { .. }
             | VaultRequest::Import { .. }
             | VaultRequest::ImportIncomingAudio { .. }
@@ -2408,6 +2411,14 @@ async fn handle<T: Telegram + Clone + 'static>(
         VaultRequest::ListImportPreviews => VaultResponse::ImportPreviews(
             crate::imports::preview::list(import_storage.as_ref().map_err(Clone::clone)?).await?,
         ),
+        VaultRequest::ListImportPreviewsPage { offset, limit } => VaultResponse::ImportPreviews(
+            crate::imports::preview::list_page(
+                import_storage.as_ref().map_err(Clone::clone)?,
+                offset,
+                limit,
+            )
+            .await?,
+        ),
         VaultRequest::PreviewImport { path, preview_id } => {
             if path.len() > 4096 {
                 return Err(ApiError::new(ErrorCode::InvalidInput));
@@ -2445,11 +2456,39 @@ async fn handle<T: Telegram + Clone + 'static>(
                 engine,
                 import_storage.as_ref().map_err(Clone::clone)?,
                 preview_id,
+                preview_id,
                 track_id,
                 source_id,
                 edit.map(|e| *e),
                 write_tags,
                 allow_duplicate,
+                None,
+                cancel,
+                context,
+                events,
+            )
+            .await?
+        }
+        VaultRequest::ImportPreparedReplace {
+            preview_id,
+            op_id,
+            track_id,
+            source_id,
+            expected_order,
+            edit,
+            write_tags,
+        } => {
+            crate::imports::preview::commit(
+                engine,
+                import_storage.as_ref().map_err(Clone::clone)?,
+                preview_id,
+                op_id,
+                track_id,
+                source_id,
+                edit.map(|e| *e),
+                write_tags,
+                true,
+                Some(expected_order),
                 cancel,
                 context,
                 events,

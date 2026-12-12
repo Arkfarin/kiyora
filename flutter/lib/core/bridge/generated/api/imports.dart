@@ -36,6 +36,20 @@ Future<List<Preview>> previews({
   operation: operation,
 );
 
+/// Read one stable page from the local staging journal. Calling it repeatedly
+/// requires no Telegram network round-trip and keeps UI memory bounded.
+Future<List<Preview>> previewsPage({
+  required String sessionId,
+  required int offset,
+  required int limit,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiImportsPreviewsPage(
+  sessionId: sessionId,
+  offset: offset,
+  limit: limit,
+  operation: operation,
+);
+
 Future<void> discard({
   required String sessionId,
   required String previewId,
@@ -64,6 +78,31 @@ Future<ImportResult> commit({
   edit: edit,
   writeTags: writeTags,
   allowDuplicate: allowDuplicate,
+  operation: operation,
+);
+
+/// Replace the media source of an existing track only after explicit review.
+/// A separate operation ID protects the original preview/import intent; the
+/// revision fences concurrent edits, and the journal recovers unknown sends.
+Future<ImportResult> replace({
+  required String sessionId,
+  required String previewId,
+  required String operationId,
+  required String trackId,
+  required String sourceId,
+  required String expectedRevision,
+  MetadataEdit? edit,
+  required bool writeTags,
+  required Operation operation,
+}) => RustLib.instance.api.crateApiImportsReplace(
+  sessionId: sessionId,
+  previewId: previewId,
+  operationId: operationId,
+  trackId: trackId,
+  sourceId: sourceId,
+  expectedRevision: expectedRevision,
+  edit: edit,
+  writeTags: writeTags,
   operation: operation,
 );
 

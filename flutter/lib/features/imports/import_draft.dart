@@ -7,6 +7,17 @@ import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api/imports.dart' as imports;
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
 
+enum DuplicateDecision { updateMetadata, replaceMedia }
+
+// Shared covers are encoded once even when thousands of editable drafts use
+// the same image. Weak keys prevent this cache from keeping old covers alive.
+final Expando<String> _encodedCovers = Expando<String>('import-cover-base64');
+
+String? _coverJson(Uint8List? bytes) {
+  if (bytes == null) return null;
+  return _encodedCovers[bytes] ??= base64Encode(bytes);
+}
+
 /// Only editor state lives here. Staged audio and import receipts belong to Rust.
 class ImportDraft extends ChangeNotifier {
   ImportDraft({
@@ -31,6 +42,7 @@ class ImportDraft extends ChangeNotifier {
   final String path;
   final String filename;
   imports.Preview? preview;
+  String? preparationError;
   Map<String, String> fields = {};
   Uint8List? artwork;
   bool clearArtwork = false;
@@ -44,6 +56,10 @@ class ImportDraft extends ChangeNotifier {
   PreparedRequest? request;
   jobs.ImportReview? review;
   edits.Command? command;
+  DuplicateDecision? duplicateDecision;
+  String? duplicateOperationId;
+  String? duplicateTrackId;
+  String? duplicateExpectedRevision;
   bool get locked => request != null || recoveredWithoutRequest;
   bool get applied => command?.state == edits.CommandState.applied;
 
@@ -83,8 +99,9 @@ class ImportDraft extends ChangeNotifier {
     'sourceId': sourceId,
     'path': path,
     'filename': filename,
-    'fields': fields,
-    'artwork': artwork == null ? null : base64Encode(artwork!),
+    'fields': Map<String, String>.of(fields),
+    'preparationError': preparationError,
+    'artwork': _coverJson(artwork),
     'clearArtwork': clearArtwork,
     'lyricsText': lyricsText,
     'lyricsFormat': lyricsFormat,
@@ -94,6 +111,10 @@ class ImportDraft extends ChangeNotifier {
     'allowDuplicate': allowDuplicate,
     'recoveredWithoutRequest': recoveredWithoutRequest,
     'request': request?.toJson(),
+    'duplicateDecision': duplicateDecision?.name,
+    'duplicateOperationId': duplicateOperationId,
+    'duplicateTrackId': duplicateTrackId,
+    'duplicateExpectedRevision': duplicateExpectedRevision,
   };
 
   factory ImportDraft.fromJson(Map<String, dynamic> json) {
@@ -105,6 +126,7 @@ class ImportDraft extends ChangeNotifier {
       filename: json['filename'] as String,
     );
     draft.fields = Map<String, String>.from(json['fields'] as Map);
+    draft.preparationError = json['preparationError'] as String?;
     draft.artwork = json['artwork'] == null
         ? null
         : base64Decode(json['artwork'] as String);
@@ -120,6 +142,21 @@ class ImportDraft extends ChangeNotifier {
       draft.request = PreparedRequest.fromJson(
         json['request'] as Map<String, dynamic>,
       );
+    }
+    final duplicateDecisionName = json['duplicateDecision'] as String?;
+    if (duplicateDecisionName != null) {
+      draft.duplicateDecision = DuplicateDecision.values.byName(
+        duplicateDecisionName,
+      );
+      draft.duplicateOperationId = json['duplicateOperationId'] as String?;
+      draft.duplicateTrackId = json['duplicateTrackId'] as String?;
+      draft.duplicateExpectedRevision =
+          json['duplicateExpectedRevision'] as String?;
+      if (draft.duplicateOperationId == null ||
+          draft.duplicateTrackId == null ||
+          draft.duplicateExpectedRevision == null) {
+        throw const FormatException('Неполное решение о дубликате');
+      }
     }
     return draft;
   }
@@ -148,7 +185,7 @@ class PreparedRequest {
     'copyright': edit.copyright,
     'publisher': edit.publisher,
     'language': edit.language,
-    'artwork': edit.artwork == null ? null : base64Encode(edit.artwork!),
+    'artwork': _coverJson(edit.artwork),
     'clearArtwork': edit.clearArtwork,
     'clearLyrics': edit.clearLyrics,
     'lyrics': edit.lyrics == null

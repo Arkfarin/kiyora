@@ -1,6 +1,22 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
+String _encodeDraftSnapshot(Map<String, Object?> snapshot) =>
+    jsonEncode(snapshot);
+
+Object? _freezeDraftValue(Object? value) {
+  if (value is Map) {
+    return value.map((key, item) => MapEntry(key, _freezeDraftValue(item)));
+  }
+  if (value is List) {
+    return value.map(_freezeDraftValue).toList(growable: false);
+  }
+  // Scalar values are immutable. Serialized cover data is already a string.
+  return value;
+}
+
 /// A UI recovery file, scoped to both profile and Vault. No audio or backend
 /// job state is copied here. A failed write must prevent the first submission.
 class ImportDraftStore {
@@ -50,10 +66,16 @@ class ImportDraftStore {
   }
 
   Future<void> write(List<Map<String, Object?>> drafts) {
-    // Snapshot synchronously; subsequent edits cannot alter a queued save.
-    final bytes = jsonEncode({'version': 1, 'drafts': drafts});
+    // Drafts are snapshotted by their owner before this call. Encode large
+    // collections in a worker so saving artwork and text cannot pause playback
+    // controls or the Android keyboard on the UI isolate.
+    final snapshot = <String, Object?>{
+      'version': 1,
+      'drafts': _freezeDraftValue(drafts),
+    };
     final key = _key;
     final next = (_pending[key] ?? Future<void>.value()).then((_) async {
+      final bytes = await compute(_encodeDraftSnapshot, snapshot);
       await file.parent.create(recursive: true);
       final temporary = File('${file.path}.tmp');
       await temporary.writeAsString(bytes, flush: true);

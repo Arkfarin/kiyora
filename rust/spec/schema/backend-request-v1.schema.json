@@ -3623,6 +3623,42 @@
             "kind": {
               "type": "string",
               "enum": [
+                "list_import_previews_page"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "limit",
+                "offset"
+              ],
+              "properties": {
+                "limit": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0.0
+                },
+                "offset": {
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0.0
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
                 "preview_import"
               ]
             },
@@ -3710,6 +3746,68 @@
                       "type": "null"
                     }
                   ]
+                },
+                "preview_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "source_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "track_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "write_tags": {
+                  "type": "boolean"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "payload"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "import_prepared_replace"
+              ]
+            },
+            "payload": {
+              "type": "object",
+              "required": [
+                "expected_order",
+                "op_id",
+                "preview_id",
+                "source_id",
+                "track_id",
+                "write_tags"
+              ],
+              "properties": {
+                "edit": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/MediaEdit"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "expected_order": {
+                  "type": "string"
+                },
+                "op_id": {
+                  "type": "string",
+                  "format": "uuid"
                 },
                 "preview_id": {
                   "type": "string",

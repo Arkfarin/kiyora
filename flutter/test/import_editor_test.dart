@@ -32,6 +32,68 @@ class EditorApi extends ImportApi {
   Completer<void>? pending;
   edits.CommandState state = edits.CommandState.applied;
   edits.Command? receipt;
+  final metadataUpdates = <edits.MetadataEdit>[];
+  final replacements = <String>[];
+  bool failReplace = false;
+
+  @override
+  Future<content.TrackDetail?> crateApiContentTrack({
+    required String sessionId,
+    required String trackId,
+  }) async => content.TrackDetail(
+    id: trackId,
+    revision: '100',
+    metadata: staged.values.first.metadata,
+    sources: const [],
+  );
+
+  @override
+  Future<edits.Command> crateApiEditsEditMetadata({
+    required String sessionId,
+    required String operationId,
+    required String trackId,
+    required edits.MetadataEdit edit,
+    required auth.Operation operation,
+  }) async {
+    metadataUpdates.add(edit);
+    return receipt = edits.Command(
+      operationId: operationId,
+      entityId: trackId,
+      state: state,
+    );
+  }
+
+  @override
+  Future<imports.ImportResult> crateApiImportsReplace({
+    required String sessionId,
+    required String previewId,
+    required String operationId,
+    required String trackId,
+    required String sourceId,
+    required String expectedRevision,
+    edits.MetadataEdit? edit,
+    required bool writeTags,
+    required auth.Operation operation,
+  }) async {
+    replacements.add(
+      jsonEncode({
+        'preview': previewId,
+        'operation': operationId,
+        'track': trackId,
+        'source': sourceId,
+        'revision': expectedRevision,
+        'edit': edit?.title,
+        'writeTags': writeTags,
+      }),
+    );
+    if (failReplace) throw StateError('replacement reply lost');
+    receipt = edits.Command(
+      operationId: operationId,
+      entityId: trackId,
+      state: state,
+    );
+    return imports.ImportResult.command(command: receipt!);
+  }
 
   @override
   Future<imports.Preview> crateApiImportsPreview({
@@ -54,15 +116,15 @@ class EditorApi extends ImportApi {
           year: 0,
           genre: '',
           trackNumber: 0,
-      trackTotal: 0,
+          trackTotal: 0,
           discNumber: 0,
           bitrate: 0,
           codec: 'flac',
           composer: '',
           comment: '',
           copyright: '',
-      publisher: '',
-      language: '',
+          publisher: '',
+          language: '',
         ),
         digest: 'digest',
         sizeBytes: BigInt.from(1234),
@@ -78,6 +140,14 @@ class EditorApi extends ImportApi {
     required String sessionId,
     required auth.Operation operation,
   }) async => staged.values.toList();
+
+  @override
+  Future<List<imports.Preview>> crateApiImportsPreviewsPage({
+    required String sessionId,
+    required int offset,
+    required int limit,
+    required auth.Operation operation,
+  }) async => staged.values.skip(offset).take(limit).toList();
   @override
   Future<edits.Command?> crateApiEditsCommandStatus({
     required String sessionId,
@@ -219,6 +289,52 @@ void main() {
     },
   );
 
+  test(
+    'a failed preview keeps a per-track error and does not block other files',
+    () async {
+      await selection.select(['/one.flac', '/two.flac']);
+      native.failPreview = true;
+      await selection.prepare(selection.files.first);
+      final failed = selection.drafts.single;
+      expect(failed.preview, isNull);
+      expect(failed.preparationError, isNotNull);
+      native.failPreview = false;
+      await selection.prepare(selection.files.single);
+      expect(selection.drafts.last.preview, isNotNull);
+      await selection.retryPreview(failed);
+      expect(failed.preparationError, isNull);
+      expect(failed.preview, isNotNull);
+    },
+  );
+
+  test(
+    'restore reads every page beyond fifty previews without losing IDs',
+    () async {
+      final first = await prepare();
+      final preview = first.preview!;
+      for (var i = 0; i < 123; i++) {
+        final id = 'staged-$i';
+        native.staged[id] = imports.Preview(
+          id: id,
+          filename: 'Song $i.flac',
+          metadata: preview.metadata,
+          digest: preview.digest,
+          sizeBytes: preview.sizeBytes,
+          warnings: [],
+        );
+      }
+      await selection.restore();
+      expect(selection.drafts.length, 124);
+      expect(selection.drafts.first.id, first.id);
+      expect(selection.drafts.last.id, 'staged-122');
+      expect(selection.drafts.last.recoveredWithoutRequest, isTrue);
+      expect(selection.drafts.last.locked, isTrue);
+      // No recovered track may be silently re-imported with invented IDs.
+      expect(selection.drafts.last.request, isNull);
+      expect(selection.drafts.first.trackId, first.trackId);
+    },
+  );
+
   test('lost reply and restart retain exact IDs, artwork, parsed lyrics and payload', () async {
     final draft = await prepare();
     selection.update(draft, (d) {
@@ -353,6 +469,79 @@ void main() {
     expect(first.remove('allowDuplicate'), isFalse);
     expect(second, first);
     expect(draft.applied, isTrue);
+  });
+
+  test(
+    'duplicate metadata update uses revisioned local outbox and keeps artwork',
+    () async {
+      final draft = await prepare();
+      native.duplicate = true;
+      selection.update(draft, (d) {
+        d.fields['publisher'] = 'Updated Publisher';
+        d.clearArtwork = true;
+      });
+      await selection.submit(draft);
+      await selection.resolveDuplicate(
+        draft,
+        decision: DuplicateDecision.updateMetadata,
+        trackId: 'existing',
+      );
+      expect(native.metadataUpdates, hasLength(1));
+      final update = native.metadataUpdates.single;
+      expect(update.expectedRevision, '100');
+      expect(update.title, 'Original');
+      expect(update.publisher, 'Updated Publisher');
+      expect(update.clearArtwork, isFalse);
+      expect(update.artwork, isNull);
+      expect(update.clearLyrics, isFalse);
+      expect(draft.duplicateTrackId, 'existing');
+      expect(draft.applied, isTrue);
+      expect(native.replacements, isEmpty);
+    },
+  );
+
+  test('replacement retains exact target and operation after lost reply and restart', () async {
+    final draft = await prepare();
+    native.duplicate = true;
+    await selection.submit(draft);
+    native.failReplace = true;
+    await selection.resolveDuplicate(
+      draft,
+      decision: DuplicateDecision.replaceMedia,
+      trackId: 'existing',
+    );
+    expect(native.replacements, hasLength(1));
+    final first = native.replacements.single;
+    expect(draft.duplicateExpectedRevision, '100');
+    selection.dispose();
+    selection = ImportSelection(backend, store: store);
+    await selection.restore();
+    native.failReplace = false;
+    await selection.submit(selection.drafts.single);
+    expect(native.replacements, [first, first]);
+    expect(selection.drafts.single.applied, isTrue);
+    expect(native.committed, hasLength(1));
+  });
+
+  test('failed durable save does not start duplicate replacement', () async {
+    final draft = await prepare();
+    native.duplicate = true;
+    await selection.submit(draft);
+    store.fail = true;
+    await selection.resolveDuplicate(
+      draft,
+      decision: DuplicateDecision.replaceMedia,
+      trackId: 'existing',
+    );
+    expect(native.replacements, isEmpty);
+    expect(draft.duplicateOperationId, isNull);
+    store.fail = false;
+    await selection.resolveDuplicate(
+      draft,
+      decision: DuplicateDecision.replaceMedia,
+      trackId: 'existing',
+    );
+    expect(native.replacements, hasLength(1));
   });
 
   test(

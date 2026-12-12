@@ -2820,6 +2820,97 @@ async fn preview_original_upload_and_logical_edit_roundtrip_through_snapshot() {
 }
 
 #[tokio::test]
+async fn prepared_duplicate_replaces_existing_media_once_and_preserves_old_source() {
+    let (server, binding) = fixture().await;
+    let service = service(&server, binding, EventBus::default());
+    ready(&service).await;
+    let token = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let original = dir.path().join("original.wav");
+    let updated = dir.path().join("replacement.wav");
+    let first_bytes = wav_fixture();
+    let mut next_bytes = first_bytes.clone();
+    let length = next_bytes.len();
+    next_bytes[length - 2] = 1; // A valid but distinct PCM sample.
+    std::fs::write(&original, &first_bytes).unwrap();
+    std::fs::write(&updated, &next_bytes).unwrap();
+    let track_id = Uuid::new_v4();
+    let original_source = Uuid::new_v4();
+    service
+        .request(
+            VaultRequest::Import {
+                path: original.to_string_lossy().into_owned(),
+                track_id,
+                source_id: original_source,
+                op_id: Uuid::new_v4(),
+                allow_duplicate: false,
+            },
+            &token,
+        )
+        .await
+        .unwrap();
+    let before = service.reader().state().await.unwrap();
+    let order = before.tracks[&track_id].updated_order;
+    let preview_id = Uuid::new_v4();
+    service
+        .request(
+            VaultRequest::PreviewImport {
+                path: updated.to_string_lossy().into_owned(),
+                preview_id,
+            },
+            &token,
+        )
+        .await
+        .unwrap();
+    let next_source = Uuid::new_v4();
+    let op_id = Uuid::new_v4();
+    let request = VaultRequest::ImportPreparedReplace {
+        preview_id,
+        op_id,
+        track_id,
+        source_id: next_source,
+        expected_order: order,
+        edit: Some(Box::new(MediaEdit {
+            patch: MetadataPatch {
+                title: Some("New Version".into()),
+                ..Default::default()
+            },
+            artwork: None,
+            lyrics: None,
+        })),
+        write_tags: false,
+    };
+    let before_messages = server.messages().unwrap().len();
+    assert!(matches!(
+        service.request(request.clone(), &token).await.unwrap(),
+        VaultResponse::Command(command) if command.status == CommandStatus::Applied
+    ));
+    let after = service.reader().state().await.unwrap();
+    let track = &after.tracks[&track_id];
+    assert_eq!(track.sources.len(), 2);
+    assert_eq!(
+        track.sources[&original_source],
+        before.tracks[&track_id].sources[&original_source]
+    );
+    assert_eq!(
+        track.sources[&next_source].sha256,
+        Some(vault_snapshot::digest(&next_bytes))
+    );
+    assert_eq!(track.preferred_source_id, Some(next_source));
+    assert_eq!(track.metadata.title, "New Version");
+    let uploaded_count = server.messages().unwrap().len();
+    assert!(uploaded_count > before_messages);
+    assert!(matches!(
+        service.request(request, &token).await.unwrap(),
+        VaultResponse::Command(command) if command.status == CommandStatus::Applied
+    ));
+    assert_eq!(server.messages().unwrap().len(), uploaded_count);
+    assert_eq!(std::fs::read(original).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(updated).unwrap(), next_bytes);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explicit_tag_rewrite_keeps_identity_old_source_and_playlist_after_lost_ack() {
     let (server, binding) = fixture().await;
     let dir = tempfile::tempdir().unwrap();

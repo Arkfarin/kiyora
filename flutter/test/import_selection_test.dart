@@ -29,6 +29,14 @@ class MemoryDraftStore extends ImportDraftStore {
 
 class ImportApi extends TestApi {
   @override
+  Future<List<imports.Preview>> crateApiImportsPreviewsPage({
+    required String sessionId,
+    required int offset,
+    required int limit,
+    required auth.Operation operation,
+  }) async => [];
+
+  @override
   Future<imports.Preview> crateApiImportsPreview({
     required String sessionId,
     required String previewId,
@@ -176,6 +184,21 @@ void main() {
       expect(native.calls.single.$3.map((file) => file.path), [
         '/music/two.flac',
       ]);
+    },
+  );
+
+  test(
+    'adding files preserves the existing choice and its operation ID',
+    () async {
+      await selection.select(['/music/a.flac', '/music/b.flac']);
+      final firstId = selection.files.first.operationId;
+      await selection.select(['/music/a.flac', '/music/c.flac']);
+      expect(selection.files.map((file) => file.path), [
+        '/music/a.flac',
+        '/music/b.flac',
+        '/music/c.flac',
+      ]);
+      expect(selection.files.first.operationId, firstId);
     },
   );
 

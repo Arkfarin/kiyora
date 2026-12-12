@@ -423,6 +423,10 @@ pub enum VaultRequest {
         source_id: Uuid,
     },
     ListImportPreviews,
+    ListImportPreviewsPage {
+        offset: u32,
+        limit: u32,
+    },
     PreviewImport {
         path: String,
         preview_id: Uuid,
@@ -437,6 +441,16 @@ pub enum VaultRequest {
         edit: Option<Box<crate::MediaEdit>>,
         write_tags: bool,
         allow_duplicate: bool,
+    },
+    ImportPreparedReplace {
+        preview_id: Uuid,
+        op_id: Uuid,
+        track_id: Uuid,
+        source_id: Uuid,
+        #[schemars(with = "String")]
+        expected_order: vault_domain::MessageId,
+        edit: Option<Box<crate::MediaEdit>>,
+        write_tags: bool,
     },
     EditMetadata {
         op_id: Uuid,

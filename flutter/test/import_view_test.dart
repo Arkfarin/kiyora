@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:kiyora/core/bridge/generated/api/edits.dart' as edits;
 import 'package:kiyora/core/bridge/generated/api/jobs.dart' as jobs;
+import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
 import 'package:kiyora/features/imports/import_selection.dart';
@@ -201,6 +202,31 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'duplicate dialog updates existing metadata with explicit target',
+    (tester) async {
+      await selection.select(['/one.flac']);
+      await selection.prepare(selection.files.single);
+      native.duplicate = true;
+      await selection.submit(selection.drafts.single);
+      backend.session = const api.Session(
+        profileId: 'profile',
+        sessionId: 'session',
+        vaultId: 'vault',
+      );
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      await click(tester, find.text('Изменить существующий трек'));
+      expect(find.text('Дубликат в медиатеке'), findsOneWidget);
+      expect(find.text('Подтвердить замену аудиофайла'), findsOneWidget);
+      await click(tester, find.text('Обновить метаданные'));
+      expect(native.metadataUpdates, hasLength(1));
+      expect(native.metadataUpdates.single.expectedRevision, '100');
+      expect(selection.drafts.single.applied, isTrue);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('bulk import review gives a recoverable path for duplicates', (
     tester,

@@ -8,6 +8,8 @@ import '../../core/bridge/generated/api/jobs.dart' as jobs;
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api/imports.dart' as imports;
+import '../../core/bridge/generated/api/auth.dart' as auth;
+import '../../core/notifications/user_error.dart';
 import 'import_draft.dart';
 import 'import_draft_store.dart';
 import '../../core/state/backend_controller.dart';
@@ -27,6 +29,7 @@ class ImportSelection extends ChangeNotifier {
   }
   final ImportDraftStore store;
   final List<ImportDraft> _drafts = [];
+  final Set<String> _duplicateInFlight = {};
   List<ImportDraft> get drafts => List.unmodifiable(_drafts);
   bool _loaded = false;
   bool restored = false;
@@ -61,7 +64,9 @@ class ImportSelection extends ChangeNotifier {
     final command = backend.commandResults.value;
     if (!_active || command == null) return;
     for (final draft in _drafts) {
-      if (draft.id == command.operationId && draft.locked) {
+      if ((draft.id == command.operationId ||
+              draft.duplicateOperationId == command.operationId) &&
+          draft.locked) {
         draft.command = command;
         draft.review = null;
         draft.notifyChanged();
@@ -73,33 +78,44 @@ class ImportSelection extends ChangeNotifier {
   Future<void> restore() => backend.operate((operation) async {
     await _load();
     if (!_active) return;
-    final previews = await imports.previews(
-      sessionId: sessionId,
-      operation: operation,
-    );
-    if (!_active) return;
-    for (final preview in previews) {
-      var matches = _drafts.where((d) => d.id == preview.id);
-      if (matches.isEmpty) {
-        // An older UI may have submitted this preview. Without its frozen
-        // request we must never invent new IDs or send different metadata.
-        _drafts.add(
-          ImportDraft(
+    final byId = {for (final draft in _drafts) draft.id: draft};
+    // Eight at a time bounds embedded covers held by Rust and the bridge
+    // while a huge library is restored, even with 8 MiB original covers.
+    const pageSize = 8;
+    var offset = 0;
+    while (true) {
+      final page = await imports.previewsPage(
+        sessionId: sessionId,
+        offset: offset,
+        limit: pageSize,
+        operation: operation,
+      );
+      if (!_active) return;
+      for (final preview in page) {
+        var draft = byId[preview.id];
+        if (draft == null) {
+          // A preview recovered without its local intent cannot be safely
+          // committed with freshly invented track/source identifiers.
+          draft = ImportDraft(
             id: preview.id,
             trackId: '',
             sourceId: '',
             path: '',
             filename: preview.filename,
-          )..recoveredWithoutRequest = true,
-        );
-        matches = _drafts.where((d) => d.id == preview.id);
+          )..recoveredWithoutRequest = true;
+          byId[preview.id] = draft;
+          _drafts.add(draft);
+        }
+        draft.preparationError = null;
+        draft.attach(preview);
       }
-      matches.first.attach(preview);
+      offset += page.length;
+      if (page.length < pageSize) break;
     }
     for (final draft in _drafts.where((d) => d.locked)) {
       draft.command = await edits.commandStatus(
         sessionId: sessionId,
-        operationId: draft.id,
+        operationId: draft.duplicateOperationId ?? draft.id,
       );
       if (!_active) return;
       if (draft.command != null) draft.review = null;
@@ -121,14 +137,22 @@ class ImportSelection extends ChangeNotifier {
         notifyListeners();
         await _save();
         if (!_active) return;
-        draft.attach(
-          await imports.preview(
+        imports.Preview preview;
+        try {
+          preview = await imports.preview(
             sessionId: sessionId,
             previewId: draft.id,
             path: draft.path,
             operation: operation,
-          ),
-        );
+          );
+        } catch (error) {
+          draft.preparationError = userErrorMessage(error);
+          draft.notifyChanged();
+          if (_active) await _save();
+          rethrow;
+        }
+        draft.preparationError = null;
+        draft.attach(preview);
         if (_active) {
           await _save();
           notifyListeners();
@@ -139,14 +163,22 @@ class ImportSelection extends ChangeNotifier {
       backend.operate((operation) async {
         if (!_active || draft.locked || !_drafts.contains(draft)) return;
         await _save();
-        draft.attach(
-          await imports.preview(
+        imports.Preview preview;
+        try {
+          preview = await imports.preview(
             sessionId: sessionId,
             previewId: draft.id,
             path: draft.path,
             operation: operation,
-          ),
-        );
+          );
+        } catch (error) {
+          draft.preparationError = userErrorMessage(error);
+          draft.notifyChanged();
+          if (_active) await _save();
+          rethrow;
+        }
+        draft.preparationError = null;
+        draft.attach(preview);
         if (_active) {
           await _save();
           notifyListeners();
@@ -253,122 +285,260 @@ class ImportSelection extends ChangeNotifier {
     if (_active) await _save();
   });
 
-  Future<void> submit(
+  /// A duplicate can become a revision-checked metadata update (local outbox)
+  /// or an explicitly confirmed audio-source replacement. Both actions use a
+  /// distinct durable operation ID; a lost reply never changes the target or
+  /// creates a fresh source on retry.
+  Future<void> resolveDuplicate(
     ImportDraft draft, {
-    bool confirmDuplicate = false,
-  }) => backend.operate((operation) async {
-    if (!_active || !_drafts.contains(draft) || draft.applied) return;
-    if (draft.recoveredWithoutRequest) {
-      final result = await imports.resume(
+    required DuplicateDecision decision,
+    required String trackId,
+  }) => _runDuplicate(draft, requested: decision, target: trackId);
+
+  Future<void> retryDuplicate(ImportDraft draft) => _runDuplicate(draft);
+
+  Future<void> _runDuplicate(
+    ImportDraft draft, {
+    DuplicateDecision? requested,
+    String? target,
+  }) async {
+    if (!_active ||
+        !_drafts.contains(draft) ||
+        draft.applied ||
+        !_duplicateInFlight.add(draft.id)) {
+      return;
+    }
+    try {
+      final decision = draft.duplicateDecision ?? requested;
+      if (decision == null) return;
+      Future<void> operation(auth.Operation handle) async {
+        if (!_active || draft.applied) return;
+        if (draft.request == null) {
+          throw StateError('Отсутствует сохранённый запрос импорта');
+        }
+        if (draft.duplicateDecision == null) {
+          final candidates = [
+            ...?draft.review?.duplicateTrackIds,
+            ...?draft.review?.possibleDuplicateTrackIds,
+          ];
+          if (target == null || !candidates.contains(target)) {
+            throw StateError('Выберите найденный дубликат');
+          }
+          final existing = await content.track(
+            sessionId: sessionId,
+            trackId: target,
+          );
+          if (existing == null) {
+            throw StateError('Выбранный трек больше не существует');
+          }
+          if (!_active) return;
+          final freshOperationId = await api.newOperationId();
+          if (!_active) return;
+          draft.duplicateDecision = decision;
+          draft.duplicateTrackId = target;
+          draft.duplicateOperationId = freshOperationId;
+          draft.duplicateExpectedRevision = existing.revision;
+          try {
+            // An uncertain native response must always reuse this target and
+            // revision, even after closing the Android or Linux application.
+            await _save();
+          } catch (_) {
+            draft.duplicateDecision = null;
+            draft.duplicateTrackId = null;
+            draft.duplicateOperationId = null;
+            draft.duplicateExpectedRevision = null;
+            draft.notifyChanged();
+            rethrow;
+          }
+          draft.notifyChanged();
+        } else if (requested != null &&
+            (requested != draft.duplicateDecision ||
+                target != draft.duplicateTrackId)) {
+          throw StateError(
+            'Решение уже сохранено. Повторите исходную операцию.',
+          );
+        }
+
+        final frozen = draft.request!;
+        final edit = frozen.edit;
+        if (decision == DuplicateDecision.updateMetadata) {
+          // The media source, embedded cover and current lyrics stay untouched.
+          // All text fields come from the frozen draft, never from a changed UI.
+          final metadataEdit = edits.MetadataEdit(
+            expectedRevision: draft.duplicateExpectedRevision,
+            title: edit.title,
+            artist: edit.artist,
+            album: edit.album,
+            albumArtist: edit.albumArtist,
+            year: edit.year,
+            genre: edit.genre,
+            trackNumber: edit.trackNumber,
+            trackTotal: edit.trackTotal,
+            discNumber: edit.discNumber,
+            composer: edit.composer,
+            comment: edit.comment,
+            copyright: edit.copyright,
+            publisher: edit.publisher,
+            language: edit.language,
+            clearArtwork: false,
+            clearLyrics: false,
+          );
+          final command = await edits.editMetadata(
+            sessionId: sessionId,
+            operationId: draft.duplicateOperationId!,
+            trackId: draft.duplicateTrackId!,
+            edit: metadataEdit,
+            operation: handle,
+          );
+          if (!_active) return;
+          draft.command = command;
+          draft.review = null;
+          if (draft.applied) backend.libraryRevision.value++;
+          draft.notifyChanged();
+          notifyListeners();
+        } else {
+          final result = await imports.replace(
+            sessionId: sessionId,
+            previewId: draft.id,
+            operationId: draft.duplicateOperationId!,
+            trackId: draft.duplicateTrackId!,
+            sourceId: draft.sourceId,
+            expectedRevision: draft.duplicateExpectedRevision!,
+            edit: edit,
+            writeTags: frozen.writeTags,
+            operation: handle,
+          );
+          if (_active) _result(draft, result);
+        }
+      }
+
+      if (decision == DuplicateDecision.updateMetadata) {
+        await backend.localMutation(operation, localErrorFeedback: true);
+      } else {
+        await backend.operate(operation, localErrorFeedback: true);
+      }
+    } finally {
+      _duplicateInFlight.remove(draft.id);
+    }
+  }
+
+  Future<void> submit(ImportDraft draft, {bool confirmDuplicate = false}) {
+    if (draft.duplicateDecision != null) return retryDuplicate(draft);
+    return backend.operate((operation) async {
+      if (!_active || !_drafts.contains(draft) || draft.applied) return;
+      if (draft.recoveredWithoutRequest) {
+        final result = await imports.resume(
+          sessionId: sessionId,
+          operationId: draft.id,
+          operation: operation,
+        );
+        if (_active) _result(draft, result);
+        return;
+      }
+      final hadRequest = draft.request != null;
+      final previousAllowDuplicate = draft.allowDuplicate;
+      if (!hadRequest) {
+        if (draft.preview == null) throw StateError('Сначала подготовьте файл');
+        final f = Map<String, String>.of(draft.fields);
+        if ((f['title'] ?? '').trim().isEmpty)
+          throw const FormatException('Укажите название');
+        for (final value in f.values) {
+          if (utf8.encode(value).length > 4096 || value.contains('\u0000')) {
+            throw const FormatException(
+              'Слишком длинное поле или недопустимый символ',
+            );
+          }
+        }
+        int number(String key) {
+          // Recovery files from older releases have no track-total field.
+          final value = int.tryParse(f[key] ?? '0');
+          if (value == null || value < 0 || value > 4294967295) {
+            throw const FormatException(
+              'Год и номера должны быть целыми числами от 0 до 4294967295',
+            );
+          }
+          return value;
+        }
+
+        final year = number('year'),
+            track = number('trackNumber'),
+            trackTotal = number('trackTotal'),
+            disc = number('discNumber');
+        final lyrics = draft.replaceLyrics && !draft.clearLyrics
+            ? await content.parseLyrics(
+                text: draft.lyricsText,
+                format: draft.lyricsFormat,
+              )
+            : null;
+        // Validate restored/legacy drafts too, before persisting a frozen request.
+        final artwork = draft.artwork != null && !draft.clearArtwork
+            ? (await content.prepareArtwork(bytes: draft.artwork!)).bytes
+            : null;
+        if (!_active) return;
+        final edit = edits.MetadataEdit(
+          title: f['title'],
+          artist: f['artist'],
+          album: f['album'],
+          albumArtist: f['albumArtist'],
+          year: year,
+          genre: f['genre'],
+          trackNumber: track,
+          trackTotal: trackTotal,
+          discNumber: disc,
+          composer: f['composer'],
+          comment: f['comment'],
+          copyright: f['copyright'],
+          publisher: f['publisher'],
+          language: f['language'],
+          artwork: artwork,
+          clearArtwork: draft.clearArtwork,
+          lyrics: lyrics,
+          clearLyrics: draft.clearLyrics,
+        );
+        // Round trip makes deep immutable copies of bytes and parsed lyric lines.
+        draft.request = PreparedRequest.fromJson(
+          jsonDecode(
+            jsonEncode(PreparedRequest(edit, draft.writeTags).toJson()),
+          ) as Map<String, dynamic>,
+        );
+        draft.notifyChanged();
+      }
+      if (confirmDuplicate) {
+        if (draft.review == null)
+          throw StateError('Дубликат ещё не подтверждён backend');
+        draft.allowDuplicate =
+            true; // Only this flag is excluded from the fingerprint.
+      }
+      try {
+        await _save(); // No native commit without a durable exact request.
+      } catch (_) {
+        // Nothing has been sent when the first durable write fails. Keep the
+        // editor usable so the user can correct metadata or free disk space.
+        if (!hadRequest) draft.request = null;
+        draft.allowDuplicate = previousAllowDuplicate;
+        draft.notifyChanged();
+        rethrow;
+      }
+      if (!_active) return;
+      final request = draft.request!;
+      // Once a new attempt starts, the previous duplicate review is no longer
+      // evidence that nothing was sent. A lost reply must block discarding it.
+      draft.review = null;
+      draft.notifyChanged();
+      notifyListeners();
+      final result = await imports.commit(
         sessionId: sessionId,
-        operationId: draft.id,
+        previewId: draft.id,
+        trackId: draft.trackId,
+        sourceId: draft.sourceId,
+        edit: request.edit,
+        writeTags: request.writeTags,
+        allowDuplicate: draft.allowDuplicate,
         operation: operation,
       );
       if (_active) _result(draft, result);
-      return;
-    }
-    final hadRequest = draft.request != null;
-    final previousAllowDuplicate = draft.allowDuplicate;
-    if (!hadRequest) {
-      if (draft.preview == null) throw StateError('Сначала подготовьте файл');
-      final f = Map<String, String>.of(draft.fields);
-      if ((f['title'] ?? '').trim().isEmpty)
-        throw const FormatException('Укажите название');
-      for (final value in f.values) {
-        if (utf8.encode(value).length > 4096 || value.contains('\u0000')) {
-          throw const FormatException(
-            'Слишком длинное поле или недопустимый символ',
-          );
-        }
-      }
-      int number(String key) {
-        // Recovery files from older releases have no track-total field.
-        final value = int.tryParse(f[key] ?? '0');
-        if (value == null || value < 0 || value > 4294967295) {
-          throw const FormatException(
-            'Год и номера должны быть целыми числами от 0 до 4294967295',
-          );
-        }
-        return value;
-      }
-
-      final year = number('year'),
-          track = number('trackNumber'),
-          trackTotal = number('trackTotal'),
-          disc = number('discNumber');
-      final lyrics = draft.replaceLyrics && !draft.clearLyrics
-          ? await content.parseLyrics(
-              text: draft.lyricsText,
-              format: draft.lyricsFormat,
-            )
-          : null;
-      // Validate restored/legacy drafts too, before persisting a frozen request.
-      final artwork = draft.artwork != null && !draft.clearArtwork
-          ? (await content.prepareArtwork(bytes: draft.artwork!)).bytes
-          : null;
-      if (!_active) return;
-      final edit = edits.MetadataEdit(
-        title: f['title'],
-        artist: f['artist'],
-        album: f['album'],
-        albumArtist: f['albumArtist'],
-        year: year,
-        genre: f['genre'],
-        trackNumber: track,
-        trackTotal: trackTotal,
-        discNumber: disc,
-        composer: f['composer'],
-        comment: f['comment'],
-        copyright: f['copyright'],
-        publisher: f['publisher'],
-        language: f['language'],
-        artwork: artwork,
-        clearArtwork: draft.clearArtwork,
-        lyrics: lyrics,
-        clearLyrics: draft.clearLyrics,
-      );
-      // Round trip makes deep immutable copies of bytes and parsed lyric lines.
-      draft.request = PreparedRequest.fromJson(
-        jsonDecode(jsonEncode(PreparedRequest(edit, draft.writeTags).toJson()))
-            as Map<String, dynamic>,
-      );
-      draft.notifyChanged();
-    }
-    if (confirmDuplicate) {
-      if (draft.review == null)
-        throw StateError('Дубликат ещё не подтверждён backend');
-      draft.allowDuplicate =
-          true; // Only this flag is excluded from the fingerprint.
-    }
-    try {
-      await _save(); // No native commit without a durable exact request.
-    } catch (_) {
-      // Nothing has been sent when the first durable write fails. Keep the
-      // editor usable so the user can correct metadata or free disk space.
-      if (!hadRequest) draft.request = null;
-      draft.allowDuplicate = previousAllowDuplicate;
-      draft.notifyChanged();
-      rethrow;
-    }
-    if (!_active) return;
-    final request = draft.request!;
-    // Once a new attempt starts, the previous duplicate review is no longer
-    // evidence that nothing was sent. A lost reply must block discarding it.
-    draft.review = null;
-    draft.notifyChanged();
-    notifyListeners();
-    final result = await imports.commit(
-      sessionId: sessionId,
-      previewId: draft.id,
-      trackId: draft.trackId,
-      sourceId: draft.sourceId,
-      edit: request.edit,
-      writeTags: request.writeTags,
-      allowDuplicate: draft.allowDuplicate,
-      operation: operation,
-    );
-    if (_active) _result(draft, result);
-  });
+    });
+  }
 
   void _result(ImportDraft draft, imports.ImportResult result) {
     switch (result) {
@@ -429,12 +599,12 @@ class ImportSelection extends ChangeNotifier {
 
   Future<void> select(List<String> paths) => backend.action(() async {
     await _load();
-    if (!_active || _files.isNotEmpty) return;
+    if (!_active || retrying) return;
     final files = <jobs.ImportFile>[];
-    final existingPaths = _drafts
-        .where((draft) => !draft.applied)
-        .map((draft) => draft.path)
-        .toSet();
+    final existingPaths = {
+      ..._files.map((file) => file.path),
+      ..._drafts.where((draft) => !draft.applied).map((draft) => draft.path),
+    };
     for (final path in paths.toSet()) {
       if (!existingPaths.add(path)) continue;
       files.add(
@@ -448,7 +618,7 @@ class ImportSelection extends ChangeNotifier {
       );
       if (!_active) return;
     }
-    _files = files;
+    _files.addAll(files);
     for (final file in files) {
       _filenames[file.operationId] = file.path.split('/').last;
     }

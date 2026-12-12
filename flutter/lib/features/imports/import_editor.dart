@@ -6,6 +6,7 @@ import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../library/track_actions.dart';
 import 'import_draft.dart';
+import 'import_duplicate_dialog.dart';
 import 'import_selection.dart';
 
 /// Form values live in the session draft, including while this widget is absent.
@@ -189,6 +190,8 @@ class _ImportEditorState extends State<ImportEditor> {
             ? commandMessage(draft.command!)
             : draft.locked
             ? 'Результат отправки пока не подтверждён'
+            : draft.preparationError != null
+            ? 'Ошибка подготовки: ${draft.preparationError}'
             : 'Черновик · ${draft.filename}',
       ),
       tilePadding: const EdgeInsets.symmetric(
@@ -420,7 +423,24 @@ class _ImportEditorState extends State<ImportEditor> {
           Text(
             'Найдены дубликаты: ${draft.review!.duplicateTrackIds.length}; похожие треки: ${draft.review!.possibleDuplicateTrackIds.length}.',
           ),
-          const Text('Добавить отдельную копию с подготовленными изменениями?'),
+          const Text(
+            'Можно пропустить файл, импортировать отдельно или выбрать существующий трек для обновления.',
+          ),
+          const SizedBox(height: KiyoraMetrics.space8),
+          if (draft.duplicateDecision == null)
+            ObsidianButton(
+              label: 'Изменить существующий трек',
+              icon: Icons.compare_arrows_outlined,
+              onPressed: busy
+                  ? null
+                  : () => showDialog<void>(
+                      context: context,
+                      builder: (_) => ImportDuplicateDialog(
+                        selection: selection,
+                        draft: draft,
+                      ),
+                    ),
+            ),
         ],
         const SizedBox(height: KiyoraMetrics.space16),
         Wrap(
@@ -433,11 +453,18 @@ class _ImportEditorState extends State<ImportEditor> {
                     ? null
                     : () => selection.submit(
                         draft,
-                        confirmDuplicate: draft.review != null,
+                        confirmDuplicate:
+                            draft.review != null &&
+                            draft.duplicateDecision == null,
                       ),
                 icon: Icons.file_upload_outlined,
                 variant: ObsidianButtonVariant.primary,
-                label: draft.review != null
+                label:
+                    draft.duplicateDecision == DuplicateDecision.updateMetadata
+                    ? 'Проверить обновление метаданных'
+                    : draft.duplicateDecision == DuplicateDecision.replaceMedia
+                    ? 'Продолжить замену файла'
+                    : draft.review != null
                     ? 'Импортировать дубликат'
                     : draft.locked
                     ? 'Повторить отправку'
@@ -449,11 +476,15 @@ class _ImportEditorState extends State<ImportEditor> {
                 label: 'Повторить подготовку',
                 icon: Icons.refresh_outlined,
               ),
-            if (!draft.locked || draft.applied || draft.review != null)
+            if (!draft.locked ||
+                draft.applied ||
+                (draft.review != null && draft.duplicateDecision == null))
               ObsidianButton(
                 onPressed: busy ? null : () => selection.discard(draft),
                 label: draft.applied
                     ? 'Убрать из черновиков'
+                    : draft.review != null
+                    ? 'Пропустить файл'
                     : 'Отменить импорт',
                 icon: Icons.close_outlined,
                 variant: ObsidianButtonVariant.subtle,

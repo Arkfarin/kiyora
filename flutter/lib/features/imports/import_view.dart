@@ -314,7 +314,9 @@ class _ImportViewState extends State<ImportView> {
                         _selecting ||
                             b.busy ||
                             !_selection.restored ||
-                            files.isNotEmpty
+                            _preparing ||
+                            _submittingAll ||
+                            _selection.retrying
                         ? null
                         : _pick,
                     icon: Icons.audio_file_outlined,
@@ -370,6 +372,18 @@ class _ImportViewState extends State<ImportView> {
                                 ? _selection.send
                                 : null,
                             icon: Icons.upload_file_outlined,
+                          ),
+                        if (!_selection.retrying)
+                          ObsidianButton(
+                            label: 'Быстрый импорт без редактирования',
+                            icon: Icons.fast_forward_outlined,
+                            onPressed:
+                                b.busy ||
+                                    _preparing ||
+                                    _submittingAll ||
+                                    !canWriteSharedLibrary(b)
+                                ? null
+                                : _selection.send,
                           ),
                         ObsidianButton(
                           label: 'Подготовить метаданные',
