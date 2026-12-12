@@ -1,6 +1,6 @@
 name: kiyora
 publish_to: none
-version: 0.3.7+12
+version: 0.3.8+13
 environment:
   sdk: '>=3.14.0 <4.0.0'
   flutter: '>=3.50.0'
