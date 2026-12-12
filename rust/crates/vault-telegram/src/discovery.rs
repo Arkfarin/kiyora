@@ -134,6 +134,7 @@ pub struct DiscoveryReport {
 }
 
 const DEFAULT_VAULT_TITLE: &str = "Kiyora Music Vault";
+const BRAND_QUERY: &str = "Kiyora";
 const SEARCH_LIMIT: usize = 20;
 const MAX_CANDIDATES: usize = 40;
 const FAST_HISTORY_PAGES: usize = 3;
@@ -141,6 +142,7 @@ const DEEP_HISTORY_PAGES: usize = 1000;
 const MAX_DEEP_CHATS: usize = 20_000;
 const MAX_LOAD_PAGES: usize = 1000;
 const BOUNDED_LOAD_PAGES: usize = 32;
+const BOUNDED_CHAT_LIMIT: usize = 400;
 const FAST_DEADLINE: Duration = Duration::from_secs(120);
 const DEEP_DEADLINE: Duration = Duration::from_secs(900);
 const FAST_CANDIDATE_DEADLINE: Duration = Duration::from_secs(30);
@@ -279,7 +281,15 @@ fn title_matches(title: &str, owner: UserId) -> bool {
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    words.len() >= 2 && words[0].eq_ignore_ascii_case("kiyora") && words[1] == owner.to_string()
+    words.len() >= 2
+        && words[0].eq_ignore_ascii_case("kiyora")
+        && (words[1] == owner.to_string()
+            || words[1].eq_ignore_ascii_case("vault")
+            || words[1].eq_ignore_ascii_case("valut")
+            || (words[1].eq_ignore_ascii_case("music")
+                && words
+                    .get(2)
+                    .is_some_and(|word| word.eq_ignore_ascii_case("vault"))))
 }
 
 struct DiscoveryRun<'a> {
@@ -319,6 +329,7 @@ impl DiscoveryRun<'_> {
         &mut self,
         chat: ChatId,
         saved: Option<SavedVault>,
+        marker_hint: Option<MessageId>,
         filter_title: bool,
         cancel: &CancellationToken,
     ) -> Result<(), TelegramError> {
@@ -384,7 +395,7 @@ impl DiscoveryRun<'_> {
                 self.transport,
                 channel,
                 saved.map(|s| s.vault_id),
-                saved.and_then(|s| s.init_message_id),
+                saved.and_then(|s| s.init_message_id).or(marker_hint),
                 self.options.deep,
                 cancel,
                 &mut |count| {
@@ -436,7 +447,7 @@ impl DiscoveryRun<'_> {
         }
         if let Some(saved) = self.options.saved {
             if saved.owner_id == self.owner {
-                self.check(saved.chat_id, Some(saved), false, cancel)
+                self.check(saved.chat_id, Some(saved), None, false, cancel)
                     .await?;
                 if !self.report.candidates.is_empty() && !self.options.deep && !self.bounded {
                     return Ok(());
@@ -448,7 +459,7 @@ impl DiscoveryRun<'_> {
         let mut all_ids = BTreeSet::new();
         // Search both the legacy owner-specific title and the title used by
         // current clients. Neither title is a substitute for marker validation.
-        for query in [format!("kiyora.{}", self.owner), DEFAULT_VAULT_TITLE.into()] {
+        for query in [format!("kiyora.{}", self.owner), BRAND_QUERY.into()] {
             self.state.phase = DiscoveryPhase::Search;
             self.state.query = Some(query);
             self.state.current_chat = None;
@@ -468,26 +479,158 @@ impl DiscoveryRun<'_> {
                 if all_ids.insert(chat) {
                     self.state.stats.candidates_found = all_ids.len();
                     self.publish();
-                    self.check(chat, None, true, cancel).await?;
+                    self.check(chat, None, None, true, cancel).await?;
                 }
             }
         }
         if self.options.deep || self.bounded {
+            self.search_markers(cancel).await?;
             self.deep(cancel).await?;
         }
         Ok(())
     }
-    async fn deep(&mut self, cancel: &CancellationToken) -> Result<(), TelegramError> {
-        // getChats can itself load a large prefix and has no offset. Use the
-        // receive worker's passive ID cache, then load pages through loadChats.
-        // The cache is updated before the load reply, so broadcast lag cannot
-        // silently drop a page and repeated discoveries see previously loaded IDs.
-        let mut enumerated = BTreeSet::new();
-        self.state.phase = DiscoveryPhase::Deep;
+    // Global message search supplies title-independent hints, including archive.
+    // Never trust the returned message as a marker until the channel is verified.
+    async fn search_markers(&mut self, cancel: &CancellationToken) -> Result<(), TelegramError> {
+        self.state.phase = DiscoveryPhase::Search;
+        self.state.query = Some("VAULT_INIT".into());
+        self.state.current_chat = None;
         self.publish();
-        let known = self.transport.client().known_chat_ids(MAX_DEEP_CHATS + 1)?;
-        self.deep_page(known, &mut enumerated, cancel).await?;
-        for kind in ["chatListMain", "chatListArchive"] {
+        let mut offset = String::new();
+        let mut offsets = BTreeSet::new();
+        let mut seen_hints = BTreeSet::new();
+        let mut ambiguous = BTreeSet::new();
+        for _ in 0..if self.bounded { 4 } else { 100 } {
+            let result = self
+                .transport
+                .client()
+                .read(
+                    json!({"@type":"searchMessages","chat_list":null,"query":"VAULT_INIT",
+                    "offset":offset,"limit":100,"filter":null,
+                    "chat_type_filter":{"@type":"searchMessagesChatTypeFilterChannel"},
+                    "min_date":0,"max_date":0}),
+                    cancel,
+                )
+                .await?;
+            let messages = result["messages"]
+                .as_array()
+                .ok_or(TelegramError::InvalidResponse)?;
+            for message in messages {
+                let chat = ChatId::new(integer(&message["chat_id"])?)
+                    .map_err(|_| TelegramError::InvalidResponse)?;
+                // Only actual protocol markers belonging to this account
+                // qualify as global hints. Ordinary keyword hits are not vaults.
+                let remote = match parse_message(message, chat) {
+                    Ok(remote) => remote,
+                    Err(error) => {
+                        self.diagnostic(Some(chat), error);
+                        continue;
+                    }
+                };
+                let Ok(Some(Record::Init(init))) = remote.record() else {
+                    continue;
+                };
+                if init.owner_telegram_user_id != self.owner
+                    || remote.content != MessageContent::Text
+                {
+                    continue;
+                }
+                if !seen_hints.insert((chat, remote.id)) || ambiguous.contains(&chat) {
+                    continue;
+                }
+                // If the global index exposes a second actual INIT in an
+                // already accepted channel, verify it before rejecting the
+                // ambiguity. Repeated hits for the same message are harmless.
+                if let Some(candidate) = self
+                    .report
+                    .candidates
+                    .iter()
+                    .find(|c| c.channel.chat_id == chat)
+                    .cloned()
+                {
+                    if candidate.init_message_id != remote.id {
+                        match self.transport.message(chat, remote.id, cancel).await {
+                            Ok(Some(actual)) => match marker(&candidate.channel, actual, None) {
+                                Ok(Some(_)) => {
+                                    self.report.candidates.retain(|c| c.channel.chat_id != chat);
+                                    self.state.stats.vaults_found = self.report.candidates.len();
+                                    ambiguous.insert(chat);
+                                    self.diagnostic(Some(chat), TelegramError::InvalidVault);
+                                    self.publish();
+                                }
+                                Ok(None) => {}
+                                Err(error) => self.diagnostic(Some(chat), error),
+                            },
+                            Ok(None) => {}
+                            Err(
+                                error @ (TelegramError::Timeout
+                                | TelegramError::InvalidResponse
+                                | TelegramError::Request {
+                                    code: 400 | 403 | 404,
+                                }),
+                            ) => {
+                                self.diagnostic(Some(chat), error);
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    continue;
+                }
+                // A fast history scan may have hit its cap before the marker.
+                // The precise global message ID can recover that candidate.
+                if !self
+                    .report
+                    .candidates
+                    .iter()
+                    .any(|c| c.channel.chat_id == chat)
+                    && self.report.diagnostics.iter().any(|d| {
+                        d.chat_id == Some(chat) && d.error == TelegramError::IncompleteHistory
+                    })
+                {
+                    self.visited.remove(&chat);
+                }
+                if !self.visited.contains(&chat) {
+                    self.state.stats.candidates_found += 1;
+                    self.check(chat, None, Some(remote.id), false, cancel)
+                        .await?;
+                }
+            }
+            let next = result["next_offset"]
+                .as_str()
+                .ok_or(TelegramError::InvalidResponse)?;
+            if next.is_empty() {
+                return Ok(());
+            }
+            if !offsets.insert(next.to_owned()) {
+                break;
+            }
+            offset = next.to_owned();
+        }
+        self.diagnostic(None, TelegramError::IncompleteHistory);
+        Ok(())
+    }
+    async fn deep(&mut self, cancel: &CancellationToken) -> Result<(), TelegramError> {
+        // loadChats advances the list, even on short pages; only 404 is EOF.
+        // Reconcile the explicit list snapshot afterward to include IDs whose
+        // updates arrived before this scan. Inspect archive before main.
+        let mut enumerated = BTreeSet::new();
+        let mut deferred = BTreeSet::new();
+        let mut observed: BTreeSet<_> = self
+            .transport
+            .client()
+            .known_chat_ids(MAX_DEEP_CHATS + 1)?
+            .into_iter()
+            .collect();
+        for kind in ["chatListArchive", "chatListMain"] {
+            // Reserve half the bounded candidate capacity for main until it
+            // has been checked. The remainder can then be used by either list.
+            let candidate_limit = if !self.bounded {
+                MAX_DEEP_CHATS
+            } else if kind == "chatListArchive" {
+                BOUNDED_CHAT_LIMIT / 2
+            } else {
+                BOUNDED_CHAT_LIMIT
+            };
             let mut exhausted = false;
             for _ in 0..if self.bounded {
                 BOUNDED_LOAD_PAGES
@@ -506,24 +649,79 @@ impl DiscoveryRun<'_> {
                     )
                     .await
                 {
-                    Ok(_) => {}
-                    Err(TelegramError::Request { code: 404 }) => exhausted = true,
-                    // No more requests after a rate limit or network error.
+                    Ok(_) => {
+                        // Validate newly observed channels immediately so a
+                        // later page failure cannot erase verified candidates.
+                        let new_ids = self
+                            .transport
+                            .client()
+                            .known_chat_ids(MAX_DEEP_CHATS + 1)?
+                            .into_iter()
+                            .filter(|id| observed.insert(*id))
+                            .collect();
+                        deferred.extend(
+                            self.deep_page(new_ids, &mut enumerated, candidate_limit, cancel)
+                                .await?,
+                        );
+                    }
+                    Err(TelegramError::Request { code: 404 }) => {
+                        exhausted = true;
+                        break;
+                    }
                     Err(error) => return Err(error),
-                }
-                let page = self.transport.client().known_chat_ids(MAX_DEEP_CHATS + 1)?;
-                self.deep_page(page, &mut enumerated, cancel).await?;
-                if exhausted {
-                    break;
                 }
             }
             if !exhausted {
                 if !self.bounded {
                     return Err(TelegramError::IncompleteHistory);
                 }
-                // An unfinished main list must not prevent checking the archive.
                 self.diagnostic(None, TelegramError::IncompleteHistory);
             }
+            let limit = if exhausted {
+                MAX_DEEP_CHATS
+            } else {
+                BOUNDED_LOAD_PAGES * 100
+            };
+            let snapshot = self
+                .transport
+                .client()
+                .read(
+                    json!({"@type":"getChats","chat_list":{"@type":kind},"limit":limit}),
+                    cancel,
+                )
+                .await?;
+            let ids = chat_ids(&snapshot)?;
+            if ids.len() >= limit
+                || snapshot["total_count"]
+                    .as_i64()
+                    .is_some_and(|count| count > ids.len() as i64)
+            {
+                self.diagnostic(None, TelegramError::IncompleteHistory);
+            }
+            let ids = self.transport.client().filter_channel_ids(ids)?;
+            deferred.extend(
+                self.deep_page(ids, &mut enumerated, candidate_limit, cancel)
+                    .await?,
+            );
+        }
+        // Reuse any remaining budget for deferred IDs and chats known to
+        // TDLib but not in either current list.
+        deferred.extend(self.transport.client().known_chat_ids(MAX_DEEP_CHATS + 1)?);
+        let limit = if self.bounded {
+            BOUNDED_CHAT_LIMIT
+        } else {
+            MAX_DEEP_CHATS
+        };
+        let remainder = self
+            .deep_page(
+                deferred.into_iter().collect(),
+                &mut enumerated,
+                limit,
+                cancel,
+            )
+            .await?;
+        if !remainder.is_empty() {
+            self.diagnostic(None, TelegramError::IncompleteHistory);
         }
         Ok(())
     }
@@ -531,20 +729,27 @@ impl DiscoveryRun<'_> {
         &mut self,
         page: Vec<ChatId>,
         seen: &mut BTreeSet<ChatId>,
+        limit: usize,
         cancel: &CancellationToken,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Vec<ChatId>, TelegramError> {
+        let mut deferred = Vec::new();
         for chat in page {
-            if !seen.insert(chat) {
+            if seen.contains(&chat) {
                 continue;
             }
-            if seen.len() > if self.bounded { 400 } else { MAX_DEEP_CHATS } {
-                return Err(TelegramError::IncompleteHistory);
+            if seen.len() >= limit {
+                if !self.bounded {
+                    return Err(TelegramError::IncompleteHistory);
+                }
+                deferred.push(chat);
+                continue;
             }
+            seen.insert(chat);
             self.state.stats.chats_enumerated = seen.len();
-            self.check(chat, None, false, cancel).await?;
+            self.check(chat, None, None, false, cancel).await?;
         }
         self.publish();
-        Ok(())
+        Ok(deferred)
     }
 }
 
@@ -624,14 +829,26 @@ impl TdTransport {
             FAST_DEADLINE
         };
         let mut connection = self.client().connection_changes();
+        let mut auth = self.client().authorization_changes();
         // A cached getChat/getMessage response alone cannot establish access
         // while offline. Wait for initial connectivity, then stop on its loss.
         let connected = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(TelegramError::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(30), async {
+                if auth.borrow()["@type"] != "authorizationStateReady" {
+                    return Err(TelegramError::AuthRequired);
+                }
                 while connection.borrow()["@type"] != "connectionStateReady" {
-                    connection.changed().await.map_err(|_| TelegramError::Closed)?;
+                    tokio::select! {
+                        result = connection.changed() => result.map_err(|_| TelegramError::Closed)?,
+                        result = auth.changed() => {
+                            result.map_err(|_| TelegramError::Closed)?;
+                            if auth.borrow()["@type"] != "authorizationStateReady" {
+                                return Err(TelegramError::AuthRequired);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }) => result.unwrap_or(Err(TelegramError::Network)),
@@ -653,11 +870,22 @@ impl TdTransport {
                 }
             }
         };
-        // Keep the monitor alive only after connectivity was established.
+        let revoked = async {
+            loop {
+                if auth.borrow()["@type"] != "authorizationStateReady" {
+                    return TelegramError::AuthRequired;
+                }
+                if auth.changed().await.is_err() {
+                    return TelegramError::Closed;
+                }
+            }
+        };
+        // Keep the monitors alive only after connectivity was established.
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(TelegramError::Cancelled),
             error = disconnected, if connected.is_ok() => Err(error),
+            error = revoked, if connected.is_ok() => Err(error),
             result = tokio::time::timeout(deadline, async { connected?; run.run(cancel).await }) => result.unwrap_or(Err(TelegramError::Timeout)),
         };
         if let Err(error) = result {

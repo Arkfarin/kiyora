@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+#![allow(clippy::expect_used)]
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vault_core::*;
@@ -21,6 +22,29 @@ async fn ready(service: &VaultService) {
     })
     .await
     .unwrap();
+}
+async fn applied_after_ready(service: &VaultService, op_id: Uuid) {
+    let mut changes = service.status_changes();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if service
+                .reader()
+                .command(op_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status
+                == CommandStatus::Applied
+            {
+                break;
+            }
+            // The outbox runs after mandatory reconciliation. Await actor
+            // updates without polling or making ONLINE_READY depend on it.
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("durable outbox should complete after ONLINE_READY");
 }
 async fn fixture() -> (FakeServer, Binding) {
     let binding = Binding {
@@ -194,6 +218,7 @@ async fn offline_favorite_replays_when_service_restarts() {
     server.set_faults(Faults::default()).unwrap();
     let service = start();
     ready(&service).await;
+    applied_after_ready(&service, op).await;
     assert_eq!(
         service.reader().command(op).await.unwrap().unwrap().status,
         CommandStatus::Applied
@@ -320,6 +345,7 @@ async fn versioned_playlist_edit_is_durable_offline_and_replays_only_once() {
     server.set_faults(Faults::default()).unwrap();
     let service = start();
     ready(&service).await;
+    applied_after_ready(&service, op).await;
     assert_eq!(
         service.reader().command(op).await.unwrap().unwrap().status,
         CommandStatus::Applied
@@ -1495,6 +1521,12 @@ async fn import_cleanup_recovers_after_command_commit_and_preserves_unclassified
     let messages = server.messages().unwrap();
     let second = start();
     ready(&second).await;
+    // Import cleanup is optional startup work; joining its one-shot cell
+    // guarantees completed staging files have been recovered before asserting.
+    second
+        .request(VaultRequest::ListImportPreviews, &CancellationToken::new())
+        .await
+        .unwrap();
     assert!(!staged_dir.exists());
     assert_eq!(std::fs::read(&orphan).unwrap(), wav_fixture());
     assert_eq!(std::fs::read(&original).unwrap(), wav_fixture());

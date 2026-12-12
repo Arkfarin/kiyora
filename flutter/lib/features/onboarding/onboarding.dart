@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../core/theme/kiyora_theme.dart';
+import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
@@ -19,21 +20,64 @@ class Onboarding extends StatefulWidget {
   State<Onboarding> createState() => _OnboardingState();
 }
 
-enum _DiscoveryState { idle, searching, incomplete, complete }
+enum _DiscoveryState { idle, searching, found, empty, incomplete, error }
 
 class _OnboardingState extends State<Onboarding> {
   final _profileName = TextEditingController();
   final _input = TextEditingController();
   List<vault.Candidate>? _candidates;
   _DiscoveryState _discovery = _DiscoveryState.idle;
+  bool _discoveryComplete = false;
+  bool _lastSearchExtended = false;
+  Object? _discoveryError;
   Type? _lastAuth;
   bool _editingPhone = false;
-  String? _lastSession;
+  (String?, String?, String?, String?, bool)? _lastIdentity;
   int _discoveryEpoch = 0;
   BackendController get b => widget.backend;
 
   @override
+  void initState() {
+    super.initState();
+    _observeBackend();
+    b.addListener(_observeBackend);
+  }
+
+  @override
+  void didUpdateWidget(covariant Onboarding oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.backend != b) {
+      oldWidget.backend.removeListener(_observeBackend);
+      _lastIdentity = null;
+      _lastAuth = null;
+      _observeBackend();
+      b.addListener(_observeBackend);
+    }
+  }
+
+  // Invalidate synchronously on notifications, including authorization changes
+  // that happen and recover before Flutter draws the next frame.
+  void _observeBackend() {
+    final identity = (
+      b.session?.profileId,
+      b.session?.sessionId,
+      b.session?.vaultId,
+      b.details?.creation?.chatId,
+      b.starting,
+    );
+    final authType = b.authorization.runtimeType;
+    if (_lastIdentity != identity || _lastAuth != authType) {
+      _lastIdentity = identity;
+      _lastAuth = authType;
+      _resetDiscovery();
+      _editingPhone = false;
+      _input.clear();
+    }
+  }
+
+  @override
   void dispose() {
+    b.removeListener(_observeBackend);
     for (final c in [_profileName, _input]) {
       c.clear();
       c.dispose();
@@ -45,17 +89,6 @@ class _OnboardingState extends State<Onboarding> {
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: b,
     builder: (context, _) {
-      if (_lastSession != b.session?.sessionId) {
-        _lastSession = b.session?.sessionId;
-        _resetDiscovery();
-        _input.clear();
-      }
-      if (_lastAuth != b.authorization.runtimeType) {
-        _lastAuth = b.authorization.runtimeType;
-        _resetDiscovery();
-        _editingPhone = false;
-        _input.clear();
-      }
       return Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 460),
@@ -95,7 +128,9 @@ class _OnboardingState extends State<Onboarding> {
                     child: const Text('Отменить'),
                   ),
               ],
-              if (b.error != null && !isSilentError(b.error)) ...[
+              if (b.error != null &&
+                  !identical(b.error, _discoveryError) &&
+                  !isSilentError(b.error)) ...[
                 const SizedBox(height: KiyoraMetrics.space20),
                 Semantics(
                   liveRegion: true,
@@ -122,64 +157,118 @@ class _OnboardingState extends State<Onboarding> {
     _discoveryEpoch++;
     _candidates = null;
     _discovery = _DiscoveryState.idle;
+    _discoveryComplete = false;
+    _lastSearchExtended = false;
+    _discoveryError = null;
+  }
+
+  bool get _readyForDiscovery =>
+      !b.starting &&
+      b.session != null &&
+      !b.hasLibrary &&
+      b.details?.creation == null &&
+      b.authorization is auth.Authorization_Ready;
+
+  bool _currentDiscovery(BackendController controller, int epoch) =>
+      mounted &&
+      identical(b, controller) &&
+      epoch == _discoveryEpoch &&
+      _readyForDiscovery;
+
+  Future<void> _operateVaultForEpoch(
+    BackendController controller,
+    int epoch,
+    Future<vault.Status> Function(String, auth.Operation) command, {
+    String? creationChatId,
+  }) async {
+    bool current() =>
+        mounted &&
+        identical(b, controller) &&
+        epoch == _discoveryEpoch &&
+        !b.starting &&
+        b.session != null &&
+        !b.hasLibrary &&
+        b.details?.creation?.chatId == creationChatId &&
+        b.authorization is auth.Authorization_Ready;
+    if (!current() || b.busy) return;
+    final session = controller.sessionId;
+    await controller.operateVault((id, op) {
+      // The operation handle is allocated asynchronously. Recheck the same
+      // identity immediately before sending a potentially mutating request.
+      if (!current() || id != session) {
+        throw const api.BridgeError(
+          code: 'Cancelled',
+          message: 'Vault selection changed',
+          retryable: false,
+        );
+      }
+      return command(id, op);
+    });
   }
 
   Future<void> _discover({bool extended = false}) async {
     if (!mounted ||
         b.busy ||
-        b.session == null ||
-        b.hasLibrary ||
-        b.details?.creation != null ||
-        _discovery == _DiscoveryState.searching ||
-        b.authorization is! auth.Authorization_Ready)
+        !_readyForDiscovery ||
+        _discovery == _DiscoveryState.searching) {
       return;
-    final session = b.sessionId;
+    }
+    final controller = b;
+    final session = controller.sessionId;
     final epoch = ++_discoveryEpoch;
     setState(() {
       _discovery = _DiscoveryState.searching;
+      _discoveryError = null;
+      _lastSearchExtended = extended;
     });
-    await b.operate((op) async {
-      final result = await vault.discoverAll(
+    vault.DiscoveryResult? result;
+    await controller.operate((op) async {
+      if (!_currentDiscovery(controller, epoch)) return;
+      result = await vault.discoverAll(
         sessionId: session,
         extended: extended,
         operation: op,
       );
-      if (mounted &&
-          epoch == _discoveryEpoch &&
-          b.session?.sessionId == session &&
-          b.authorization is auth.Authorization_Ready) {
-        setState(() {
-          // Extended discovery can return a partial page or temporarily miss
-          // chats already confirmed in the first pass. Retain those entries.
-          final candidates = <String, vault.Candidate>{
-            for (final candidate in _candidates ?? <vault.Candidate>[])
-              candidate.chatId: candidate,
-            for (final candidate in result.candidates)
-              candidate.chatId: candidate,
-          };
-          _candidates = candidates.values.toList();
-          _discovery = result.complete
-              ? _DiscoveryState.complete
-              : _DiscoveryState.incomplete;
-        });
-      }
     });
-    if (mounted &&
-        epoch == _discoveryEpoch &&
-        _discovery == _DiscoveryState.searching) {
-      setState(() => _discovery = _DiscoveryState.incomplete);
-    }
+    if (!_currentDiscovery(controller, epoch)) return;
+    final response = result;
+    setState(() {
+      if (response == null || controller.error != null) {
+        _discoveryComplete = false;
+        _discoveryError = controller.error;
+        _discovery = _DiscoveryState.error;
+        return;
+      }
+      // Expanded searches may return only a subset of previously verified
+      // chats. Keep known choices and deduplicate by Telegram chat ID.
+      final candidates = <String, vault.Candidate>{
+        for (final candidate in _candidates ?? <vault.Candidate>[])
+          candidate.chatId: candidate,
+        for (final candidate in response.candidates)
+          candidate.chatId: candidate,
+      };
+      _candidates = candidates.values.toList();
+      _discoveryComplete = response.complete;
+      _discovery = candidates.isNotEmpty
+          ? _DiscoveryState.found
+          : response.complete
+          ? _DiscoveryState.empty
+          : _DiscoveryState.incomplete;
+    });
   }
 
-  Future<void> _confirmSeparateVault() async {
-    final session = b.sessionId;
-    final epoch = _discoveryEpoch;
+  Future<void> _confirmSeparateVault(
+    BackendController controller,
+    int epoch,
+  ) async {
+    if (!_currentDiscovery(controller, epoch) || b.busy) return;
+    final complete = _discoveryComplete;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Создать отдельное хранилище?'),
-        content: const Text(
-          'Поиск не завершён. Возможно, у вас уже есть хранилище. '
+        content: Text(
+          '${complete ? 'У вас уже есть хранилище.' : 'Поиск не завершён. Возможно, у вас уже есть хранилище.'} '
           'Новое будет пустым, а существующая музыка останется в Telegram.',
         ),
         actions: [
@@ -194,25 +283,18 @@ class _OnboardingState extends State<Onboarding> {
         ],
       ),
     );
-    if (!mounted ||
-        confirmed != true ||
-        epoch != _discoveryEpoch ||
-        b.session?.sessionId != session ||
-        b.busy ||
-        b.hasLibrary ||
-        b.details?.creation != null ||
-        b.authorization is! auth.Authorization_Ready) {
+    if (confirmed != true || !_currentDiscovery(controller, epoch) || b.busy) {
       return;
     }
-    await b.operate((op) async {
-      await vault.create(sessionId: session, operation: op);
-    });
+    await _operateVaultForEpoch(
+      controller,
+      epoch,
+      (id, op) => vault.create(sessionId: id, operation: op),
+    );
   }
 
-  Future<void> _attachByChatId() async {
-    if (b.busy || b.session == null || b.hasLibrary) return;
-    final session = b.sessionId;
-    final epoch = _discoveryEpoch;
+  Future<void> _attachByChatId(BackendController controller, int epoch) async {
+    if (!_currentDiscovery(controller, epoch) || b.busy) return;
     var enteredId = '';
     String? validation;
     final chatId = await showDialog<String>(
@@ -271,18 +353,14 @@ class _OnboardingState extends State<Onboarding> {
         ),
       ),
     );
-    if (!mounted ||
-        chatId == null ||
-        epoch != _discoveryEpoch ||
-        session != b.sessionId ||
-        b.busy ||
-        b.hasLibrary ||
-        b.authorization is! auth.Authorization_Ready) {
+    if (chatId == null || !_currentDiscovery(controller, epoch) || b.busy) {
       return;
     }
-    await b.operate((op) async {
-      await vault.attach(sessionId: session, chatId: chatId, operation: op);
-    });
+    await _operateVaultForEpoch(
+      controller,
+      epoch,
+      (id, op) => vault.attach(sessionId: id, chatId: chatId, operation: op),
+    );
   }
 
   List<Widget> _step(BuildContext context) {
@@ -338,12 +416,17 @@ class _OnboardingState extends State<Onboarding> {
       ];
     }
     if (authorization is auth.Authorization_Ready) {
-      if (_discovery == _DiscoveryState.idle &&
-          !b.busy &&
-          b.details?.creation == null) {
+      final controller = b;
+      final epoch = _discoveryEpoch;
+      bool current() => _currentDiscovery(controller, epoch) && !b.busy;
+      void search({bool extended = false}) {
+        if (current()) unawaited(_discover(extended: extended));
+      }
+
+      if (_discovery == _DiscoveryState.idle && !b.busy && _readyForDiscovery) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _discovery == _DiscoveryState.idle) {
-            unawaited(_discover());
+          if (current() && _discovery == _DiscoveryState.idle) {
+            search();
           }
         });
       }
@@ -351,9 +434,11 @@ class _OnboardingState extends State<Onboarding> {
           _discovery == _DiscoveryState.idle ||
           _discovery == _DiscoveryState.searching;
       final found = _candidates?.isNotEmpty == true;
-      final complete = _discovery == _DiscoveryState.complete;
-      final noneFound = complete && _candidates?.isEmpty == true;
-      final incomplete = _discovery == _DiscoveryState.incomplete;
+      final noneFound = _discovery == _DiscoveryState.empty;
+      final failed = _discovery == _DiscoveryState.error;
+      final incomplete =
+          _discovery == _DiscoveryState.incomplete ||
+          (_discovery == _DiscoveryState.found && !_discoveryComplete);
       return [
         if (b.details?.creation != null)
           _heading('Продолжим создание хранилища')
@@ -378,24 +463,38 @@ class _OnboardingState extends State<Onboarding> {
             'Поиск завершён не полностью. Попробуйте расширенный поиск.',
           )
         else
-          const Text('Продолжим с того места, где остановились.'),
+          const Text('Повторите поиск, чтобы проверить ваш аккаунт Telegram.'),
         if (found && b.details?.creation == null && incomplete)
           const Text(
             'Могут существовать другие хранилища. Можно расширить поиск.',
           ),
+        if (failed && b.details?.creation == null) ...[
+          if (found) const Text('Не удалось завершить дополнительный поиск.'),
+          if (_discoveryError != null && !isSilentError(_discoveryError))
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                userErrorMessage(_discoveryError),
+                style: Theme.of(context).textTheme.bodyMedium
+                    ?.copyWith(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+        ],
         const SizedBox(height: KiyoraMetrics.space24),
         if (b.details?.creation?.chatId case final String chatId)
           FilledButton(
             onPressed: b.busy
                 ? null
-                : () => b.operate((op) async {
-                    await vault.resumeCreation(
-                      sessionId: b.sessionId,
+                : () => _operateVaultForEpoch(
+                    controller,
+                    epoch,
+                    (id, op) => vault.resumeCreation(
+                      sessionId: id,
                       chatId: chatId,
                       operation: op,
-                    );
-                    // Runtime events update the attached Vault without creating a session.
-                  }),
+                    ),
+                    creationChatId: chatId,
+                  ),
             child: const Text('Продолжить создание хранилища'),
           ),
         if (found && b.details?.creation == null)
@@ -412,52 +511,59 @@ class _OnboardingState extends State<Onboarding> {
                     minTileHeight: KiyoraMetrics.interactiveTarget,
                   ),
                   FilledButton(
-                    onPressed: b.busy
+                    onPressed: b.busy || pending
                         ? null
-                        : () => b.operate((op) async {
-                            await vault.attach(
-                              sessionId: b.sessionId,
+                        : () => _operateVaultForEpoch(
+                            controller,
+                            epoch,
+                            (id, op) => vault.attach(
+                              sessionId: id,
                               chatId: candidate.chatId,
                               operation: op,
-                            );
-                          }),
+                            ),
+                          ),
                     child: const Text('Подключить хранилище'),
                   ),
                 ],
               ),
             ),
-        if (b.details?.creation == null &&
-            (noneFound || (found && complete))) ...[
+        if (b.details?.creation == null && noneFound) ...[
           FilledButton(
             onPressed: b.busy
                 ? null
-                : () => b.operate((op) async {
-                    await vault.create(sessionId: b.sessionId, operation: op);
-                  }),
-            child: Text(noneFound ? 'Создать хранилище' : 'Или создать новое'),
+                : () => _operateVaultForEpoch(
+                    controller,
+                    epoch,
+                    (id, op) => vault.create(sessionId: id, operation: op),
+                  ),
+            child: const Text('Создать хранилище'),
           ),
         ],
         if (b.details?.creation == null &&
             !pending &&
-            (noneFound || incomplete)) ...[
+            (noneFound || incomplete || failed)) ...[
           const SizedBox(height: KiyoraMetrics.space12),
           OutlinedButton(
-            onPressed: b.busy ? null : () => _discover(),
+            onPressed: b.busy
+                ? null
+                : () => search(extended: _lastSearchExtended),
             child: const Text('Повторить поиск'),
           ),
         ],
         if (b.details?.creation == null &&
             !pending &&
-            (incomplete || found)) ...[
+            (incomplete || found || failed || noneFound)) ...[
           const SizedBox(height: KiyoraMetrics.space12),
           OutlinedButton(
-            onPressed: b.busy ? null : () => _discover(extended: true),
+            onPressed: b.busy ? null : () => search(extended: true),
             child: Text(found ? 'Найти другие хранилища' : 'Расширенный поиск'),
           ),
-          if (incomplete && _candidates != null) ...[
+          if (!failed && (incomplete || found)) ...[
             const SizedBox(height: KiyoraMetrics.space12),
             TextButton(
-              onPressed: b.busy ? null : _confirmSeparateVault,
+              onPressed: b.busy
+                  ? null
+                  : () => _confirmSeparateVault(controller, epoch),
               child: Text(
                 found ? 'Или создать новое' : 'Создать отдельное хранилище',
               ),
@@ -467,7 +573,7 @@ class _OnboardingState extends State<Onboarding> {
         if (b.details?.creation == null && !pending) ...[
           const SizedBox(height: KiyoraMetrics.space12),
           TextButton.icon(
-            onPressed: b.busy ? null : _attachByChatId,
+            onPressed: b.busy ? null : () => _attachByChatId(controller, epoch),
             icon: const Icon(Icons.link),
             label: const Text('Подключить по ID чата'),
           ),

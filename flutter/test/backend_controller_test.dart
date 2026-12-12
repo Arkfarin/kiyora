@@ -76,6 +76,7 @@ class TestApi extends RustLibApi {
   Object? shutdownError;
   Object? switchError;
   var runtimeMode = vault.Mode.authRequired;
+  vault.Creation? creation;
   Completer<api.Playback>? playbackRead;
   api.Playback playbackState = const api.Playback.idle();
   Completer<api.Playback>? controlGate;
@@ -155,6 +156,7 @@ class TestApi extends RustLibApi {
     serviceRunning: false,
     repairRequired: false,
     playbackVolume: 1.0,
+    creation: creation,
   );
   @override
   Future<api.ProjectionMarker> crateApiProjectionMarker({
@@ -313,6 +315,63 @@ void main() {
     profileId: 'profile',
     sessionId: 'session',
     vaultId: 'vault',
+  );
+
+  test('snapshot clears a sync flag whose completion event was lost', () async {
+    native.activeSession = savedSession;
+    native.runtimeMode = vault.Mode.syncing;
+    await controller.start();
+    expect(controller.syncRunning.value, isTrue);
+    native.runtimeMode = vault.Mode.onlineReady;
+    native.sequence = '4';
+    // The old event feed did not deliver Sync(false) or Runtime(OnlineReady).
+    await controller.refresh();
+    expect(controller.runtime?.mode, vault.Mode.onlineReady);
+    expect(controller.syncRunning.value, isFalse);
+    expect(
+      chooseLibraryBootstrap(
+        localTracksAvailable: false,
+        mode: controller.runtime?.mode,
+        syncing: controller.syncRunning.value,
+      ),
+      LibraryBootstrapStage.confirmedEmpty,
+    );
+  });
+
+  testWidgets(
+    'failed creation preserves binding before a playback read fails',
+    (tester) async {
+      await controller.start();
+      const failure = api.BridgeError(
+        code: 'Timeout',
+        message: 'Initialization did not complete',
+        retryable: true,
+      );
+      const intent = vault.Creation(
+        vaultId: 'vault',
+        chatId: '-1001234567890',
+        stage: 'initializing',
+      );
+      native.playbackRead = Completer<api.Playback>();
+      final create = controller.operateVault((id, op) async {
+        native.activeSession = savedSession;
+        native.runtimeMode = vault.Mode.syncing;
+        native.creation = intent;
+        throw failure;
+      });
+      await tester.pump();
+      expect(controller.session, savedSession);
+      expect(controller.details?.creation, intent);
+      expect(controller.runtime?.mode, vault.Mode.syncing);
+      expect(controller.busy, isTrue);
+      native.playbackRead!.completeError(StateError('Playback read failed'));
+      await create;
+      expect(controller.error, failure);
+      expect(controller.hasLibrary, isTrue);
+      expect(controller.details?.creation, intent);
+      expect(controller.busy, isFalse);
+      await controller.close();
+    },
   );
 
   testWidgets(

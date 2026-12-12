@@ -35,6 +35,7 @@ class LoginApi extends TestApi {
   }
 
   int creations = 0;
+  api.Session? createdSession;
   String? attachedChatId;
   int attachments = 0;
   @override
@@ -55,7 +56,11 @@ class LoginApi extends TestApi {
     required auth.Operation operation,
   }) async {
     creations++;
-    return vault.Status(session: TestApi.session, mode: runtimeMode);
+    if (createdSession case final session?) {
+      activeSession = session;
+      runtimeMode = vault.Mode.onlineReady;
+    }
+    return vault.Status(session: activeSession, mode: runtimeMode);
   }
 
   int connections = 0;
@@ -205,6 +210,26 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('successful creation reconciles even without a runtime event', (
+    tester,
+  ) async {
+    native.createdSession = const api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'new-vault',
+    );
+    await showStep(tester, const auth.Authorization.ready());
+    await tester.tap(find.text('Создать хранилище'));
+    await tester.pumpAndSettle();
+    expect(native.creations, 1);
+    expect(backend.session, native.createdSession);
+    expect(backend.runtime?.mode, vault.Mode.onlineReady);
+    expect(backend.syncRunning.value, isFalse);
+    expect(backend.busy, isFalse);
+    expect(native.feeds, hasLength(2));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'failed discovery blocks creation and partial discovery requires confirmation',
     (tester) async {
@@ -343,6 +368,12 @@ void main() {
     expect(find.text('Мы нашли ваши хранилища'), findsOneWidget);
     expect(find.text('Не удалось найти существующее хранилище'), findsNothing);
     expect(
+      find.text('Не удалось завершить дополнительный поиск.'),
+      findsOneWidget,
+    );
+    expect(find.text('Повторить поиск'), findsOneWidget);
+    expect(find.text('Или создать новое'), findsNothing);
+    expect(
       tester
           .widget<FilledButton>(
             find.widgetWithText(FilledButton, 'Подключить хранилище'),
@@ -352,6 +383,141 @@ void main() {
     );
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets(
+    'partial empty stays incomplete and expanded retry can find a vault',
+    (tester) async {
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [],
+        complete: false,
+      );
+      await showStep(tester, const auth.Authorization.ready());
+      expect(find.text('Не удалось завершить поиск'), findsOneWidget);
+      expect(
+        find.text('Не удалось найти существующее хранилище'),
+        findsNothing,
+      );
+      expect(find.text('Создать хранилище'), findsNothing);
+      expect(native.creations, 0);
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(
+            vaultId: 'old',
+            chatId: '-10042',
+            title: 'Kiyora Valut',
+          ),
+        ],
+        complete: true,
+      );
+      await tester.ensureVisible(find.text('Расширенный поиск'));
+      await tester.tap(find.text('Расширенный поиск'));
+      await tester.pumpAndSettle();
+      expect(native.discoveryScopes, [false, true]);
+      expect(find.text('Kiyora Valut'), findsOneWidget);
+      expect(native.creations, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'authorization loss and recovery between frames discard old results',
+    (tester) async {
+      final old = Completer<vault.DiscoveryResult>();
+      native.pendingDiscovery = old;
+      await backend.start();
+      backend.authorization = const auth.Authorization.ready();
+      native.result = const auth.Authorization.ready();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: Onboarding(backend: backend)),
+        ),
+      );
+      await tester.pump();
+      expect(native.discoveries, 1);
+
+      // No frame is rendered between these notifications.
+      backend.authorization = const auth.Authorization.closed();
+      backend.notifyListeners();
+      backend.authorization = const auth.Authorization.ready();
+      backend.notifyListeners();
+      native.pendingDiscovery = null;
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(
+            vaultId: 'new',
+            chatId: '-1002',
+            title: 'Current vault',
+          ),
+        ],
+        complete: true,
+      );
+      old.complete(
+        const vault.DiscoveryResult(
+          candidates: [
+            vault.Candidate(
+              vaultId: 'old',
+              chatId: '-1001',
+              title: 'Stale vault',
+            ),
+          ],
+          complete: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(native.discoveries, 2);
+      expect(find.text('Stale vault'), findsNothing);
+      expect(find.text('Current vault'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'discovery waits for startup and discards a different profile result',
+    (tester) async {
+      final old = Completer<vault.DiscoveryResult>();
+      native.pendingDiscovery = old;
+      await backend.start();
+      backend.authorization = const auth.Authorization.ready();
+      native.result = const auth.Authorization.ready();
+      backend.starting = true;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: Onboarding(backend: backend)),
+        ),
+      );
+      await tester.pump();
+      expect(native.discoveries, 0);
+      backend.starting = false;
+      backend.notifyListeners();
+      await tester.pump();
+      await tester.pump();
+      expect(native.discoveries, 1);
+      backend.session = const api.Session(
+        profileId: 'other',
+        sessionId: 'other',
+      );
+      native.activeSession = backend.session!;
+      backend.notifyListeners();
+      native.pendingDiscovery = null;
+      native.discoveryResult = const vault.DiscoveryResult(
+        candidates: [
+          vault.Candidate(
+            vaultId: 'other',
+            chatId: '-1002',
+            title: 'Other vault',
+          ),
+        ],
+        complete: true,
+      );
+      old.complete(const vault.DiscoveryResult(candidates: [], complete: true));
+      await tester.pumpAndSettle();
+      expect(native.discoveries, 2);
+      expect(find.text('Создать хранилище'), findsNothing);
+      expect(find.text('Other vault'), findsOneWidget);
+      expect(native.creations, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('unrelated busy operation does not restart discovery status', (
     tester,

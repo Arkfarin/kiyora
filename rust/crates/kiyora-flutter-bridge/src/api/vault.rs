@@ -107,26 +107,15 @@ pub struct DiscoveryResult {
     pub candidates: Vec<Candidate>,
     pub complete: bool,
 }
-pub async fn discover_all(
-    session_id: String,
-    extended: bool,
-    operation: &Operation,
+fn discovery_result(
+    report: vault_telegram::DiscoveryReport,
 ) -> Result<DiscoveryResult, BridgeError> {
-    let report = runtime()
-        .await?
-        .backend
-        .discover_vaults_scoped(
-            id(&session_id)?,
-            extended,
-            !extended,
-            None,
-            &operation.token,
-        )
-        .await?;
+    // A verified candidate does not make a failed scan successful: callers
+    // must distinguish a transport failure from a completed search. Bounded
+    // enumeration is explicitly reported as incomplete below and is not an
+    // indication that the account is empty.
     if let Some(error) = report.failure
-        && (matches!(error, vault_telegram::TelegramError::Cancelled)
-            || (report.candidates.is_empty()
-                && !matches!(error, vault_telegram::TelegramError::IncompleteHistory)))
+        && !matches!(error, vault_telegram::TelegramError::IncompleteHistory)
     {
         return Err(vault_core::ApiError::from(error).into());
     }
@@ -143,6 +132,25 @@ pub async fn discover_all(
             .collect(),
     })
 }
+pub async fn discover_all(
+    session_id: String,
+    extended: bool,
+    operation: &Operation,
+) -> Result<DiscoveryResult, BridgeError> {
+    let report = runtime()
+        .await?
+        .backend
+        .discover_vaults_scoped(
+            id(&session_id)?,
+            extended,
+            !extended,
+            None,
+            &operation.token,
+        )
+        .await?;
+    discovery_result(report)
+}
+
 pub async fn attach(
     session_id: String,
     chat_id: String,
@@ -190,5 +198,54 @@ pub async fn synchronize(session_id: String, operation: &Operation) -> Result<()
     {
         VaultResponse::Synced => Ok(()),
         _ => Err(ApiError::new(ErrorCode::Internal).into()),
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use vault_protocol::VaultInit;
+    use vault_telegram::{
+        ChannelInfo, DiscoveryReport, DiscoveryStats, TelegramError, VaultCandidate,
+    };
+
+    fn report(failure: Option<TelegramError>, complete: bool) -> DiscoveryReport {
+        let vault_id = uuid::Uuid::new_v4();
+        let owner = vault_domain::UserId::new(42).unwrap();
+        DiscoveryReport {
+            candidates: vec![VaultCandidate {
+                protocol: 1,
+                channel: ChannelInfo {
+                    chat_id: vault_domain::ChatId::new(-100).unwrap(),
+                    owner_id: owner,
+                    title: "Renamed Vault".into(),
+                },
+                init: VaultInit {
+                    vault_id,
+                    owner_telegram_user_id: owner,
+                    created_by: "kiyora".into(),
+                    created_at_utc: "2026-12-12T00:00:00Z".into(),
+                },
+                init_message_id: vault_domain::MessageId::new(10).unwrap(),
+            }],
+            complete,
+            stats: DiscoveryStats::default(),
+            diagnostics: Vec::new(),
+            failure,
+        }
+    }
+
+    #[test]
+    fn tdlib_failure_with_a_partial_result_must_not_be_silenced() {
+        assert!(discovery_result(report(Some(TelegramError::Network), false)).is_err());
+    }
+
+    #[test]
+    fn incomplete_scan_preserves_verified_candidate_and_never_claims_empty() {
+        let partial = discovery_result(report(Some(TelegramError::IncompleteHistory), false))
+            .expect("an incomplete scan has a usable partial result");
+        assert!(!partial.complete);
+        assert_eq!(partial.candidates.len(), 1);
+        assert_eq!(partial.candidates[0].title, "Renamed Vault");
     }
 }

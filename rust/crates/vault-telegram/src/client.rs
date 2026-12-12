@@ -26,7 +26,9 @@ impl KnownChats {
     fn observe(&mut self, update: &Value) {
         let id = match update["@type"].as_str() {
             Some("updateNewChat") => &update["chat"]["id"],
-            Some("updateChatPosition") => &update["chat_id"],
+            Some("updateChatPosition" | "updateChatLastMessage" | "updateChatDraftMessage") => {
+                &update["chat_id"]
+            }
             _ => return,
         };
         match crate::integer(id)
@@ -192,6 +194,16 @@ impl TdClient {
             .copied()
             .collect())
     }
+    pub(crate) fn filter_channel_ids(
+        &self,
+        ids: Vec<ChatId>,
+    ) -> Result<Vec<ChatId>, TelegramError> {
+        let known = self.known_chats.lock().map_err(|_| TelegramError::Closed)?;
+        Ok(ids
+            .into_iter()
+            .filter(|id| !known.non_channels.contains(id))
+            .collect())
+    }
     pub(crate) fn without_read_retries(&self) -> Self {
         Self {
             retry_reads: false,
@@ -302,6 +314,7 @@ impl TdClient {
                     | "getChatPinnedMessage"
                     | "getChatHistory"
                     | "searchChatMessages"
+                    | "searchMessages"
                     | "getSupergroup"
                     | "getSupergroupFullInfo"
                     | "getChatMember"

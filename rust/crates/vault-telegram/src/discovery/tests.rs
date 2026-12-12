@@ -70,6 +70,10 @@ struct Fake {
     repeat_history: bool,
     endless_load: bool,
     search_more: bool,
+    global_markers: Vec<Value>,
+    global_pages: BTreeMap<String, (Vec<Value>, String)>,
+    silent_load: bool,
+    fail_load_after: Option<usize>,
 }
 impl Default for Fake {
     fn default() -> Self {
@@ -90,6 +94,10 @@ impl Default for Fake {
             repeat_history: false,
             endless_load: false,
             search_more: false,
+            global_markers: vec![],
+            global_pages: BTreeMap::new(),
+            silent_load: false,
+            fail_load_after: None,
         }
     }
 }
@@ -114,21 +122,45 @@ impl Fake {
             let ids = match (r["query"].as_str(), method) {
                 (Some("kiyora.42"), "searchChats") => &self.local,
                 (Some("kiyora.42"), _) => &self.server,
-                (Some(DEFAULT_VAULT_TITLE), "searchChats") => &self.default_local,
-                (Some(DEFAULT_VAULT_TITLE), _) => &self.default_server,
+                (Some(BRAND_QUERY), "searchChats") => &self.default_local,
+                (Some(BRAND_QUERY), _) => &self.default_server,
                 _ => panic!("unexpected search query"),
             };
             return Ok(json!({"chat_ids":ids}));
+        }
+        if method == "searchMessages" {
+            assert_eq!(r["query"], "VAULT_INIT");
+            assert_eq!(
+                r["chat_type_filter"]["@type"],
+                "searchMessagesChatTypeFilterChannel"
+            );
+            if !self.global_pages.is_empty() {
+                let (messages, next) = self
+                    .global_pages
+                    .get(r["offset"].as_str().unwrap())
+                    .unwrap();
+                return Ok(json!({"messages":messages,"next_offset":next}));
+            }
+            return Ok(json!({"messages":self.global_markers,"next_offset":""}));
         }
         if method == "getChats" || method == "loadChats" {
             let kind = r["chat_list"]["@type"].as_str().unwrap();
             let ids = self.lists.get(kind).cloned().unwrap_or_default();
             let loaded = self.loaded.entry(kind.into()).or_default();
             if method == "getChats" {
-                assert_eq!(r["limit"], MAX_DEEP_CHATS);
+                assert!(r["limit"] == MAX_DEEP_CHATS || r["limit"] == BOUNDED_LOAD_PAGES * 100);
                 return Ok(json!({"chat_ids":ids.iter().take(*loaded).collect::<Vec<_>>()}));
             }
             assert_eq!(r["limit"], 100);
+            if self.fail_load_after.is_some_and(|n| {
+                self.calls
+                    .iter()
+                    .filter(|r| r["@type"] == "loadChats")
+                    .count()
+                    > n
+            }) {
+                return Err(TelegramError::Network);
+            }
             if *loaded == ids.len() {
                 return if self.endless_load {
                     Ok(json!({"@type":"ok"}))
@@ -138,6 +170,9 @@ impl Fake {
             }
             let end = (*loaded + 100).min(ids.len());
             for id in &ids[*loaded..end] {
+                if self.silent_load {
+                    continue;
+                }
                 let mut update = json!({"@type":"updateNewChat","chat":{"id":id}});
                 if self.typed_updates {
                     update["chat"]["type"] = if self.chats.get(id).is_some_and(|c| c.channel) {
@@ -386,7 +421,7 @@ async fn deep_finds_renamed_archived_vault_and_paginates_without_inspecting_pers
     assert_eq!(report.stats.channels_inspected, 1);
     assert_eq!(rx.borrow().stats.vaults_found, 1);
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.count("getChats"), 0);
+    assert_eq!(calls.count("getChats"), 2);
     assert_eq!(calls.count("loadChats"), 6);
     assert_eq!(calls.count("searchChatMessages"), 1);
     assert_eq!(calls.count("getChatHistory"), 0);
@@ -980,4 +1015,194 @@ async fn bounded_discovery_skips_ordinary_chats_and_reaches_renamed_archive() {
     assert_eq!(report.candidates.len(), 1);
     assert_eq!(report.stats.chats_enumerated, 1);
     assert_eq!(calls.lock().unwrap().count("getChat"), 1);
+}
+
+#[tokio::test]
+async fn branded_custom_vault_names_are_validated() {
+    for title in [
+        "Kiyora Vault 2026",
+        "Kiyora Valut 2026",
+        "Kiyora Music Vault backup",
+    ] {
+        let mut f = Fake {
+            default_server: vec![CHAT],
+            ..Default::default()
+        };
+        f.chats.get_mut(&CHAT).unwrap().title = title.into();
+        let (t, _) = mock(f);
+        assert_eq!(discover(&t, false).await.candidates.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_recovers_archive_even_without_new_chat_updates() {
+    let mut f = Fake {
+        silent_load: true,
+        ..Default::default()
+    };
+    f.chats.get_mut(&CHAT).unwrap().title = "renamed archive".into();
+    f.lists.insert("chatListArchive".into(), vec![CHAT]);
+    let (t, _) = mock(f);
+    let report = discover(&t, true).await;
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.candidates.len(), 1);
+}
+
+#[tokio::test]
+async fn global_marker_search_recovers_unlisted_renamed_channel() {
+    let mut f = Fake {
+        global_markers: vec![init(CHAT, 2, 1)],
+        ..Default::default()
+    };
+    let c = f.chats.get_mut(&CHAT).unwrap();
+    c.title = "renamed and unlisted".into();
+    c.search.clear();
+    let (t, _) = mock(f);
+    let report = discover(&t, true).await;
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.candidates.len(), 1);
+}
+
+#[tokio::test]
+async fn later_page_network_failure_preserves_already_verified_archive_vault() {
+    let mut f = Fake {
+        fail_load_after: Some(1),
+        ..Default::default()
+    };
+    f.lists.insert("chatListArchive".into(), vec![CHAT]);
+    let (t, _) = mock(f);
+    let report = discover(&t, true).await;
+    assert_eq!(report.failure, Some(TelegramError::Network));
+    assert!(!report.complete);
+    assert_eq!(report.candidates.len(), 1);
+}
+
+#[tokio::test]
+async fn bounded_empty_scan_checks_both_lists_and_global_search() {
+    let (t, calls) = mock(Fake::default());
+    let report = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.complete && report.failure.is_none() && report.candidates.is_empty());
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.count("searchMessages"), 1);
+    assert_eq!(calls.count("loadChats"), 2);
+    assert_eq!(calls.count("getChats"), 2);
+}
+
+#[tokio::test]
+async fn global_search_follows_empty_and_short_pages_and_deduplicates_messages() {
+    let m = init(CHAT, 2, 1);
+    let mut f = Fake {
+        global_pages: BTreeMap::from([
+            ("".into(), (vec![], "a".into())),
+            ("a".into(), (vec![m.clone()], "b".into())),
+            ("b".into(), (vec![m], "".into())),
+        ]),
+        ..Default::default()
+    };
+    f.chats.get_mut(&CHAT).unwrap().search.clear();
+    let (t, calls) = mock(f);
+    let report = discover(&t, true).await;
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.candidates.len(), 1);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.count("searchMessages"), 3);
+    assert_eq!(calls.count("getMessage"), 1);
+}
+
+#[tokio::test]
+async fn global_search_repeated_offset_is_partial_and_list_scan_still_runs() {
+    let mut f = Fake {
+        global_pages: BTreeMap::from([
+            ("".into(), (vec![], "a".into())),
+            ("a".into(), (vec![], "a".into())),
+        ]),
+        ..Default::default()
+    };
+    f.lists.insert("chatListMain".into(), vec![CHAT]);
+    let (t, calls) = mock(f);
+    let report = discover(&t, true).await;
+    assert!(!report.complete);
+    assert!(report.failure.is_none());
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(calls.lock().unwrap().count("searchMessages"), 2);
+}
+
+#[tokio::test]
+async fn global_search_rejects_two_verified_init_messages_in_same_channel() {
+    let first = init(CHAT, 2, 1);
+    let second = init(CHAT, 3, 2);
+    let mut f = Fake {
+        global_pages: BTreeMap::from([
+            ("".into(), (vec![first.clone()], "next".into())),
+            ("next".into(), (vec![second.clone()], "".into())),
+        ]),
+        ..Default::default()
+    };
+    let c = f.chats.get_mut(&CHAT).unwrap();
+    c.messages = vec![first, second];
+    c.search.clear();
+    let (t, _) = mock(f);
+    let report = discover(&t, true).await;
+    assert!(report.candidates.is_empty(), "{report:?}");
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.error == TelegramError::InvalidVault)
+    );
+}
+
+#[tokio::test]
+async fn bounded_archive_candidate_cap_does_not_hide_main_vault() {
+    let mut f = Fake::default();
+    f.lists
+        .insert("chatListArchive".into(), (-2000..-1499).collect());
+    f.lists.insert("chatListMain".into(), vec![CHAT]);
+    let (t, calls) = mock(f);
+    let report = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!report.complete);
+    assert!(report.failure.is_none());
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.stats.chats_enumerated, BOUNDED_CHAT_LIMIT);
+    assert_eq!(calls.lock().unwrap().count("getChats"), 2);
+}
+
+#[tokio::test]
+async fn bounded_scan_reuses_unused_main_capacity_for_deferred_archive() {
+    let mut f = Fake::default();
+    let mut ids: Vec<_> = (-2000..-1750).collect();
+    ids.push(CHAT);
+    f.lists.insert("chatListArchive".into(), ids);
+    let (t, _) = mock(f);
+    let report = t
+        .discover_scoped(
+            owner(),
+            DiscoveryOptions::default(),
+            true,
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(report.complete, "{report:?}");
+    assert_eq!(report.candidates.len(), 1);
+    assert_eq!(report.stats.chats_enumerated, 251);
 }

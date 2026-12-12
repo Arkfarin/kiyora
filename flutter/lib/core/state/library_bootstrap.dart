@@ -25,6 +25,9 @@ LibraryBootstrapStage chooseLibraryBootstrap({
 }) {
   if (switchingProfile) return LibraryBootstrapStage.restoringProfile;
   if (localTracksAvailable == true) return LibraryBootstrapStage.ready;
+  if (probeFailed && mode == vault.Mode.authRequired) {
+    return LibraryBootstrapStage.connectingTelegram;
+  }
   if (probeFailed) return LibraryBootstrapStage.syncError;
   if (localTracksAvailable == null) {
     return LibraryBootstrapStage.openingLocalDatabase;

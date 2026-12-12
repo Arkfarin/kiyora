@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
+import '../../core/bridge/generated/api/vault.dart' as vault;
 import '../../core/state/backend_controller.dart';
 import '../../core/state/library_bootstrap.dart';
+import '../../core/notifications/user_error.dart';
 import '../../core/theme/kiyora_theme.dart';
 import 'onboarding.dart';
 
@@ -26,13 +28,19 @@ class InitialLibraryGate extends StatefulWidget {
   State<InitialLibraryGate> createState() => _InitialLibraryGateState();
 }
 
-class _InitialLibraryGateState extends State<InitialLibraryGate> {
+class _InitialLibraryGateState extends State<InitialLibraryGate>
+    with WidgetsBindingObserver {
+  // SQLite has a five-second busy timeout. Give the bridge sufficient time
+  // to report that failure while still making a stalled local read retryable.
+  static const _localProbeTimeout = Duration(seconds: 15);
   String? _sessionId;
+  String? _vaultId;
   bool? _hasLocalTracks;
   Object? _probeError;
   bool _probing = false;
   bool _dirty = false;
-  bool _wasSyncing = false;
+  bool _wasReady = false;
+  int _readyRevision = 0;
   DateTime? _lastProbe;
   Timer? _probeTimer;
   int _generation = 0;
@@ -43,7 +51,9 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
   void initState() {
     super.initState();
     _sessionId = b.session?.sessionId;
-    _wasSyncing = b.syncRunning.value;
+    _vaultId = b.session?.vaultId;
+    _wasReady = _nativeReady;
+    WidgetsBinding.instance.addObserver(this);
     _subscribe(b);
     WidgetsBinding.instance.addPostFrameCallback(
       (_) => _scheduleProbe(force: true),
@@ -68,22 +78,45 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
     if (oldWidget.backend != b) {
       _unsubscribe(oldWidget.backend);
       _subscribe(b);
+      _sessionId = null;
     }
     _backendChanged();
   }
 
   void _backendChanged() {
     final session = b.session?.sessionId;
-    if (session != _sessionId) {
+    final vaultId = b.session?.vaultId;
+    if (session != _sessionId || vaultId != _vaultId) {
       _generation++;
       _sessionId = session;
+      _vaultId = vaultId;
       _hasLocalTracks = null;
       _probeError = null;
       _probeTimer?.cancel();
       _probing = false;
+      _dirty = false;
+      _lastProbe = null;
+      _wasReady = _nativeReady;
       _scheduleProbe(force: true);
     }
+    _observeReady();
     if (mounted) setState(() {});
+  }
+
+  bool get _nativeReady =>
+      b.runtime?.mode == vault.Mode.onlineReady && !b.syncRunning.value;
+
+  void _observeReady() {
+    final ready = _nativeReady;
+    if (ready && !_wasReady && _hasLocalTracks != true) {
+      // A zero-row read taken before reconciliation cannot confirm emptiness.
+      // Fence even an in-flight read and query again after the ready transition.
+      _readyRevision++;
+      _hasLocalTracks = null;
+      _probeError = null;
+      _scheduleProbe(force: true);
+    }
+    _wasReady = ready;
   }
 
   void _libraryChanged() {
@@ -91,11 +124,7 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
   }
 
   void _syncChanged() {
-    final syncing = b.syncRunning.value;
-    if (_wasSyncing && !syncing && _hasLocalTracks != true) {
-      _scheduleProbe(force: true);
-    }
-    _wasSyncing = syncing;
+    _observeReady();
     if (mounted) setState(() {});
   }
 
@@ -124,36 +153,37 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
     final session = _sessionId;
     if (session == null || !b.hasLibrary) return;
     final generation = _generation;
+    final readyRevision = _readyRevision;
     _probing = true;
     try {
-      final tracks = await api.library_(
-        sessionId: session,
-        query: null,
-        offset: 0,
-        limit: 1,
-      );
+      final tracks = await api
+          .library_(sessionId: session, query: null, offset: 0, limit: 1)
+          .timeout(_localProbeTimeout);
       if (!mounted ||
           generation != _generation ||
           b.session?.sessionId != session) {
         return;
       }
       setState(() {
-        _hasLocalTracks = tracks.isNotEmpty;
+        if (tracks.isNotEmpty || readyRevision == _readyRevision) {
+          _hasLocalTracks = tracks.isNotEmpty;
+        }
         _probeError = null;
       });
     } catch (error) {
       if (mounted &&
           generation == _generation &&
+          readyRevision == _readyRevision &&
           b.session?.sessionId == session) {
         setState(() => _probeError = error);
       }
     } finally {
-      _lastProbe = DateTime.now();
       if (generation == _generation) {
+        _lastProbe = DateTime.now();
         _probing = false;
         if (_dirty) {
           _dirty = false;
-          _scheduleProbe();
+          _scheduleProbe(force: readyRevision != _readyRevision);
         }
       }
     }
@@ -176,16 +206,47 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
     if (mounted) _scheduleProbe(force: true);
   }
 
-  void _retry() {
+  Future<void> _retry() async {
+    if (b.starting || b.busy || b.switchingProfile) return;
+    final session = b.session?.sessionId;
     _scheduleProbe(force: true);
-    if (!b.busy && !b.switchingProfile) {
-      unawaited(b.reconnect());
+    if (_nativeReady) return; // Only the local read needs retrying.
+    await b.refresh();
+    if (!mounted ||
+        b.session?.sessionId != session ||
+        b.busy ||
+        b.switchingProfile ||
+        _nativeReady)
+      return;
+    if (b.runtime?.mode == vault.Mode.authRequired) return;
+    if (b.details?.creation?.chatId case final String chatId) {
+      await b.operateVault(
+        (id, op) =>
+            vault.resumeCreation(sessionId: id, chatId: chatId, operation: op),
+      );
+    } else if (b.runtime?.mode == vault.Mode.reconnecting ||
+        b.runtime?.mode == vault.Mode.degradedReadonly) {
+      await b.reconnect();
+    } else if (b.hasLibrary && b.runtime?.mode == vault.Mode.syncing) {
+      // Explicit user retry only. Rust serializes reconciliation, and the
+      // controller's busy guard prevents duplicate concurrent user requests.
+      await b.synchronize();
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed || _hasLocalTracks == true) return;
+    _scheduleProbe(force: true);
+    if (!_nativeReady && !b.starting && !b.busy && !b.switchingProfile) {
+      unawaited(b.refresh());
     }
   }
 
   @override
   void dispose() {
     _generation++;
+    WidgetsBinding.instance.removeObserver(this);
     _probeTimer?.cancel();
     _unsubscribe(b);
     super.dispose();
@@ -199,7 +260,13 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
       syncing: b.syncRunning.value,
       switchingProfile: b.switchingProfile,
       repairRequired: b.details?.repairRequired ?? false,
-      probeFailed: _probeError != null,
+      probeFailed:
+          _probeError != null ||
+          (!_nativeReady &&
+              !b.busy &&
+              b.error != null &&
+              !isSilentError(b.error) &&
+              b.runtime?.mode == vault.Mode.syncing),
     );
     final hasLibrary =
         status == LibraryBootstrapStage.ready ||
@@ -216,14 +283,26 @@ class _InitialLibraryGateState extends State<InitialLibraryGate> {
           : InitialLibraryScreen(
               key: ValueKey(status),
               stage: status,
+              errorDescription: status == LibraryBootstrapStage.syncError
+                  ? userErrorMessage(_probeError ?? b.error)
+                  : null,
               onRetry:
-                  status == LibraryBootstrapStage.offline ||
-                      status == LibraryBootstrapStage.syncError
+                  !b.starting &&
+                      !b.busy &&
+                      !b.switchingProfile &&
+                      (status == LibraryBootstrapStage.offline ||
+                          status == LibraryBootstrapStage.syncError ||
+                          status.isWaiting)
                   ? _retry
                   : null,
-              onLogin: status == LibraryBootstrapStage.connectingTelegram
+              onLogin:
+                  status == LibraryBootstrapStage.connectingTelegram &&
+                      !b.starting &&
+                      !b.busy &&
+                      !b.switchingProfile
                   ? _login
                   : null,
+              onCancel: b.canCancel ? b.cancel : null,
             ),
     );
   }
@@ -235,11 +314,15 @@ class InitialLibraryScreen extends StatelessWidget {
     required this.stage,
     this.onRetry,
     this.onLogin,
+    this.errorDescription,
+    this.onCancel,
   });
 
   final LibraryBootstrapStage stage;
   final VoidCallback? onRetry;
   final VoidCallback? onLogin;
+  final String? errorDescription;
+  final VoidCallback? onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -271,7 +354,7 @@ class InitialLibraryScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: KiyoraMetrics.space12),
                   Text(
-                    stage.description,
+                    errorDescription ?? stage.description,
                     style: Theme.of(context).textTheme.bodyMedium
                         ?.copyWith(color: KiyoraColors.of(context).secondary),
                     textAlign: TextAlign.center,
@@ -293,6 +376,13 @@ class InitialLibraryScreen extends StatelessWidget {
                             ? 'Повторить попытку'
                             : 'Войти в Telegram',
                       ),
+                    ),
+                  ],
+                  if (onCancel != null) ...[
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    TextButton(
+                      onPressed: onCancel,
+                      child: const Text('Отменить'),
                     ),
                   ],
                 ],

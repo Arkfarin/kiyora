@@ -777,6 +777,64 @@ async fn failed_initial_snapshot_can_resume_same_channel_without_duplicate_init(
 }
 
 #[tokio::test]
+async fn interrupted_snapshot_publication_keeps_unknown_send_journal_across_restart() {
+    let b = binding();
+    let server = FakeServer::new(b.chat_id, b.owner_id);
+    let transport = server.client().unwrap();
+    let cancel = CancellationToken::new();
+    transport
+        .send_text(
+            b.chat_id,
+            encode_text(&Record::Init(VaultInit {
+                vault_id: b.vault_id,
+                owner_telegram_user_id: b.owner_id,
+                created_by: "kiyora".into(),
+                created_at_utc: "2026-10-21T00:00:00Z".into(),
+            }))
+            .unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault.sqlite");
+    let mut first = SyncEngine::new(
+        transport,
+        Database::open(&path, b).unwrap(),
+        "desktop".into(),
+    );
+    server
+        .set_faults(Faults {
+            document_timeout_before_send: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(first.initialize(&cancel).await.is_err());
+    assert_eq!(first.mode(), RuntimeMode::Reconnecting);
+    let before = server.messages().unwrap();
+    assert!(
+        first
+            .local_setting("initialization.publication.v1".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(first);
+    let mut restarted = SyncEngine::new(
+        server.client().unwrap(),
+        Database::open(&path, b).unwrap(),
+        "desktop".into(),
+    );
+    assert!(restarted.initialize(&cancel).await.is_err());
+    assert_ne!(restarted.mode(), RuntimeMode::OnlineReady);
+    assert_eq!(
+        server.messages().unwrap(),
+        before,
+        "ambiguous send must not be repeated"
+    );
+}
+
+#[tokio::test]
 async fn gc_preserves_media_notes_new_events_and_resumes_after_delete_ack_loss() {
     let (server, mut a) = setup().await;
     let cancel = CancellationToken::new();

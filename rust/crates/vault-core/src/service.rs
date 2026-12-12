@@ -362,7 +362,15 @@ impl VaultService {
         context: Context,
         events: EventBus,
     ) -> Self {
-        Self::start_inner(engine, context, events, None, Arc::new(|| None))
+        Self::start_inner(
+            engine,
+            context,
+            events,
+            None,
+            Arc::new(|| None),
+            false,
+            false,
+        )
     }
     pub fn start_with_cache<T: Telegram + Clone + 'static>(
         engine: SyncEngine<T>,
@@ -370,7 +378,15 @@ impl VaultService {
         events: EventBus,
         cache: vault_media::CacheManager,
     ) -> Self {
-        Self::start_inner(engine, context, events, Some(cache), Arc::new(|| None))
+        Self::start_inner(
+            engine,
+            context,
+            events,
+            Some(cache),
+            Arc::new(|| None),
+            false,
+            false,
+        )
     }
     pub fn start_td_with_cache(
         engine: SyncEngine<TdTransport>,
@@ -378,8 +394,26 @@ impl VaultService {
         events: EventBus,
         cache: vault_media::CacheManager,
     ) -> Self {
+        Self::start_td_with_creation_recovery(engine, context, events, cache, false, false)
+    }
+    pub(crate) fn start_td_with_creation_recovery(
+        engine: SyncEngine<TdTransport>,
+        context: Context,
+        events: EventBus,
+        cache: vault_media::CacheManager,
+        resume_creation: bool,
+        defer_creation: bool,
+    ) -> Self {
         let gate = native_connection_gate(engine.transport());
-        Self::start_inner(engine, context, events, Some(cache), gate)
+        Self::start_inner(
+            engine,
+            context,
+            events,
+            Some(cache),
+            gate,
+            resume_creation,
+            defer_creation,
+        )
     }
     fn start_inner<T: Telegram + Clone + 'static>(
         engine: SyncEngine<T>,
@@ -387,6 +421,8 @@ impl VaultService {
         events: EventBus,
         cache: Option<vault_media::CacheManager>,
         connection_gate: ConnectionGate,
+        resume_creation: bool,
+        defer_creation: bool,
     ) -> Self {
         context.vault_id = Some(engine.binding().vault_id);
         let device_id = engine.device_id().to_owned();
@@ -438,6 +474,8 @@ impl VaultService {
             download_wake.clone(),
             download_ready_tx,
             connection_gate,
+            resume_creation,
+            defer_creation,
         ));
         Self {
             context,
@@ -1502,8 +1540,47 @@ async fn run<T: Telegram + Clone + 'static>(
     download_wake: Arc<tokio::sync::Notify>,
     download_ready: watch::Sender<bool>,
     connection_gate: ConnectionGate,
+    resume_creation: bool,
+    defer_creation: bool,
 ) {
-    if cache.is_some() {
+    let mut last_cursor = ProjectionObservation::default();
+    let mut retry: Option<tokio::time::Instant> = None;
+    let mut backoff = Duration::from_secs(2);
+    let mut listening = true;
+    if let Err(error) = engine.reconcile_interrupted_commands().await {
+        events.emit(&context, EventData::Warning(error.into()));
+        closed.send_replace(true);
+        return;
+    }
+    let mut initial_sync_pending = true;
+    if !defer_creation {
+        background_sync(
+            &mut engine,
+            &cancel,
+            &context,
+            &events,
+            &status,
+            &connection_gate,
+            &mut initial_sync_pending,
+            resume_creation,
+            &favorite_wake,
+        )
+        .await;
+    }
+    refresh(
+        &mut engine,
+        &context,
+        &events,
+        &status,
+        &mut last_cursor,
+        &connection_gate,
+    )
+    .await;
+    // A freshly created channel has no older offline transfers to restore.
+    // Its explicit Initialize request must reach the actor immediately; on
+    // normal startups restore the durable download queue after the initial
+    // reconciliation has finished and the runtime is already published.
+    if cache.is_some() && !defer_creation {
         recover_downloads(
             &engine,
             &downloads,
@@ -1515,39 +1592,32 @@ async fn run<T: Telegram + Clone + 'static>(
         .await;
     }
     download_ready.send_replace(true);
-    let mut last_cursor = ProjectionObservation::default();
-    let mut retry: Option<tokio::time::Instant> = None;
-    let mut backoff = Duration::from_secs(2);
-    let mut listening = true;
-    let import_storage = crate::imports::open_storage(&engine).await;
-    if let Err(error) = &import_storage {
-        events.emit(&context, EventData::Warning(error.clone()));
-    }
-    if let Err(error) = engine.reconcile_interrupted_commands().await {
-        events.emit(&context, EventData::Warning(error.into()));
-        closed.send_replace(true);
-        return;
-    }
-    let mut initial_sync_pending = true;
-    background_sync(
-        &mut engine,
-        &cancel,
-        &context,
-        &events,
-        &status,
-        &connection_gate,
-        &mut initial_sync_pending,
-    )
-    .await;
-    refresh(
-        &mut engine,
-        &context,
-        &events,
-        &status,
-        &mut last_cursor,
-        &connection_gate,
-    )
-    .await;
+    let import_storage = Arc::new(tokio::sync::OnceCell::new());
+    // Recover completed import journals after the mandatory vault proof. A
+    // competing import request joins this same cell, so cleanup never runs
+    // twice, and an idle startup does not hold up playback or navigation.
+    // Brand-new channels cannot have a prior import journal.
+    let import_recovery = (!defer_creation).then(|| {
+        let reader_engine = SyncEngine::with_projection(
+            engine.transport().clone(),
+            engine.reader(),
+            engine.device_id().to_owned(),
+        );
+        let cell = import_storage.clone();
+        let recovery_events = events.clone();
+        let recovery_context = context.clone();
+        let recovery_cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = recovery_cancel.cancelled() => {},
+                storage = cell.get_or_init(|| crate::imports::open_storage(&reader_engine)) => {
+                    if let Err(error) = storage {
+                        recovery_events.emit(&recovery_context, EventData::Warning(error.clone()));
+                    }
+                }
+            }
+        })
+    });
     schedule_retry(
         status.borrow().mode,
         connection_gate().is_some(),
@@ -1633,6 +1703,9 @@ async fn run<T: Telegram + Clone + 'static>(
                 if !background_download && let Err(error)=&result {events.emit(&context,EventData::Warning(error.clone()));}
                 if result.is_ok() && engine.mode() == RuntimeMode::OnlineReady {
                     initial_sync_pending = false;
+                    if matches!(&result, Ok(VaultResponse::Synced | VaultResponse::Initialized)) {
+                        favorite_wake.notify_one();
+                    }
                 }
                 if result.is_ok() && let Some(config) = new_maintenance {
                     maintenance = config;
@@ -1678,7 +1751,7 @@ async fn run<T: Telegram + Clone + 'static>(
                     tokio::select!{_=cancel.cancelled()=>break,_=tokio::time::sleep(Duration::from_millis(40))=>{}}
                     while updates.try_recv().is_ok() {}
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
-                    background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
+                    background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending,resume_creation,&favorite_wake).await;
                     refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
                     next_maintenance = maintenance_after_activity(&maintenance, last_activity);
                     schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
@@ -1686,7 +1759,7 @@ async fn run<T: Telegram + Clone + 'static>(
             },
             _=tokio::time::sleep_until(deadline),if retry.is_some()=>{
                 retry = None;
-                background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending).await;
+                background_sync(&mut engine,&cancel,&context,&events,&status,&connection_gate,&mut initial_sync_pending,resume_creation,&favorite_wake).await;
                 refresh(&mut engine,&context,&events,&status,&mut last_cursor,&connection_gate).await;
                 next_maintenance = maintenance_after_activity(&maintenance, last_activity);
                 schedule_retry(status.borrow().mode,connection_gate().is_some(),&mut retry,&mut backoff);
@@ -1734,6 +1807,9 @@ async fn run<T: Telegram + Clone + 'static>(
                 }
             }
         }
+    }
+    if let Some(recovery) = import_recovery {
+        recovery.abort();
     }
     if let Ok(mut downloads) = downloads.lock() {
         for job in downloads
@@ -2110,6 +2186,7 @@ fn report_background_error(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn background_sync<T: Telegram>(
     engine: &mut SyncEngine<T>,
     cancel: &CancellationToken,
@@ -2118,6 +2195,8 @@ async fn background_sync<T: Telegram>(
     status: &watch::Sender<Status>,
     connection_gate: &ConnectionGate,
     initial_sync_pending: &mut bool,
+    resume_creation: bool,
+    favorite_wake: &tokio::sync::Notify,
 ) {
     if cancel.is_cancelled() || connection_gate().is_some() {
         return;
@@ -2130,7 +2209,9 @@ async fn background_sync<T: Telegram>(
     status.send_replace(syncing.clone());
     events.emit(context, EventData::Runtime(syncing));
     events.emit(context, EventData::Sync { running: true });
-    let result = if *initial_sync_pending {
+    let result = if *initial_sync_pending && resume_creation {
+        engine.initialize(cancel).await
+    } else if *initial_sync_pending {
         engine.sync(cancel).await
     } else {
         engine.catch_up(cancel).await
@@ -2139,11 +2220,7 @@ async fn background_sync<T: Telegram>(
     report_background_error(result, engine.mode(), context, events);
     if synchronized {
         *initial_sync_pending = false;
-        // The transport can drop between reconciliation and the outbox drain.
-        if connection_gate().is_none() && engine.mode() == RuntimeMode::OnlineReady {
-            let result = engine.flush_local_favorites(cancel).await;
-            report_background_error(result, engine.mode(), context, events);
-        }
+        favorite_wake.notify_one();
     }
     events.emit(context, EventData::Sync { running: false });
 }
@@ -2244,9 +2321,27 @@ async fn handle<T: Telegram + Clone + 'static>(
     events: &EventBus,
     cache: Option<&vault_media::CacheManager>,
     downloads: &Downloads,
-    import_storage: &Result<crate::imports::Storage, ApiError>,
+    import_storage: &tokio::sync::OnceCell<Result<crate::imports::Storage, ApiError>>,
     playback_lane: Option<&mut PlaybackLane<'_>>,
 ) -> Result<VaultResponse, ApiError> {
+    let unavailable = Err(ApiError::new(ErrorCode::Storage));
+    let import_storage = if matches!(
+        &request,
+        VaultRequest::ResumeImport { .. }
+            | VaultRequest::ListImportPreviews
+            | VaultRequest::PreviewImport { .. }
+            | VaultRequest::DiscardImportPreview { .. }
+            | VaultRequest::ImportPrepared { .. }
+            | VaultRequest::RewriteTrack { .. }
+            | VaultRequest::Import { .. }
+            | VaultRequest::ImportIncomingAudio { .. }
+    ) {
+        import_storage
+            .get_or_init(|| crate::imports::open_storage(engine))
+            .await
+    } else {
+        &unavailable
+    };
     Ok(match request {
         VaultRequest::GetMaintenanceConfig => {
             VaultResponse::MaintenanceConfig(crate::maintenance::load(engine).await?)
@@ -2293,11 +2388,7 @@ async fn handle<T: Telegram + Clone + 'static>(
         }
         VaultRequest::Sync => {
             events.emit(context, EventData::Sync { running: true });
-            let r = async {
-                engine.sync(cancel).await?;
-                engine.flush_local_favorites(cancel).await
-            }
-            .await;
+            let r = engine.sync(cancel).await;
             events.emit(context, EventData::Sync { running: false });
             r?;
             VaultResponse::Synced
@@ -3276,6 +3367,106 @@ mod playback_lane_tests {
     }
 
     #[tokio::test]
+    async fn empty_new_vault_initializes_and_reopens_without_republishing() {
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        let server = FakeServer::new(binding.chat_id, binding.owner_id);
+        let cancel = CancellationToken::new();
+        server
+            .client()
+            .unwrap()
+            .send_text(
+                binding.chat_id,
+                encode_text(&Record::Init(VaultInit {
+                    vault_id: binding.vault_id,
+                    owner_telegram_user_id: binding.owner_id,
+                    created_by: "kiyora".into(),
+                    created_at_utc: "2026-10-21T00:00:00Z".into(),
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        let engine = SyncEngine::new(
+            server.client().unwrap(),
+            Database::memory(binding).unwrap(),
+            "first-run".into(),
+        );
+        // A fresh create is explicitly initialized by its caller. The actor
+        // must not attempt a competing background sync or await empty-track
+        // events that will never be emitted.
+        let service = VaultService::start_inner(
+            engine,
+            startup_context(),
+            EventBus::default(),
+            None,
+            Arc::new(|| None),
+            true,
+            true,
+        );
+        assert!(matches!(
+            service
+                .request(VaultRequest::Initialize, &cancel)
+                .await
+                .unwrap(),
+            VaultResponse::Initialized
+        ));
+        wait_for_mode(&service, RuntimeMode::OnlineReady).await;
+        assert!(
+            service
+                .reader()
+                .library(None, 0, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let commit = service.status().vault.unwrap().verified_commit_id.unwrap();
+        let reader = service.reader();
+        service.shutdown().await.unwrap();
+
+        // A restart with an uncleared durable creation intent must audit the
+        // existing commit, keep the empty projection, and never create an Init.
+        let reopened_engine =
+            SyncEngine::with_projection(server.client().unwrap(), reader, "restart".into());
+        let reopened = VaultService::start_inner(
+            reopened_engine,
+            startup_context(),
+            EventBus::default(),
+            None,
+            Arc::new(|| None),
+            true,
+            false,
+        );
+        wait_for_mode(&reopened, RuntimeMode::OnlineReady).await;
+        assert_eq!(
+            reopened.status().vault.unwrap().verified_commit_id,
+            Some(commit)
+        );
+        assert!(
+            reopened
+                .reader()
+                .library(None, 0, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            server
+                .messages()
+                .unwrap()
+                .iter()
+                .filter(|message| matches!(message.record().unwrap(), Some(Record::Init(_))))
+                .count(),
+            1
+        );
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn startup_waits_for_connection_without_blocking_local_library() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (server, engine, track_id) = startup_fixture().await;
@@ -3289,7 +3480,8 @@ mod playback_lane_tests {
         };
         let bus = EventBus::default();
         let mut events = bus.subscribe();
-        let service = VaultService::start_inner(engine, startup_context(), bus, None, gate);
+        let service =
+            VaultService::start_inner(engine, startup_context(), bus, None, gate, false, false);
         wait_for_mode(&service, RuntimeMode::Reconnecting).await;
         assert_eq!(
             service.reader().library(None, 0, 1).await.unwrap()[0].track_id,
@@ -3324,6 +3516,38 @@ mod playback_lane_tests {
         server.emit_update(Update::Connected).unwrap();
         wait_for_mode(&service, RuntimeMode::OnlineReady).await;
         assert!(server.history_calls().unwrap() > initial_history_calls);
+        // The mandatory server audit is allowed to report READY before the
+        // durable local favorites outbox finishes. Observe its completion via
+        // service events rather than requiring the UI transition to wait.
+        let mut received = drain_events(&mut events);
+        if service
+            .reader()
+            .command(op_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status
+            != vault_db::CommandStatus::Applied
+        {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    received.push(events.recv().await.unwrap().data);
+                    if service
+                        .reader()
+                        .command(op_id)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status
+                        == vault_db::CommandStatus::Applied
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the local favorites outbox should drain after readiness");
+        }
         assert_eq!(
             service
                 .reader()
@@ -3334,7 +3558,7 @@ mod playback_lane_tests {
                 .status,
             vault_db::CommandStatus::Applied
         );
-        let received = drain_events(&mut events);
+        received.extend(drain_events(&mut events));
         assert!(
             received
                 .iter()

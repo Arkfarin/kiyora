@@ -72,6 +72,26 @@ fn default_cache_quota() -> u64 {
     10 * 1024 * 1024 * 1024
 }
 impl ProfileConfig {
+    fn saved_discovery_hint(
+        &self,
+        owner: vault_domain::UserId,
+    ) -> Option<vault_telegram::SavedVault> {
+        self.binding
+            .filter(|binding| binding.owner_id == owner)
+            .map(|binding| vault_telegram::SavedVault {
+                chat_id: binding.chat_id,
+                owner_id: binding.owner_id,
+                vault_id: binding.vault_id,
+                init_message_id: self.init_message_id,
+            })
+            .or_else(|| {
+                self.discovery_hints
+                    .iter()
+                    .rev()
+                    .find(|hint| hint.owner_id == owner)
+                    .copied()
+            })
+    }
     fn remember_discovered_vault(&mut self, candidate: &vault_telegram::VaultCandidate) {
         self.discovery_hints
             .retain(|hint| hint.chat_id != candidate.channel.chat_id);
@@ -550,10 +570,13 @@ impl Backend {
         .map_err(|_| ApiError::new(ErrorCode::Internal))?
     }
     pub async fn runtime_status(&self) -> Result<Status, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let s = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+        if let Err(error) = finalize_verified_creation(s) {
+            self.events.emit(&s.context, EventData::Warning(error));
+        }
         Ok(s.service
             .as_ref()
             .map(VaultService::status)
@@ -689,7 +712,7 @@ impl Backend {
                 .map_err(|_| ApiError::new(ErrorCode::Internal))??;
             s.reader = Some(ProjectionReader::new(db));
             s.repair_required = false;
-            start_session_service(s, s.context.clone(), &events);
+            start_session_service(s, s.context.clone(), &events, false);
             Ok(result)
         })
         .await
@@ -2147,12 +2170,7 @@ impl Backend {
                 .native
                 .as_ref()
                 .ok_or_else(|| ApiError::new(ErrorCode::AuthRequired))?;
-            let saved = s.config.binding.map(|b| vault_telegram::SavedVault {
-                chat_id: b.chat_id,
-                owner_id: b.owner_id,
-                vault_id: b.vault_id,
-                init_message_id: s.config.init_message_id,
-            });
+            let saved = s.config.saved_discovery_hint(owner);
             (
                 native.transport.clone(),
                 owner,
@@ -2544,7 +2562,10 @@ impl Backend {
                 binding,
             )?));
         }
-        self.start_service(s, s.context.clone());
+        start_session_service(s, s.context.clone(), &self.events, true);
+        if let Ok(mut access) = self.job_access.lock() {
+            *access = Some((s.context.clone(), s.jobs.clone()));
+        }
         Ok(())
     }
 
@@ -2563,9 +2584,7 @@ impl Backend {
                 "creation cannot be completed until the snapshot and server head are verified",
             ));
         }
-        // Clear only after verified synchronization; failures keep the intent.
-        s.config.creation = None;
-        save_config(&s.lease, &s.config)
+        finalize_verified_creation(s)
     }
     async fn owner(&self, session_id: Uuid) -> Result<vault_domain::UserId, ApiError> {
         let g = self.session.lock().await;
@@ -2591,7 +2610,7 @@ impl Backend {
             .clone())
     }
     fn start_service(&self, s: &mut Session, context: Context) -> Status {
-        let status = start_session_service(s, context, &self.events);
+        let status = start_session_service(s, context, &self.events, false);
         if let Ok(mut access) = self.job_access.lock() {
             *access = Some((s.context.clone(), s.jobs.clone()));
         }
@@ -3088,7 +3107,7 @@ async fn activate_session(
         native.activated = true;
     }
     if s.config.binding.is_some() && s.reader.is_some() && s.service.is_none() {
-        start_session_service(s, s.context.clone(), events);
+        start_session_service(s, s.context.clone(), events, false);
     } else if first && s.service.is_none() {
         events.emit(
             &s.context,
@@ -3106,7 +3125,39 @@ async fn activate_session(
     Ok(())
 }
 
-fn start_session_service(s: &mut Session, mut context: Context, events: &EventBus) -> Status {
+// A failed config write leaves the intent available for a subsequent recovery.
+fn finalize_verified_creation(s: &mut Session) -> Result<(), ApiError> {
+    let Some(intent) = &s.config.creation else {
+        return Ok(());
+    };
+    let Some(binding) = s.config.binding else {
+        return Ok(());
+    };
+    if intent.vault_id != binding.vault_id || intent.chat_id != Some(binding.chat_id) {
+        return Err(ApiError::new(ErrorCode::Conflict));
+    }
+    let verified = s.service.as_ref().is_some_and(|service| {
+        let status = service.status();
+        status.mode == RuntimeMode::OnlineReady
+            && status.vault.is_some_and(|vault| {
+                vault.vault_id == binding.vault_id && vault.verified_commit_id.is_some()
+            })
+    });
+    if verified {
+        let mut config = s.config.clone();
+        config.creation = None;
+        save_config(&s.lease, &config)?;
+        s.config = config;
+    }
+    Ok(())
+}
+
+fn start_session_service(
+    s: &mut Session,
+    mut context: Context,
+    events: &EventBus,
+    defer_creation: bool,
+) -> Status {
     if let Some(service) = &s.service {
         return service.status();
     }
@@ -3118,11 +3169,22 @@ fn start_session_service(s: &mut Session, mut context: Context, events: &EventBu
                 reader,
                 s.config.device_id.clone(),
             );
-            let service = VaultService::start_td_with_cache(
+            // A matching durable creation intent proves this is our unfinished
+            // publication. An ordinary attached vault must only be audited.
+            let resume_creation = s.config.creation.as_ref().is_some_and(|intent| {
+                s.config.binding.is_some_and(|binding| {
+                    intent.vault_id == binding.vault_id
+                        && intent.chat_id == Some(binding.chat_id)
+                        && s.config.init_message_id.is_some()
+                })
+            });
+            let service = VaultService::start_td_with_creation_recovery(
                 engine,
                 context.clone(),
                 events.clone(),
                 s.cache.clone(),
+                resume_creation,
+                defer_creation && resume_creation,
             );
             let status = service.status();
             s.service = Some(service);
@@ -3784,6 +3846,10 @@ mod discovery_config_tests {
         };
         config.remember_discovered_vault(&candidate);
         assert_eq!(config.init_message_id, Some(candidate.init_message_id));
+        assert_eq!(
+            config.saved_discovery_hint(owner).unwrap().chat_id,
+            binding.chat_id
+        );
         for n in 101..301 {
             candidate.channel.chat_id = ChatId::new(-n).unwrap();
             candidate.init.vault_id = Uuid::from_u128(n as u128);
@@ -3796,6 +3862,17 @@ mod discovery_config_tests {
         assert!(bytes.len() < 16 * 1024);
         let restored: ProfileConfig = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored.discovery_hints.len(), 40);
+        let mut unbound = restored;
+        unbound.binding = None;
+        assert_eq!(
+            unbound.saved_discovery_hint(owner).unwrap().chat_id,
+            candidate.channel.chat_id
+        );
+        assert!(
+            unbound
+                .saved_discovery_hint(UserId::new(43).unwrap())
+                .is_none()
+        );
         assert!(ProfileConfig::fresh().discovery_hints.is_empty());
     }
 }

@@ -280,9 +280,17 @@ class BackendController extends ChangeNotifier {
     final id = sessionId;
     final info = await vault.sessionDetails(sessionId: id);
     if (epoch != _epoch) return BigInt.zero;
+    if (info.session.sessionId != id) {
+      throw StateError('The active profile changed while refreshing');
+    }
+    final bindingChanged = session != info.session;
+    final creationChanged = details?.creation != info.creation;
     details = info;
     playbackVolume.value = info.playbackVolume.clamp(0.0, 1.0);
     session = info.session;
+    // A durable binding/creation intent must be visible even when a later
+    // projection or playback query fails. The retry can then safely resume it.
+    if (bindingChanged || creationChanged) notifyListeners();
     BigInt watermark = BigInt.parse(info.eventSequence);
     if (info.session.vaultId != null) {
       final marker = await api.projectionMarker(sessionId: id);
@@ -290,16 +298,21 @@ class BackendController extends ChangeNotifier {
       watermark = BigInt.parse(marker.sequence);
       session = marker.session;
     }
-    final state = await api.playback(sessionId: id);
-    final queued = await api.queue(sessionId: id, offset: 0, limit: 1);
     final status = await vault.status();
     if (epoch != _epoch) return BigInt.zero;
     if (status.session.sessionId != id) {
       throw StateError('The active profile changed while refreshing');
     }
+    final runtimeChanged = runtime != status || session != status.session;
+    runtime = status;
+    session = status.session;
+    syncRunning.value = status.mode == vault.Mode.syncing;
+    if (runtimeChanged) notifyListeners();
+    final state = await api.playback(sessionId: id);
+    final queued = await api.queue(sessionId: id, offset: 0, limit: 1);
+    if (epoch != _epoch) return BigInt.zero;
     playback.value = state;
     queue.value = queued.queue;
-    runtime = status;
     // An unconnected profile is valid and must still show onboarding.
     if (info.connection != 'not_started') {
       try {
@@ -339,6 +352,9 @@ class BackendController extends ChangeNotifier {
           case api.Change_Runtime(:final state):
             runtime = state;
             session = state.session;
+            // Runtime is the durable state; a missed Sync(false) must not
+            // keep a newly created empty library behind the bootstrap gate.
+            syncRunning.value = state.mode == vault.Mode.syncing;
             notifyListeners();
           case api.Change_AuthChanged():
             // A slow Telegram authorization lookup must not pause consumption
@@ -675,6 +691,40 @@ class BackendController extends ChangeNotifier {
   }
 
   Future<void> refresh() => action(_resubscribe);
+
+  /// Creation/attachment can change the vault within the same profile session.
+  /// Reconcile even when the runtime event was missed or the command failed
+  /// after persisting a creation intent. Never automatically repeat a create.
+  Future<void> operateVault(
+    Future<vault.Status> Function(String sessionId, auth.Operation operation)
+    command,
+  ) => operate((operation) async {
+    final id = sessionId;
+    try {
+      final status = await command(id, operation);
+      if (_closing || session?.sessionId != id) return;
+      if (status.session.sessionId != id) {
+        throw StateError('The active profile changed while updating the vault');
+      }
+      // Retain the verified binding even if the subsequent subscription fails.
+      if (!hasLibrary && status.session.vaultId != null) {
+        session = status.session;
+        runtime = status;
+        syncRunning.value = status.mode == vault.Mode.syncing;
+        notifyListeners();
+      }
+    } catch (_) {
+      if (!_closing && session?.sessionId == id) {
+        try {
+          await _resubscribe();
+        } catch (_) {
+          // Keep the original command failure; feed recovery is independent.
+        }
+      }
+      rethrow;
+    }
+    if (!_closing && session?.sessionId == id) await _resubscribe();
+  });
 
   /// Ordered, bounded interactive commands use a separate lane from imports,
   /// Telegram authentication, sync and other long-running cancellable work.

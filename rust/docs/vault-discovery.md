@@ -21,11 +21,12 @@ messages and raw JSON protocol-1 markers remain readable.
    and re-read its VaultInit. Validate both its owner and saved vault UUID. A
    valid saved vault is returned immediately, even if renamed or archived.
 3. Otherwise call `searchChats` and `searchChatsOnServer` for both
-   `kiyora.<user-id>` and the current default title `Kiyora Music Vault`, with
+   `kiyora.<user-id>` and the broader brand query `Kiyora`, with
    `searchChatTypeFilterChannel` and a limit of 20 for each call. Deduplicate
-   by chat ID; inspect at most 40 search results per title. Local title
-   filtering accepts the default title and legacy case/separator differences
-   and suffixes (`KIYORA . 42.backup`), but not a different user ID
+   by chat ID; inspect at most 40 search results per query. Local title
+   filtering accepts `Kiyora Music Vault`, `Kiyora Vault`, historical
+   `Kiyora Valut`, and legacy owner-specific case/separator differences and
+   suffixes (`KIYORA . 42.backup`), but not a different user ID
    (`kiyora.420`). No history is read before this filter and
    channel/ownership/privacy validation pass.
 4. Find and validate VaultInit in this order: saved `getMessage` ID, newest
@@ -61,19 +62,25 @@ field index or proof that no other service message exists.
 `--deep` also enumerates main and archived lists, regardless of channel titles.
 It continues after validating a saved vault so other vaults can be listed.
 
-`getChats` has no offset and can itself load more chats in the pinned API, so
-neither discovery mode calls it. The receive worker passively remembers IDs from
-`updateNewChat` / `updateChatPosition`, without issuing requests. Deep discovery
-first checks this cache, then calls `loadChats` in pages of at most 100 for main
-and archive. Each page updates the cache before its request reply. This also
-covers previously loaded chats and repeated discoveries without dependence on
-a lossy broadcast consumer. A 404 from `loadChats` means that list is exhausted.
+First, a global `searchMessages` query for `VAULT_INIT` supplies additional
+title-independent channel hints, which must pass the same ownership, privacy
+and protocol validation as every other result. Then `loadChats` pages through
+**archive first**, followed by the main list, in batches of at most 100.
+TDLib's `getChats` snapshot reconciles the loaded prefix of each list with
+updates remembered by the receive worker (`updateNewChat`, chat position,
+last-message and draft updates). This prevents missed broadcasts or silently
+absent updates from hiding older chats. The snapshots have no offset and are
+bounded; a 404 from `loadChats` means the list is exhausted. Search and list
+results are deduplicated before reading candidate history.
 Known ordinary chat types are excluded from the candidate cache; unknown types
 are still checked. Chat IDs are deduplicated. An exhausted budget, malformed update or failed
 request makes the report incomplete, rather than claiming the scan succeeded.
 
-Personal chats and groups are excluded before reading history. Only private
-channels owned by the current account with one member/admin, no public username,
+Personal chats and groups are excluded before reading history. Protocol v1
+Vault messages are trusted only when posted by the channel itself; ordinary
+private/basic groups do not provide that same authenticated channel-post
+signature and cannot be safely attached as v1 Vaults. Only private channels
+owned by the current account with one member/admin, no public username,
 no linked chat/location and no auto-delete pass the existing protocol's checks.
 After marker hints fail, this explicit mode permits a full history traversal,
 limited to 1,000 pages / 100,000 messages per channel. It validates the scanned
@@ -97,9 +104,15 @@ attach. Discovery does not alter pins or the VaultInit wire format.
 ### Application onboarding
 
 The automatic application search also performs a bounded title-independent
-enumeration (up to 32 loads per list, 400 possible channel IDs, 60 seconds).
-Ordinary chats no longer consume the candidate budget. If the main list
-reaches its page limit, the archive is still checked. Incomplete reports never
+enumeration (up to 32 loads per list, 400 possible channel IDs, 60 seconds),
+including `getChats` list snapshots and up to four pages of indexed global
+`VAULT_INIT` message hints. Ordinary chats do not consume the candidate budget.
+The archive is checked first, with 200 of the 400 candidate slots reserved for
+the main list. Unused slots are then reused for deferred archive candidates,
+so either list can still yield matching Vaults when the other is unusually
+large. Global message hints are deduplicated across pages; two independently
+verified distinct `VAULT_INIT` records in one channel are treated as ambiguous.
+Incomplete reports never
 claim that no vault exists. If no candidate was returned, the application may
 offer a separate empty vault only with explicit confirmation; discovery itself
 remains read-only, and connection failures do not authorize creation.

@@ -101,11 +101,14 @@ impl Backend {
         }
     }
     pub async fn session_info(&self, session_id: Uuid) -> Result<SessionInfo, ApiError> {
-        let guard = self.session.lock().await;
+        let mut guard = self.session.lock().await;
         let s = guard
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
         check_session(s, session_id)?;
+        if let Err(error) = finalize_verified_creation(s) {
+            self.events.emit(&s.context, EventData::Warning(error));
+        }
         let connection = s.native.as_ref().map(|n| n.client.connection_state());
         let connection = connection
             .as_ref()

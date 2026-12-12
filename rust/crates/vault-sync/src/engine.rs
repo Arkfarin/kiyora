@@ -272,9 +272,15 @@ impl<T: Telegram> SyncEngine<T> {
         changed
     }
     pub(crate) fn fail(&mut self, error: &SyncError) {
-        if let SyncError::Telegram(TelegramError::RateLimited {
+        let telegram = match error {
+            SyncError::Telegram(error) | SyncError::Snapshot(SnapshotError::Telegram(error)) => {
+                Some(error)
+            }
+            _ => None,
+        };
+        if let Some(TelegramError::RateLimited {
             retry_after_seconds,
-        }) = error
+        }) = telegram
         {
             // Never extend an active cooldown when an internal status check
             // encounters the same deadline again.
@@ -284,11 +290,9 @@ impl<T: Telegram> SyncEngine<T> {
             }
         }
         self.full_reconcile_required = true;
-        self.mode = match error {
-            SyncError::Telegram(TelegramError::AuthRequired | TelegramError::Closed) => {
-                RuntimeMode::AuthRequired
-            }
-            SyncError::Telegram(
+        self.mode = match telegram {
+            Some(TelegramError::AuthRequired | TelegramError::Closed) => RuntimeMode::AuthRequired,
+            Some(
                 TelegramError::Timeout
                 | TelegramError::RateLimited { .. }
                 | TelegramError::Cancelled
@@ -299,8 +303,8 @@ impl<T: Telegram> SyncEngine<T> {
                 }
                 | TelegramError::Backpressure,
             ) => RuntimeMode::Reconnecting,
-            SyncError::ReconcileRequired => RuntimeMode::Syncing,
-            SyncError::InitializationRequired => RuntimeMode::Discovering,
+            _ if matches!(error, SyncError::ReconcileRequired) => RuntimeMode::Syncing,
+            _ if matches!(error, SyncError::InitializationRequired) => RuntimeMode::Discovering,
             _ => RuntimeMode::DegradedReadonly,
         }
     }
@@ -709,6 +713,7 @@ impl<T: Telegram> SyncEngine<T> {
     /// Explicit recovery of an empty, unfinished vault. A committed vault always
     /// follows normal sync; it can never be replaced by a new empty projection.
     pub async fn initialize(&mut self, cancel: &CancellationToken) -> Result<(), SyncError> {
+        self.check_rate_limit()?;
         self.mode = RuntimeMode::Syncing;
         let result = self.initialize_inner(cancel).await;
         if let Err(error) = &result {
@@ -771,7 +776,10 @@ impl<T: Telegram> SyncEngine<T> {
         // Check commits before rejecting post-initialization media/events: a
         // previous attempt may have finished and other clients may have written.
         if committed {
-            return self.sync(cancel).await;
+            self.sync(cancel).await?;
+            self.clear_local_setting(KEY.into()).await?;
+            self.report(Operation::Create, Phase::Complete, 1, Some(1));
+            return Ok(());
         }
         let init = init.ok_or(SyncError::InitializationRequired)?;
         if nonempty {
