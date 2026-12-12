@@ -85,12 +85,15 @@ content.TrackDetail _track(String id) => content.TrackDetail(
     year: 2024,
     genre: '',
     trackNumber: 0,
+      trackTotal: 0,
     discNumber: 0,
     bitrate: 320,
     codec: 'MP3',
     composer: '',
     comment: '',
     copyright: '',
+      publisher: '',
+      language: '',
   ),
 );
 

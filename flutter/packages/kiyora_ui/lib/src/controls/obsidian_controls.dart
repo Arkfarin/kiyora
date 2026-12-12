@@ -231,6 +231,10 @@ class ObsidianField extends StatelessWidget {
     this.icon,
     this.enabled = true,
     this.focusNode,
+    this.keyboardType,
+    this.minLines,
+    this.maxLines = 1,
+    this.hint,
   });
   final String label;
   final TextEditingController? controller;
@@ -239,16 +243,24 @@ class ObsidianField extends StatelessWidget {
   final IconData? icon;
   final bool enabled;
   final FocusNode? focusNode;
+  final TextInputType? keyboardType;
+  final int? minLines;
+  final int? maxLines;
+  final String? hint;
   @override
   Widget build(BuildContext context) => TextField(
     controller: controller,
     focusNode: focusNode,
     enabled: enabled,
+    keyboardType: keyboardType,
+    minLines: minLines,
+    maxLines: maxLines,
     onChanged: onChanged,
     autofocus: false,
     decoration: InputDecoration(
       labelText: label,
       errorText: error,
+      hintText: hint,
       prefixIcon: icon == null ? null : Icon(icon),
     ),
   );

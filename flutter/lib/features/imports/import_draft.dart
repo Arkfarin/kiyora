@@ -1,5 +1,6 @@
 import 'dart:convert';
-import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
@@ -7,7 +8,7 @@ import '../../core/bridge/generated/api/imports.dart' as imports;
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
 
 /// Only editor state lives here. Staged audio and import receipts belong to Rust.
-class ImportDraft {
+class ImportDraft extends ChangeNotifier {
   ImportDraft({
     required this.id,
     required this.trackId,
@@ -46,9 +47,16 @@ class ImportDraft {
   bool get locked => request != null || recoveredWithoutRequest;
   bool get applied => command?.state == edits.CommandState.applied;
 
+  /// Editor widgets observe only their own draft. Typing in one track should
+  /// never invalidate the virtualized list of every other imported track.
+  void notifyChanged() => notifyListeners();
+
   void attach(imports.Preview value) {
     preview = value;
-    if (fields.isNotEmpty) return;
+    if (fields.isNotEmpty) {
+      notifyChanged();
+      return;
+    }
     final m = value.metadata;
     fields = {
       'title': m.title,
@@ -58,11 +66,15 @@ class ImportDraft {
       'year': '${m.year}',
       'genre': m.genre,
       'trackNumber': '${m.trackNumber}',
+      'trackTotal': '${m.trackTotal}',
       'discNumber': '${m.discNumber}',
       'composer': m.composer,
       'comment': m.comment,
       'copyright': m.copyright,
+      'publisher': m.publisher,
+      'language': m.language,
     };
+    notifyChanged();
   }
 
   Map<String, Object?> toJson() => {
@@ -129,10 +141,13 @@ class PreparedRequest {
     'year': edit.year,
     'genre': edit.genre,
     'trackNumber': edit.trackNumber,
+    'trackTotal': edit.trackTotal,
     'discNumber': edit.discNumber,
     'composer': edit.composer,
     'comment': edit.comment,
     'copyright': edit.copyright,
+    'publisher': edit.publisher,
+    'language': edit.language,
     'artwork': edit.artwork == null ? null : base64Encode(edit.artwork!),
     'clearArtwork': edit.clearArtwork,
     'clearLyrics': edit.clearLyrics,
@@ -162,10 +177,13 @@ class PreparedRequest {
         year: json['year'] as int?,
         genre: json['genre'] as String?,
         trackNumber: json['trackNumber'] as int?,
+        trackTotal: json['trackTotal'] as int?,
         discNumber: json['discNumber'] as int?,
         composer: json['composer'] as String?,
         comment: json['comment'] as String?,
         copyright: json['copyright'] as String?,
+        publisher: json['publisher'] as String?,
+        language: json['language'] as String?,
         artwork: json['artwork'] == null
             ? null
             : base64Decode(json['artwork'] as String).asUnmodifiableView(),

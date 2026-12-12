@@ -6,6 +6,10 @@ import 'dart:io';
 class ImportDraftStore {
   ImportDraftStore(this.file);
   final File file;
+
+  /// Set from the same platform directory used by UI preferences. Android has
+  /// no reliable HOME/XDG path, so keep recovery data inside private app files.
+  static String? applicationDataDirectory;
   // Session teardown can flush a draft while a new session opens this store.
   // Share the queue by path so neither instance reads stale data or races the
   // other's temporary-file rename. Entries disappear once the queue drains.
@@ -14,9 +18,19 @@ class ImportDraftStore {
 
   factory ImportDraftStore.forProfile(String profile, String? vault) {
     final env = Platform.environment;
-    final root =
-        env['KIYORA_DATA_DIR'] ??
-        '${env['XDG_STATE_HOME'] ?? '${env['HOME']}/.local/state'}/kiyora';
+    final isolated = env['KIYORA_DATA_DIR'];
+    final home = env['HOME'];
+    final stateHome = env['XDG_STATE_HOME'];
+    final root = isolated != null && isolated.isNotEmpty
+        ? isolated
+        : (Platform.isAndroid ? applicationDataDirectory : null) ??
+              (stateHome != null && stateHome.startsWith('/')
+                  ? '$stateHome/kiyora'
+                  : home != null && home.startsWith('/')
+                  ? '$home/.local/state/kiyora'
+                  : throw const FileSystemException(
+                      'Import draft recovery directory unavailable',
+                    ));
     String key(String value) =>
         base64Url.encode(utf8.encode(value)).replaceAll('=', '');
     return ImportDraftStore(

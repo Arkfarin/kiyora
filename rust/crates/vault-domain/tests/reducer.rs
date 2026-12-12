@@ -267,6 +267,9 @@ fn metadata_sources_favorites_settings_and_rejected_outcomes_are_complete() {
         album_artist: Some("Artist".into()),
         year: Some(2026),
         track_number: Some(7),
+        track_total: Some(12),
+        publisher: Some("Independent Label".into()),
+        language: Some("ru".into()),
         ..Default::default()
     };
     assert_eq!(
@@ -274,6 +277,9 @@ fn metadata_sources_favorites_settings_and_rejected_outcomes_are_complete() {
         Outcome::Applied
     );
     assert_eq!(s.tracks[&id(30)].metadata.album, "Album");
+    assert_eq!(s.tracks[&id(30)].metadata.track_total, 12);
+    assert_eq!(s.tracks[&id(30)].metadata.publisher, "Independent Label");
+    assert_eq!(s.tracks[&id(30)].metadata.language, "ru");
     assert_eq!(
         apply(
             &mut s,

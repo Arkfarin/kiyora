@@ -23,12 +23,15 @@ content.TrackDetail _detail({bool complete = true}) => content.TrackDetail(
     year: complete ? 2024 : 0,
     genre: '',
     trackNumber: 0,
+      trackTotal: 0,
     discNumber: 0,
     bitrate: complete ? 320 : 0,
     codec: complete ? 'MP3' : '',
     composer: '',
     comment: '',
     copyright: '',
+      publisher: '',
+      language: '',
   ),
 );
 

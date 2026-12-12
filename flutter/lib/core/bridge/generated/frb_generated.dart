@@ -5805,8 +5805,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Metadata dco_decode_metadata(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 16)
-      throw Exception('unexpected arr length: expect 16 but see ${arr.length}');
+    if (arr.length != 19)
+      throw Exception('unexpected arr length: expect 19 but see ${arr.length}');
     return Metadata(
       title: dco_decode_String(arr[0]),
       artist: dco_decode_String(arr[1]),
@@ -5816,14 +5816,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       year: dco_decode_u_32(arr[5]),
       genre: dco_decode_String(arr[6]),
       trackNumber: dco_decode_u_32(arr[7]),
-      discNumber: dco_decode_u_32(arr[8]),
-      bitrate: dco_decode_u_32(arr[9]),
-      codec: dco_decode_String(arr[10]),
-      composer: dco_decode_String(arr[11]),
-      comment: dco_decode_String(arr[12]),
-      copyright: dco_decode_String(arr[13]),
-      artworkDigest: dco_decode_opt_String(arr[14]),
-      lyricsDigest: dco_decode_opt_String(arr[15]),
+      trackTotal: dco_decode_u_32(arr[8]),
+      discNumber: dco_decode_u_32(arr[9]),
+      bitrate: dco_decode_u_32(arr[10]),
+      codec: dco_decode_String(arr[11]),
+      composer: dco_decode_String(arr[12]),
+      comment: dco_decode_String(arr[13]),
+      copyright: dco_decode_String(arr[14]),
+      publisher: dco_decode_String(arr[15]),
+      language: dco_decode_String(arr[16]),
+      artworkDigest: dco_decode_opt_String(arr[17]),
+      lyricsDigest: dco_decode_opt_String(arr[18]),
     );
   }
 
@@ -5831,8 +5834,8 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   MetadataEdit dco_decode_metadata_edit(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 17)
-      throw Exception('unexpected arr length: expect 17 but see ${arr.length}');
+    if (arr.length != 20)
+      throw Exception('unexpected arr length: expect 20 but see ${arr.length}');
     return MetadataEdit(
       expectedRevision: dco_decode_opt_String(arr[0]),
       title: dco_decode_opt_String(arr[1]),
@@ -5843,14 +5846,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       year: dco_decode_opt_box_autoadd_u_32(arr[6]),
       genre: dco_decode_opt_String(arr[7]),
       trackNumber: dco_decode_opt_box_autoadd_u_32(arr[8]),
-      discNumber: dco_decode_opt_box_autoadd_u_32(arr[9]),
-      composer: dco_decode_opt_String(arr[10]),
-      comment: dco_decode_opt_String(arr[11]),
-      copyright: dco_decode_opt_String(arr[12]),
-      artwork: dco_decode_opt_list_prim_u_8_strict(arr[13]),
-      clearArtwork: dco_decode_bool(arr[14]),
-      lyrics: dco_decode_opt_box_autoadd_lyrics(arr[15]),
-      clearLyrics: dco_decode_bool(arr[16]),
+      trackTotal: dco_decode_opt_box_autoadd_u_32(arr[9]),
+      discNumber: dco_decode_opt_box_autoadd_u_32(arr[10]),
+      composer: dco_decode_opt_String(arr[11]),
+      comment: dco_decode_opt_String(arr[12]),
+      copyright: dco_decode_opt_String(arr[13]),
+      publisher: dco_decode_opt_String(arr[14]),
+      language: dco_decode_opt_String(arr[15]),
+      artwork: dco_decode_opt_list_prim_u_8_strict(arr[16]),
+      clearArtwork: dco_decode_bool(arr[17]),
+      lyrics: dco_decode_opt_box_autoadd_lyrics(arr[18]),
+      clearLyrics: dco_decode_bool(arr[19]),
     );
   }
 
@@ -7879,12 +7885,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_year = sse_decode_u_32(deserializer);
     var var_genre = sse_decode_String(deserializer);
     var var_trackNumber = sse_decode_u_32(deserializer);
+    var var_trackTotal = sse_decode_u_32(deserializer);
     var var_discNumber = sse_decode_u_32(deserializer);
     var var_bitrate = sse_decode_u_32(deserializer);
     var var_codec = sse_decode_String(deserializer);
     var var_composer = sse_decode_String(deserializer);
     var var_comment = sse_decode_String(deserializer);
     var var_copyright = sse_decode_String(deserializer);
+    var var_publisher = sse_decode_String(deserializer);
+    var var_language = sse_decode_String(deserializer);
     var var_artworkDigest = sse_decode_opt_String(deserializer);
     var var_lyricsDigest = sse_decode_opt_String(deserializer);
     return Metadata(
@@ -7896,12 +7905,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       year: var_year,
       genre: var_genre,
       trackNumber: var_trackNumber,
+      trackTotal: var_trackTotal,
       discNumber: var_discNumber,
       bitrate: var_bitrate,
       codec: var_codec,
       composer: var_composer,
       comment: var_comment,
       copyright: var_copyright,
+      publisher: var_publisher,
+      language: var_language,
       artworkDigest: var_artworkDigest,
       lyricsDigest: var_lyricsDigest,
     );
@@ -7919,10 +7931,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_year = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_genre = sse_decode_opt_String(deserializer);
     var var_trackNumber = sse_decode_opt_box_autoadd_u_32(deserializer);
+    var var_trackTotal = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_discNumber = sse_decode_opt_box_autoadd_u_32(deserializer);
     var var_composer = sse_decode_opt_String(deserializer);
     var var_comment = sse_decode_opt_String(deserializer);
     var var_copyright = sse_decode_opt_String(deserializer);
+    var var_publisher = sse_decode_opt_String(deserializer);
+    var var_language = sse_decode_opt_String(deserializer);
     var var_artwork = sse_decode_opt_list_prim_u_8_strict(deserializer);
     var var_clearArtwork = sse_decode_bool(deserializer);
     var var_lyrics = sse_decode_opt_box_autoadd_lyrics(deserializer);
@@ -7937,10 +7952,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       year: var_year,
       genre: var_genre,
       trackNumber: var_trackNumber,
+      trackTotal: var_trackTotal,
       discNumber: var_discNumber,
       composer: var_composer,
       comment: var_comment,
       copyright: var_copyright,
+      publisher: var_publisher,
+      language: var_language,
       artwork: var_artwork,
       clearArtwork: var_clearArtwork,
       lyrics: var_lyrics,
@@ -9998,12 +10016,15 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_u_32(self.year, serializer);
     sse_encode_String(self.genre, serializer);
     sse_encode_u_32(self.trackNumber, serializer);
+    sse_encode_u_32(self.trackTotal, serializer);
     sse_encode_u_32(self.discNumber, serializer);
     sse_encode_u_32(self.bitrate, serializer);
     sse_encode_String(self.codec, serializer);
     sse_encode_String(self.composer, serializer);
     sse_encode_String(self.comment, serializer);
     sse_encode_String(self.copyright, serializer);
+    sse_encode_String(self.publisher, serializer);
+    sse_encode_String(self.language, serializer);
     sse_encode_opt_String(self.artworkDigest, serializer);
     sse_encode_opt_String(self.lyricsDigest, serializer);
   }
@@ -10020,10 +10041,13 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_opt_box_autoadd_u_32(self.year, serializer);
     sse_encode_opt_String(self.genre, serializer);
     sse_encode_opt_box_autoadd_u_32(self.trackNumber, serializer);
+    sse_encode_opt_box_autoadd_u_32(self.trackTotal, serializer);
     sse_encode_opt_box_autoadd_u_32(self.discNumber, serializer);
     sse_encode_opt_String(self.composer, serializer);
     sse_encode_opt_String(self.comment, serializer);
     sse_encode_opt_String(self.copyright, serializer);
+    sse_encode_opt_String(self.publisher, serializer);
+    sse_encode_opt_String(self.language, serializer);
     sse_encode_opt_list_prim_u_8_strict(self.artwork, serializer);
     sse_encode_bool(self.clearArtwork, serializer);
     sse_encode_opt_box_autoadd_lyrics(self.lyrics, serializer);

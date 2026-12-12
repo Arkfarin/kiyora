@@ -2,15 +2,19 @@ import 'dart:async';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
-import '../../core/theme/kiyora_theme.dart';
 import '../../core/bridge/generated/api/jobs.dart' as jobs;
 import '../../core/notifications/user_error.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../library/track_actions.dart';
 import 'import_selection.dart';
+import 'import_draft.dart';
 import 'import_editor.dart';
+import 'import_bulk_editor.dart';
+
+enum _ImportStage { choose, edit }
 
 class ImportView extends StatefulWidget {
   const ImportView({super.key, required this.backend, this.selection});
@@ -26,12 +30,23 @@ class _ImportViewState extends State<ImportView> {
   Timer? _jobsRefreshTimer;
   bool _jobsRefreshRequested = false;
   bool _selecting = false;
+  bool _preparing = false;
+  bool _stopPreparing = false;
+  bool _submittingAll = false;
+  bool _stopSubmitting = false;
+  int _submitted = 0;
+  int _submissionTotal = 0;
+  int _prepared = 0;
+  int _preparationTotal = 0;
+  _ImportStage _stage = _ImportStage.choose;
+  final Set<String> _selectedDraftIds = {};
   late final ImportSelection _selection;
   BackendController get b => widget.backend;
   @override
   void initState() {
     super.initState();
     _selection = widget.selection ?? ImportSelection(b);
+    if (_selection.drafts.isNotEmpty) _stage = _ImportStage.edit;
     _refresh();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && !_selection.restored) _selection.restore();
@@ -99,7 +114,8 @@ class _ImportViewState extends State<ImportView> {
               'wav',
               'aac',
               'aiff',
-              'alac',
+              'aif',
+              'mp4',
             ],
             mimeTypes: ['audio/*'],
           ),
@@ -107,12 +123,87 @@ class _ImportViewState extends State<ImportView> {
       );
       if (files.isEmpty || !mounted) return;
       await _selection.select(files.map((file) => file.path).toList());
+      if (mounted && _selection.files.isNotEmpty) {
+        setState(() => _stage = _ImportStage.edit);
+        unawaited(_prepareAll());
+      }
     } catch (e) {
       await b.action(() async {
         throw e;
       });
     } finally {
       if (mounted) setState(() => _selecting = false);
+    }
+  }
+
+  Future<void> _prepareOne(jobs.ImportFile file) async {
+    await _selection.prepare(file);
+    if (mounted) setState(() => _stage = _ImportStage.edit);
+  }
+
+  Future<void> _prepareAll() async {
+    if (_preparing || _selection.retrying || _selection.files.isEmpty) return;
+    final pending = _selection.files.toList();
+    setState(() {
+      _preparing = true;
+      _stopPreparing = false;
+      _prepared = 0;
+      _preparationTotal = pending.length;
+    });
+    try {
+      for (final file in pending) {
+        if (!mounted || _stopPreparing) break;
+        await _selection.prepare(file);
+        _prepared++;
+        if (_prepared % 16 == 0 || _prepared == pending.length) {
+          if (mounted) setState(() {});
+        }
+        if (_selection.saveError != null) break;
+      }
+    } finally {
+      if (mounted) setState(() => _preparing = false);
+    }
+  }
+
+  Future<void> _bulkEdit(List<ImportDraft> drafts) async {
+    final selected = drafts
+        .where((draft) => _selectedDraftIds.contains(draft.id) && !draft.locked)
+        .toList();
+    if (selected.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (context) =>
+          ImportBulkEditor(selection: _selection, drafts: selected),
+    );
+  }
+
+  Future<void> _submitAll(List<ImportDraft> drafts) async {
+    if (_submittingAll || !canWriteSharedLibrary(b)) return;
+    final pending = drafts
+        .where(
+          (draft) => !draft.locked && draft.preview != null && !draft.applied,
+        )
+        .toList();
+    if (pending.isEmpty) return;
+    setState(() {
+      _submittingAll = true;
+      _stopSubmitting = false;
+      _submitted = 0;
+      _submissionTotal = pending.length;
+    });
+    try {
+      for (final draft in pending) {
+        if (!mounted || _stopSubmitting) break;
+        await _selection.submit(draft);
+        _submitted++;
+        if (_submitted % 16 == 0 || _submitted == pending.length) {
+          if (mounted) setState(() {});
+        }
+        // Disk recovery failed; stop instead of leaving more uncertain drafts.
+        if (_selection.saveError != null) break;
+      }
+    } finally {
+      if (mounted) setState(() => _submittingAll = false);
     }
   }
 
@@ -147,8 +238,37 @@ class _ImportViewState extends State<ImportView> {
                         ?.copyWith(fontWeight: FontWeight.w800),
                   ),
                   const SizedBox(height: KiyoraMetrics.space12),
-                  const Text(
-                    'Выберите файлы. Загрузка продолжится, пока приложение открыто; состояние операций сохраняет KIYORA.',
+                  Text(
+                    'Выбор файлов → предпросмотр → метаданные → проверка → импорт',
+                    style: Theme.of(context).textTheme.bodyMedium,
+                  ),
+                  const SizedBox(height: KiyoraMetrics.space16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ObsidianButton(
+                          label: '1. Файлы',
+                          icon: Icons.folder_open_outlined,
+                          variant: _stage == _ImportStage.choose
+                              ? ObsidianButtonVariant.primary
+                              : ObsidianButtonVariant.secondary,
+                          onPressed: () =>
+                              setState(() => _stage = _ImportStage.choose),
+                        ),
+                      ),
+                      const SizedBox(width: KiyoraMetrics.space8),
+                      Expanded(
+                        child: ObsidianButton(
+                          label: '2. Подготовка',
+                          icon: Icons.tune_outlined,
+                          variant: _stage == _ImportStage.edit
+                              ? ObsidianButtonVariant.primary
+                              : ObsidianButtonVariant.secondary,
+                          onPressed: () =>
+                              setState(() => _stage = _ImportStage.edit),
+                        ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: KiyoraMetrics.space16),
                   if (b.error != null) Text(userErrorMessage(b.error)),
@@ -161,34 +281,35 @@ class _ImportViewState extends State<ImportView> {
                     const Text(
                       'Не удалось сохранить черновики на диске. Не закрывайте приложение до повторного сохранения.',
                     ),
-                    TextButton(
+                    ObsidianButton(
                       onPressed: b.busy ? null : _selection.saveDrafts,
-                      child: const Text('Повторить сохранение'),
+                      label: 'Повторить сохранение',
+                      icon: Icons.save_outlined,
                     ),
                   ],
                   Wrap(
                     spacing: KiyoraMetrics.space12,
                     runSpacing: KiyoraMetrics.space8,
                     children: [
-                      TextButton.icon(
+                      ObsidianButton(
                         onPressed: b.busy ? null : _selection.restore,
-                        icon: const Icon(Icons.refresh),
-                        label: Text(
-                          _selection.restored
-                              ? 'Проверить состояние импорта'
-                              : 'Восстановить черновики',
-                        ),
+                        icon: Icons.refresh,
+                        label: _selection.restored
+                            ? 'Проверить состояние импорта'
+                            : 'Восстановить черновики',
                       ),
                       if (b.canCancel)
-                        TextButton(
+                        ObsidianButton(
                           onPressed: b.cancel,
-                          child: const Text('Отменить ожидание'),
+                          label: 'Отменить ожидание',
+                          icon: Icons.close_outlined,
+                          variant: ObsidianButtonVariant.subtle,
                         ),
                     ],
                   ),
                   if (b.busy) const LinearProgressIndicator(),
                   const SizedBox(height: KiyoraMetrics.space24),
-                  FilledButton.icon(
+                  ObsidianButton(
                     onPressed:
                         _selecting ||
                             b.busy ||
@@ -196,10 +317,43 @@ class _ImportViewState extends State<ImportView> {
                             files.isNotEmpty
                         ? null
                         : _pick,
-                    icon: const Icon(Icons.audio_file_outlined),
-                    label: const Text('Выбрать файлы'),
+                    icon: Icons.audio_file_outlined,
+                    variant: ObsidianButtonVariant.primary,
+                    label: 'Выбрать файлы',
                   ),
                   if (_selecting) const LinearProgressIndicator(),
+                  if (_preparing) ...[
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    Text('Чтение метаданных: $_prepared из $_preparationTotal'),
+                    LinearProgressIndicator(
+                      value: _preparationTotal == 0
+                          ? null
+                          : _prepared / _preparationTotal,
+                    ),
+                    ObsidianButton(
+                      label: 'Остановить подготовку',
+                      icon: Icons.stop_circle_outlined,
+                      variant: ObsidianButtonVariant.subtle,
+                      onPressed: () => _stopPreparing = true,
+                    ),
+                  ],
+                  if (_submittingAll) ...[
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    Text(
+                      'Подтверждение импорта: $_submitted из $_submissionTotal',
+                    ),
+                    LinearProgressIndicator(
+                      value: _submissionTotal == 0
+                          ? null
+                          : _submitted / _submissionTotal,
+                    ),
+                    ObsidianButton(
+                      label: 'Остановить следующие операции',
+                      icon: Icons.stop_circle_outlined,
+                      variant: ObsidianButtonVariant.subtle,
+                      onPressed: () => _stopSubmitting = true,
+                    ),
+                  ],
                   if (files.isNotEmpty) ...[
                     const SizedBox(height: KiyoraMetrics.space20),
                     Text('Выбрано файлов: ${files.length}'),
@@ -209,21 +363,26 @@ class _ImportViewState extends State<ImportView> {
                       runSpacing: KiyoraMetrics.space8,
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        FilledButton(
-                          onPressed: canWriteSharedLibrary(b)
-                              ? _selection.send
-                              : null,
-                          child: Text(
-                            !_selection.retrying
-                                ? 'Отправить как есть'
-                                : 'Продолжить отправку',
+                        if (_selection.retrying)
+                          ObsidianButton(
+                            label: 'Продолжить отправку',
+                            onPressed: canWriteSharedLibrary(b)
+                                ? _selection.send
+                                : null,
+                            icon: Icons.upload_file_outlined,
                           ),
+                        ObsidianButton(
+                          label: 'Подготовить метаданные',
+                          icon: Icons.tune_outlined,
+                          variant: ObsidianButtonVariant.primary,
+                          onPressed: b.busy || _preparing ? null : _prepareAll,
                         ),
-                        TextButton(
+                        ObsidianButton(
+                          label: 'Отменить выбор',
+                          variant: ObsidianButtonVariant.subtle,
                           onPressed: b.busy || _selection.retrying
                               ? null
                               : _selection.clear,
-                          child: const Text('Отменить выбор'),
                         ),
                       ],
                     ),
@@ -232,34 +391,47 @@ class _ImportViewState extends State<ImportView> {
               ),
             ),
           ),
-          SliverList.builder(
-            itemCount: files.length,
-            itemBuilder: (context, index) {
-              final file = files[index];
-              return ListTile(
-                leading: const Icon(Icons.audio_file_outlined),
-                contentPadding: EdgeInsets.symmetric(horizontal: inset),
-                title: Text(
-                  file.path.split('/').last,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                subtitle: Text(
-                  file.path,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-                trailing: IconButton(
-                  tooltip: 'Редактировать перед импортом',
-                  onPressed: b.busy || _selection.retrying
-                      ? null
-                      : () => _selection.prepare(file),
-                  icon: const Icon(Icons.edit_outlined),
-                ),
-              );
-            },
-          ),
-          if (drafts.isNotEmpty)
+          if (_stage == _ImportStage.choose || _preparing)
+            SliverList.builder(
+              itemCount: files.length,
+              itemBuilder: (context, index) {
+                final file = files[index];
+                return ListTile(
+                  leading: const Icon(Icons.audio_file_outlined),
+                  contentPadding: EdgeInsets.symmetric(horizontal: inset),
+                  title: Text(
+                    file.path.split('/').last,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    file.path,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        tooltip: 'Исключить файл',
+                        onPressed: b.busy
+                            ? null
+                            : () => _selection.excludeFile(file),
+                        icon: const Icon(Icons.close_outlined),
+                      ),
+                      IconButton(
+                        tooltip: 'Редактировать перед импортом',
+                        onPressed: b.busy || _selection.retrying
+                            ? null
+                            : () => _prepareOne(file),
+                        icon: const Icon(Icons.edit_outlined),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          if (drafts.isNotEmpty && _stage == _ImportStage.edit)
             SliverToBoxAdapter(
               child: Padding(
                 padding: EdgeInsets.all(inset),
@@ -274,21 +446,74 @@ class _ImportViewState extends State<ImportView> {
                       'Черновики сохраняются на этом устройстве',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ObsidianButton(
+                            label: 'Выбрать доступные',
+                            icon: Icons.done_all_outlined,
+                            onPressed: () => setState(() {
+                              _selectedDraftIds.addAll(
+                                drafts
+                                    .where((draft) => !draft.locked)
+                                    .map((draft) => draft.id),
+                              );
+                            }),
+                          ),
+                        ),
+                        const SizedBox(width: KiyoraMetrics.space8),
+                        Expanded(
+                          child: ObsidianButton(
+                            label: 'Изменить выбранные',
+                            icon: Icons.edit_note_outlined,
+                            variant: ObsidianButtonVariant.primary,
+                            onPressed: _selectedDraftIds.isEmpty || b.busy
+                                ? null
+                                : () => _bulkEdit(drafts),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    ObsidianButton(
+                      label: 'Импортировать подготовленные',
+                      icon: Icons.cloud_upload_outlined,
+                      variant: ObsidianButtonVariant.primary,
+                      onPressed:
+                          b.busy ||
+                              _preparing ||
+                              _submittingAll ||
+                              !canWriteSharedLibrary(b)
+                          ? null
+                          : () => _submitAll(drafts),
+                    ),
                   ],
                 ),
               ),
             ),
-          SliverList.builder(
-            itemCount: drafts.length,
-            itemBuilder: (context, index) {
-              final draft = drafts[index];
-              return ImportEditor(
-                key: ValueKey(draft.id),
-                selection: _selection,
-                draft: draft,
-              );
-            },
-          ),
+          if (_stage == _ImportStage.edit)
+            SliverList.builder(
+              itemCount: drafts.length,
+              itemBuilder: (context, index) {
+                final draft = drafts[index];
+                return ImportEditor(
+                  key: ValueKey(draft.id),
+                  selection: _selection,
+                  draft: draft,
+                  selected: _selectedDraftIds.contains(draft.id),
+                  onSelected: draft.locked
+                      ? null
+                      : (selected) => setState(() {
+                          if (selected) {
+                            _selectedDraftIds.add(draft.id);
+                          } else {
+                            _selectedDraftIds.remove(draft.id);
+                          }
+                        }),
+                );
+              },
+            ),
           SliverToBoxAdapter(
             child: Padding(
               padding: EdgeInsets.all(inset),
@@ -393,7 +618,7 @@ class _ImportViewState extends State<ImportView> {
           runSpacing: KiyoraMetrics.space8,
           children: [
             if (job.state == jobs.JobState.running)
-              TextButton(
+              ObsidianButton(
                 onPressed: b.busy
                     ? null
                     : () => b.action(() async {
@@ -403,11 +628,13 @@ class _ImportViewState extends State<ImportView> {
                         );
                         _refresh();
                       }),
-                child: const Text('Отменить'),
+                label: 'Отменить',
+                icon: Icons.stop_circle_outlined,
+                variant: ObsidianButtonVariant.subtle,
               ),
             if (job.state == jobs.JobState.interrupted ||
                 job.state == jobs.JobState.failed)
-              TextButton(
+              ObsidianButton(
                 onPressed: b.busy
                     ? null
                     : () => b.action(() async {
@@ -417,7 +644,9 @@ class _ImportViewState extends State<ImportView> {
                         );
                         _refresh();
                       }),
-                child: const Text('Продолжить'),
+                label: 'Повторить неудачные',
+                icon: Icons.refresh_outlined,
+                variant: ObsidianButtonVariant.primary,
               ),
           ],
         ),

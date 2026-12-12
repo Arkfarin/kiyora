@@ -2,17 +2,101 @@ import 'dart:convert';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
-import '../../core/theme/kiyora_theme.dart';
 import '../library/track_actions.dart';
 import 'import_draft.dart';
 import 'import_selection.dart';
 
 /// Form values live in the session draft, including while this widget is absent.
-class ImportEditor extends StatelessWidget {
-  const ImportEditor({super.key, required this.selection, required this.draft});
+/// Controllers and focus belong to one mounted editor, never to a parent list.
+class ImportEditor extends StatefulWidget {
+  const ImportEditor({
+    super.key,
+    required this.selection,
+    required this.draft,
+    this.selected = false,
+    this.onSelected,
+  });
   final ImportSelection selection;
   final ImportDraft draft;
+  final bool selected;
+  final ValueChanged<bool>? onSelected;
+
+  @override
+  State<ImportEditor> createState() => _ImportEditorState();
+}
+
+class _ImportEditorState extends State<ImportEditor> {
+  static const fieldLabels = <String, String>{
+    'title': 'Название',
+    'artist': 'Исполнители',
+    'album': 'Альбом',
+    'albumArtist': 'Исполнитель альбома',
+    'year': 'Год',
+    'genre': 'Жанр',
+    'trackNumber': 'Номер трека',
+    'trackTotal': 'Всего треков в альбоме',
+    'discNumber': 'Номер диска',
+    'composer': 'Композитор',
+    'comment': 'Комментарий',
+    'copyright': 'Авторские права',
+    'publisher': 'Издатель',
+    'language': 'Язык',
+  };
+
+  final Map<String, TextEditingController> _controllers = {};
+  final Map<String, FocusNode> _focusNodes = {};
+  ImportSelection get selection => widget.selection;
+  ImportDraft get draft => widget.draft;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final field in fieldLabels.keys) {
+      _controllers[field] = TextEditingController(
+        text: draft.fields[field] ?? '',
+      );
+      _focusNodes[field] = FocusNode();
+    }
+    draft.addListener(_syncFromDraft);
+  }
+
+  /// Bulk edits or a refreshed preview can change a draft from outside this
+  /// editor. Keep the caret intact on regular typing; only update changed text.
+  void _syncFromDraft() {
+    for (final field in fieldLabels.keys) {
+      final controller = _controllers[field]!;
+      final value = draft.fields[field] ?? '';
+      if (controller.text == value) continue;
+      controller.value = TextEditingValue(
+        text: value,
+        selection: TextSelection.collapsed(offset: value.length),
+      );
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ImportEditor oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.draft, draft)) {
+      oldWidget.draft.removeListener(_syncFromDraft);
+      draft.addListener(_syncFromDraft);
+      _syncFromDraft();
+    }
+  }
+
+  @override
+  void dispose() {
+    draft.removeListener(_syncFromDraft);
+    for (final controller in _controllers.values) {
+      controller.dispose();
+    }
+    for (final focus in _focusNodes.values) {
+      focus.dispose();
+    }
+    super.dispose();
+  }
 
   bool get editable => !selection.backend.busy && !draft.locked;
   void change(void Function(ImportDraft) update) =>
@@ -55,7 +139,12 @@ class ImportEditor extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: draft,
+    builder: (context, _) => _buildEditor(context),
+  );
+
+  Widget _buildEditor(BuildContext context) {
     final preview = draft.preview;
     final cover = draft.clearArtwork
         ? null
@@ -76,6 +165,14 @@ class ImportEditor extends StatelessWidget {
     return ExpansionTile(
       key: PageStorageKey('import-editor-${draft.id}'),
       initiallyExpanded: !draft.applied,
+      leading: widget.onSelected == null || draft.locked
+          ? const Icon(Icons.music_note_outlined)
+          : Checkbox(
+              value: widget.selected,
+              onChanged: (value) => widget.onSelected?.call(value ?? false),
+              semanticLabel:
+                  'Выбрать ${draft.filename} для массового изменения',
+            ),
       title: Text(
         draft.fields['title']?.trim().isNotEmpty == true
             ? draft.fields['title']!
@@ -136,26 +233,24 @@ class ImportEditor extends StatelessWidget {
                 spacing: KiyoraMetrics.space16,
                 runSpacing: KiyoraMetrics.space16,
                 children: [
-                  for (final field in const {
-                    'title': 'Название',
-                    'artist': 'Исполнитель',
-                    'album': 'Альбом',
-                    'albumArtist': 'Исполнитель альбома',
-                    'year': 'Год',
-                    'genre': 'Жанр',
-                    'trackNumber': 'Номер трека',
-                    'discNumber': 'Номер диска',
-                    'composer': 'Композитор',
-                    'comment': 'Комментарий',
-                    'copyright': 'Авторские права',
-                  }.entries)
+                  for (final field in fieldLabels.entries)
                     SizedBox(
                       width: width,
-                      child: TextFormField(
+                      child: ObsidianField(
                         key: ValueKey('import-${draft.id}-${field.key}'),
-                        initialValue: draft.fields[field.key],
+                        controller: _controllers[field.key],
+                        focusNode: _focusNodes[field.key],
                         enabled: editable,
-                        decoration: InputDecoration(labelText: field.value),
+                        label: field.value,
+                        keyboardType:
+                            const {
+                              'year',
+                              'trackNumber',
+                              'trackTotal',
+                              'discNumber',
+                            }.contains(field.key)
+                            ? TextInputType.number
+                            : TextInputType.text,
                         onChanged: (value) =>
                             change((d) => d.fields[field.key] = value),
                       ),
@@ -186,52 +281,51 @@ class ImportEditor extends StatelessWidget {
             spacing: KiyoraMetrics.space8,
             runSpacing: KiyoraMetrics.space8,
             children: [
-              TextButton(
+              ObsidianButton(
                 onPressed: editable ? _artwork : null,
-                child: const Text('Выбрать обложку'),
+                label: 'Заменить обложку',
+                icon: Icons.image_outlined,
               ),
-              TextButton(
+              ObsidianButton(
                 onPressed: editable && cover != null
                     ? () => change((d) {
                         d.artwork = null;
                         d.clearArtwork = true;
                       })
                     : null,
-                child: const Text('Удалить обложку'),
+                label: 'Удалить',
+                icon: Icons.delete_outline,
+                variant: ObsidianButtonVariant.destructive,
               ),
-              TextButton(
+              ObsidianButton(
                 onPressed: editable
                     ? () => change((d) {
                         d.artwork = null;
                         d.clearArtwork = false;
                       })
                     : null,
-                child: const Text('Исходная обложка'),
+                label: 'Восстановить оригинал',
+                icon: Icons.restore_outlined,
+                variant: ObsidianButtonVariant.subtle,
               ),
             ],
           ),
           const SizedBox(height: KiyoraMetrics.space16),
           Text('Текст песни', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: KiyoraMetrics.space12),
-          DropdownButtonFormField<String>(
-            isExpanded: true,
-            key: ValueKey(
-              'lyrics-mode-${draft.id}-${draft.clearLyrics}-${draft.replaceLyrics}',
-            ),
-            initialValue: draft.clearLyrics
+          ObsidianSelect<String>(
+            key: ValueKey('lyrics-mode-${draft.id}'),
+            label: 'Действие с текстом песни',
+            value: draft.clearLyrics
                 ? 'clear'
                 : draft.replaceLyrics
                 ? 'replace'
                 : 'keep',
-            decoration: const InputDecoration(),
-            items: const [
-              DropdownMenuItem(
-                value: 'keep',
-                child: Text('Сохранить встроенный текст'),
-              ),
-              DropdownMenuItem(value: 'replace', child: Text('Заменить текст')),
-              DropdownMenuItem(value: 'clear', child: Text('Удалить текст')),
-            ],
+            options: const {
+              'keep': 'Сохранить встроенный текст',
+              'replace': 'Заменить текст',
+              'clear': 'Удалить текст',
+            },
             onChanged: editable
                 ? (value) => change((d) {
                     d.replaceLyrics = value == 'replace';
@@ -274,25 +368,24 @@ class ImportEditor extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
               ),
             ),
-          TextButton.icon(
+          ObsidianButton(
             onPressed: editable ? _lyrics : null,
-            icon: const Icon(Icons.upload_file),
-            label: const Text('Загрузить LRC / SRT / VTT / TXT'),
+            icon: Icons.upload_file,
+            label: 'Загрузить LRC / SRT / VTT / TXT',
           ),
           if (draft.replaceLyrics && !draft.clearLyrics) ...[
             const SizedBox(height: KiyoraMetrics.space12),
-            DropdownButtonFormField<String>(
-              isExpanded: true,
-              key: ValueKey('lyrics-format-${draft.id}-${draft.lyricsFormat}'),
-              initialValue: draft.lyricsFormat,
-              decoration: const InputDecoration(labelText: 'Формат текста'),
-              items: const [
-                DropdownMenuItem(value: 'lrc', child: Text('LRC')),
-                DropdownMenuItem(value: 'srt', child: Text('SRT')),
-                DropdownMenuItem(value: 'vtt', child: Text('WebVTT')),
-                DropdownMenuItem(value: 'plain', child: Text('Обычный текст')),
-                DropdownMenuItem(value: 'txt', child: Text('TXT')),
-              ],
+            ObsidianSelect<String>(
+              key: ValueKey('lyrics-format-${draft.id}'),
+              label: 'Формат текста',
+              value: draft.lyricsFormat,
+              options: const {
+                'lrc': 'LRC',
+                'srt': 'SRT',
+                'vtt': 'WebVTT',
+                'plain': 'Обычный текст',
+                'txt': 'TXT',
+              },
               onChanged: editable
                   ? (value) => change((d) => d.lyricsFormat = value!)
                   : null,
@@ -302,16 +395,24 @@ class ImportEditor extends StatelessWidget {
             _LyricsInput(selection: selection, draft: draft),
           ],
           const SizedBox(height: KiyoraMetrics.space20),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Записать теги в загружаемую копию'),
-            subtitle: const Text(
-              'Исходный файл не изменяется. При выключении изменения сохранятся только в медиатеке KIYORA.',
-            ),
-            value: draft.writeTags,
-            onChanged: editable
-                ? (value) => change((d) => d.writeTags = value)
-                : null,
+          Row(
+            children: [
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('Записать теги в загружаемую копию'),
+                    Text('Оригинальный файл останется без изменений.'),
+                  ],
+                ),
+              ),
+              ObsidianSwitch(
+                value: draft.writeTags,
+                onChanged: editable
+                    ? (value) => change((d) => d.writeTags = value)
+                    : null,
+              ),
+            ],
           ),
         ],
         if (draft.review != null) ...[
@@ -327,32 +428,35 @@ class ImportEditor extends StatelessWidget {
           runSpacing: KiyoraMetrics.space8,
           children: [
             if (!draft.applied && (draft.preview != null || draft.locked))
-              FilledButton(
+              ObsidianButton(
                 onPressed: busy
                     ? null
                     : () => selection.submit(
                         draft,
                         confirmDuplicate: draft.review != null,
                       ),
-                child: Text(
-                  draft.review != null
-                      ? 'Импортировать дубликат'
-                      : draft.locked
-                      ? 'Повторить отправку'
-                      : 'Импортировать с изменениями',
-                ),
+                icon: Icons.file_upload_outlined,
+                variant: ObsidianButtonVariant.primary,
+                label: draft.review != null
+                    ? 'Импортировать дубликат'
+                    : draft.locked
+                    ? 'Повторить отправку'
+                    : 'Импортировать с изменениями',
               ),
             if (!draft.locked && draft.preview == null)
-              FilledButton(
+              ObsidianButton(
                 onPressed: busy ? null : () => selection.retryPreview(draft),
-                child: const Text('Повторить подготовку'),
+                label: 'Повторить подготовку',
+                icon: Icons.refresh_outlined,
               ),
             if (!draft.locked || draft.applied || draft.review != null)
-              TextButton(
+              ObsidianButton(
                 onPressed: busy ? null : () => selection.discard(draft),
-                child: Text(
-                  draft.applied ? 'Убрать из черновиков' : 'Отменить импорт',
-                ),
+                label: draft.applied
+                    ? 'Убрать из черновиков'
+                    : 'Отменить импорт',
+                icon: Icons.close_outlined,
+                variant: ObsidianButtonVariant.subtle,
               ),
           ],
         ),
@@ -385,23 +489,20 @@ class _LyricsInputState extends State<_LyricsInput> {
   }
 
   @override
-  Widget build(BuildContext context) => TextField(
+  Widget build(BuildContext context) => ObsidianField(
     controller: _text,
     enabled: !widget.selection.backend.busy && !widget.draft.locked,
     minLines: 4,
     maxLines: 10,
-    decoration: InputDecoration(
-      labelText:
-          widget.draft.lyricsFormat == 'plain' ||
-              widget.draft.lyricsFormat == 'txt'
-          ? 'Текст песни'
-          : 'Текст и временные метки',
-      alignLabelWithHint: true,
-      hintText: widget.draft.lyricsFormat == 'lrc'
-          ? '[00:12.00]Первая строка песни'
-          : null,
-      floatingLabelBehavior: FloatingLabelBehavior.always,
-    ),
+    keyboardType: TextInputType.multiline,
+    label:
+        widget.draft.lyricsFormat == 'plain' ||
+            widget.draft.lyricsFormat == 'txt'
+        ? 'Текст песни'
+        : 'Текст и временные метки',
+    hint: widget.draft.lyricsFormat == 'lrc'
+        ? '[00:12.00]Первая строка песни'
+        : null,
     onChanged: (value) =>
         widget.selection.update(widget.draft, (d) => d.lyricsText = value),
   );

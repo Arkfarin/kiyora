@@ -6603,12 +6603,15 @@ impl SseDecode for crate::api::content::Metadata {
         let mut var_year = <u32>::sse_decode(deserializer);
         let mut var_genre = <String>::sse_decode(deserializer);
         let mut var_trackNumber = <u32>::sse_decode(deserializer);
+        let mut var_trackTotal = <u32>::sse_decode(deserializer);
         let mut var_discNumber = <u32>::sse_decode(deserializer);
         let mut var_bitrate = <u32>::sse_decode(deserializer);
         let mut var_codec = <String>::sse_decode(deserializer);
         let mut var_composer = <String>::sse_decode(deserializer);
         let mut var_comment = <String>::sse_decode(deserializer);
         let mut var_copyright = <String>::sse_decode(deserializer);
+        let mut var_publisher = <String>::sse_decode(deserializer);
+        let mut var_language = <String>::sse_decode(deserializer);
         let mut var_artworkDigest = <Option<String>>::sse_decode(deserializer);
         let mut var_lyricsDigest = <Option<String>>::sse_decode(deserializer);
         return crate::api::content::Metadata {
@@ -6620,12 +6623,15 @@ impl SseDecode for crate::api::content::Metadata {
             year: var_year,
             genre: var_genre,
             track_number: var_trackNumber,
+            track_total: var_trackTotal,
             disc_number: var_discNumber,
             bitrate: var_bitrate,
             codec: var_codec,
             composer: var_composer,
             comment: var_comment,
             copyright: var_copyright,
+            publisher: var_publisher,
+            language: var_language,
             artwork_digest: var_artworkDigest,
             lyrics_digest: var_lyricsDigest,
         };
@@ -6644,10 +6650,13 @@ impl SseDecode for crate::api::edits::MetadataEdit {
         let mut var_year = <Option<u32>>::sse_decode(deserializer);
         let mut var_genre = <Option<String>>::sse_decode(deserializer);
         let mut var_trackNumber = <Option<u32>>::sse_decode(deserializer);
+        let mut var_trackTotal = <Option<u32>>::sse_decode(deserializer);
         let mut var_discNumber = <Option<u32>>::sse_decode(deserializer);
         let mut var_composer = <Option<String>>::sse_decode(deserializer);
         let mut var_comment = <Option<String>>::sse_decode(deserializer);
         let mut var_copyright = <Option<String>>::sse_decode(deserializer);
+        let mut var_publisher = <Option<String>>::sse_decode(deserializer);
+        let mut var_language = <Option<String>>::sse_decode(deserializer);
         let mut var_artwork = <Option<Vec<u8>>>::sse_decode(deserializer);
         let mut var_clearArtwork = <bool>::sse_decode(deserializer);
         let mut var_lyrics = <Option<crate::api::content::Lyrics>>::sse_decode(deserializer);
@@ -6662,10 +6671,13 @@ impl SseDecode for crate::api::edits::MetadataEdit {
             year: var_year,
             genre: var_genre,
             track_number: var_trackNumber,
+            track_total: var_trackTotal,
             disc_number: var_discNumber,
             composer: var_composer,
             comment: var_comment,
             copyright: var_copyright,
+            publisher: var_publisher,
+            language: var_language,
             artwork: var_artwork,
             clear_artwork: var_clearArtwork,
             lyrics: var_lyrics,
@@ -8970,12 +8982,15 @@ impl flutter_rust_bridge::IntoDart for crate::api::content::Metadata {
             self.year.into_into_dart().into_dart(),
             self.genre.into_into_dart().into_dart(),
             self.track_number.into_into_dart().into_dart(),
+            self.track_total.into_into_dart().into_dart(),
             self.disc_number.into_into_dart().into_dart(),
             self.bitrate.into_into_dart().into_dart(),
             self.codec.into_into_dart().into_dart(),
             self.composer.into_into_dart().into_dart(),
             self.comment.into_into_dart().into_dart(),
             self.copyright.into_into_dart().into_dart(),
+            self.publisher.into_into_dart().into_dart(),
+            self.language.into_into_dart().into_dart(),
             self.artwork_digest.into_into_dart().into_dart(),
             self.lyrics_digest.into_into_dart().into_dart(),
         ]
@@ -9003,10 +9018,13 @@ impl flutter_rust_bridge::IntoDart for crate::api::edits::MetadataEdit {
             self.year.into_into_dart().into_dart(),
             self.genre.into_into_dart().into_dart(),
             self.track_number.into_into_dart().into_dart(),
+            self.track_total.into_into_dart().into_dart(),
             self.disc_number.into_into_dart().into_dart(),
             self.composer.into_into_dart().into_dart(),
             self.comment.into_into_dart().into_dart(),
             self.copyright.into_into_dart().into_dart(),
+            self.publisher.into_into_dart().into_dart(),
+            self.language.into_into_dart().into_dart(),
             self.artwork.into_into_dart().into_dart(),
             self.clear_artwork.into_into_dart().into_dart(),
             self.lyrics.into_into_dart().into_dart(),
@@ -10802,12 +10820,15 @@ impl SseEncode for crate::api::content::Metadata {
         <u32>::sse_encode(self.year, serializer);
         <String>::sse_encode(self.genre, serializer);
         <u32>::sse_encode(self.track_number, serializer);
+        <u32>::sse_encode(self.track_total, serializer);
         <u32>::sse_encode(self.disc_number, serializer);
         <u32>::sse_encode(self.bitrate, serializer);
         <String>::sse_encode(self.codec, serializer);
         <String>::sse_encode(self.composer, serializer);
         <String>::sse_encode(self.comment, serializer);
         <String>::sse_encode(self.copyright, serializer);
+        <String>::sse_encode(self.publisher, serializer);
+        <String>::sse_encode(self.language, serializer);
         <Option<String>>::sse_encode(self.artwork_digest, serializer);
         <Option<String>>::sse_encode(self.lyrics_digest, serializer);
     }
@@ -10825,10 +10846,13 @@ impl SseEncode for crate::api::edits::MetadataEdit {
         <Option<u32>>::sse_encode(self.year, serializer);
         <Option<String>>::sse_encode(self.genre, serializer);
         <Option<u32>>::sse_encode(self.track_number, serializer);
+        <Option<u32>>::sse_encode(self.track_total, serializer);
         <Option<u32>>::sse_encode(self.disc_number, serializer);
         <Option<String>>::sse_encode(self.composer, serializer);
         <Option<String>>::sse_encode(self.comment, serializer);
         <Option<String>>::sse_encode(self.copyright, serializer);
+        <Option<String>>::sse_encode(self.publisher, serializer);
+        <Option<String>>::sse_encode(self.language, serializer);
         <Option<Vec<u8>>>::sse_encode(self.artwork, serializer);
         <bool>::sse_encode(self.clear_artwork, serializer);
         <Option<crate::api::content::Lyrics>>::sse_encode(self.lyrics, serializer);

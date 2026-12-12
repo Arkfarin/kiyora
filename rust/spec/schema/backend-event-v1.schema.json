@@ -2144,6 +2144,9 @@
           "default": "",
           "type": "string"
         },
+        "language": {
+          "type": "string"
+        },
         "lyrics": {
           "anyOf": [
             {
@@ -2158,11 +2161,19 @@
           "default": "",
           "type": "string"
         },
+        "publisher": {
+          "type": "string"
+        },
         "title": {
           "type": "string"
         },
         "track_number": {
           "default": 0,
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "track_total": {
           "type": "integer",
           "format": "uint32",
           "minimum": 0.0
@@ -2261,6 +2272,12 @@
             "null"
           ]
         },
+        "language": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "lyrics": {
           "anyOf": [
             {
@@ -2278,6 +2295,12 @@
             "null"
           ]
         },
+        "publisher": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "title": {
           "default": null,
           "type": [
@@ -2287,6 +2310,14 @@
         },
         "track_number": {
           "default": null,
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0.0
+        },
+        "track_total": {
           "type": [
             "integer",
             "null"

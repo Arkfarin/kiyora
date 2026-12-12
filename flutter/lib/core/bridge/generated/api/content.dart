@@ -350,12 +350,15 @@ class Metadata {
   final int year;
   final String genre;
   final int trackNumber;
+  final int trackTotal;
   final int discNumber;
   final int bitrate;
   final String codec;
   final String composer;
   final String comment;
   final String copyright;
+  final String publisher;
+  final String language;
   final String? artworkDigest;
   final String? lyricsDigest;
 
@@ -368,12 +371,15 @@ class Metadata {
     required this.year,
     required this.genre,
     required this.trackNumber,
+    required this.trackTotal,
     required this.discNumber,
     required this.bitrate,
     required this.codec,
     required this.composer,
     required this.comment,
     required this.copyright,
+    required this.publisher,
+    required this.language,
     this.artworkDigest,
     this.lyricsDigest,
   });
@@ -388,12 +394,15 @@ class Metadata {
       year.hashCode ^
       genre.hashCode ^
       trackNumber.hashCode ^
+      trackTotal.hashCode ^
       discNumber.hashCode ^
       bitrate.hashCode ^
       codec.hashCode ^
       composer.hashCode ^
       comment.hashCode ^
       copyright.hashCode ^
+      publisher.hashCode ^
+      language.hashCode ^
       artworkDigest.hashCode ^
       lyricsDigest.hashCode;
 
@@ -410,12 +419,15 @@ class Metadata {
           year == other.year &&
           genre == other.genre &&
           trackNumber == other.trackNumber &&
+          trackTotal == other.trackTotal &&
           discNumber == other.discNumber &&
           bitrate == other.bitrate &&
           codec == other.codec &&
           composer == other.composer &&
           comment == other.comment &&
           copyright == other.copyright &&
+          publisher == other.publisher &&
+          language == other.language &&
           artworkDigest == other.artworkDigest &&
           lyricsDigest == other.lyricsDigest;
 }

@@ -78,12 +78,15 @@ void main() {
         year: 2023,
         genre: 'Electronic',
         trackNumber: 1,
+      trackTotal: 0,
         discNumber: 1,
         bitrate: 0,
         codec: '',
         composer: '',
         comment: '',
         copyright: '',
+      publisher: '',
+      language: '',
       ),
     );
     backend.queue.value = api.Queue(

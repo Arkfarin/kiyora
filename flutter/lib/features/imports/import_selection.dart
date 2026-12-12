@@ -47,12 +47,13 @@ class ImportSelection extends ChangeNotifier {
     _saveTimer?.cancel();
     try {
       await store.write(_drafts.map((d) => d.toJson()).toList());
+      final hadError = saveError != null;
       saveError = null;
+      if (hadError && _active) notifyListeners();
     } catch (e) {
       saveError = e;
-      rethrow;
-    } finally {
       if (_active) notifyListeners();
+      rethrow;
     }
   }
 
@@ -63,6 +64,7 @@ class ImportSelection extends ChangeNotifier {
       if (draft.id == command.operationId && draft.locked) {
         draft.command = command;
         draft.review = null;
+        draft.notifyChanged();
         notifyListeners();
       }
     }
@@ -104,6 +106,7 @@ class ImportSelection extends ChangeNotifier {
     }
     restored = true;
     await _save();
+    if (_active) notifyListeners();
   });
 
   Future<void> prepare(jobs.ImportFile file) =>
@@ -126,7 +129,10 @@ class ImportSelection extends ChangeNotifier {
             operation: operation,
           ),
         );
-        if (_active) await _save();
+        if (_active) {
+          await _save();
+          notifyListeners();
+        }
       });
 
   Future<void> retryPreview(ImportDraft draft) =>
@@ -141,14 +147,39 @@ class ImportSelection extends ChangeNotifier {
             operation: operation,
           ),
         );
-        if (_active) await _save();
+        if (_active) {
+          await _save();
+          notifyListeners();
+        }
       });
 
   void update(ImportDraft draft, void Function(ImportDraft) change) {
     if (!_active || backend.busy || draft.locked || !_drafts.contains(draft))
       return;
     change(draft);
-    notifyListeners();
+    draft.notifyChanged();
+    _scheduleSave();
+  }
+
+  /// A single history entry and disk write for bulk edits, even across a large
+  /// selection. Changes never reach submitted/frozen requests.
+  void updateMany(
+    Iterable<ImportDraft> drafts,
+    void Function(ImportDraft) change,
+  ) {
+    if (!_active || backend.busy) return;
+    var updated = false;
+    final editableDrafts = _drafts.toSet();
+    for (final draft in drafts.toSet()) {
+      if (draft.locked || !editableDrafts.contains(draft)) continue;
+      change(draft);
+      draft.notifyChanged();
+      updated = true;
+    }
+    if (updated) _scheduleSave();
+  }
+
+  void _scheduleSave() {
     _saveTimer?.cancel();
     _saveTimer = Timer(const Duration(milliseconds: 250), () async {
       try {
@@ -173,6 +204,30 @@ class ImportSelection extends ChangeNotifier {
     draft.artwork = artwork.bytes.asUnmodifiableView();
     draft.clearArtwork = false;
     await _save();
+    if (_active) draft.notifyChanged();
+  });
+
+  /// Read and validate a shared cover exactly once before applying it to a
+  /// selection. Each draft keeps its own flags and frozen requests unchanged.
+  Future<void> loadArtworkMany(
+    Iterable<ImportDraft> drafts,
+    Future<Uint8List?> Function() read,
+  ) => backend.action(() async {
+    if (!_active) return;
+    final candidates = drafts.toSet().intersection(_drafts.toSet());
+    if (candidates.every((draft) => draft.locked)) return;
+    final bytes = await read();
+    if (bytes == null || !_active) return;
+    final cover = (await content.prepareArtwork(bytes: bytes)).bytes
+        .asUnmodifiableView();
+    if (!_active) return;
+    for (final draft in candidates) {
+      if (draft.locked) continue;
+      draft.artwork = cover;
+      draft.clearArtwork = false;
+      draft.notifyChanged();
+    }
+    await _save();
   });
 
   Future<void> loadLyrics(
@@ -190,6 +245,7 @@ class ImportSelection extends ChangeNotifier {
     draft.replaceLyrics = true;
     draft.clearLyrics = false;
     await _save();
+    if (_active) draft.notifyChanged();
   });
 
   Future<void> saveDrafts() => backend.action(() async {
@@ -211,7 +267,9 @@ class ImportSelection extends ChangeNotifier {
       if (_active) _result(draft, result);
       return;
     }
-    if (draft.request == null) {
+    final hadRequest = draft.request != null;
+    final previousAllowDuplicate = draft.allowDuplicate;
+    if (!hadRequest) {
       if (draft.preview == null) throw StateError('Сначала подготовьте файл');
       final f = Map<String, String>.of(draft.fields);
       if ((f['title'] ?? '').trim().isEmpty)
@@ -224,7 +282,8 @@ class ImportSelection extends ChangeNotifier {
         }
       }
       int number(String key) {
-        final value = int.tryParse(f[key] ?? '');
+        // Recovery files from older releases have no track-total field.
+        final value = int.tryParse(f[key] ?? '0');
         if (value == null || value < 0 || value > 4294967295) {
           throw const FormatException(
             'Год и номера должны быть целыми числами от 0 до 4294967295',
@@ -235,6 +294,7 @@ class ImportSelection extends ChangeNotifier {
 
       final year = number('year'),
           track = number('trackNumber'),
+          trackTotal = number('trackTotal'),
           disc = number('discNumber');
       final lyrics = draft.replaceLyrics && !draft.clearLyrics
           ? await content.parseLyrics(
@@ -255,10 +315,13 @@ class ImportSelection extends ChangeNotifier {
         year: year,
         genre: f['genre'],
         trackNumber: track,
+        trackTotal: trackTotal,
         discNumber: disc,
         composer: f['composer'],
         comment: f['comment'],
         copyright: f['copyright'],
+        publisher: f['publisher'],
+        language: f['language'],
         artwork: artwork,
         clearArtwork: draft.clearArtwork,
         lyrics: lyrics,
@@ -269,6 +332,7 @@ class ImportSelection extends ChangeNotifier {
         jsonDecode(jsonEncode(PreparedRequest(edit, draft.writeTags).toJson()))
             as Map<String, dynamic>,
       );
+      draft.notifyChanged();
     }
     if (confirmDuplicate) {
       if (draft.review == null)
@@ -276,12 +340,22 @@ class ImportSelection extends ChangeNotifier {
       draft.allowDuplicate =
           true; // Only this flag is excluded from the fingerprint.
     }
-    await _save(); // Fail closed: no native commit without a durable exact request.
+    try {
+      await _save(); // No native commit without a durable exact request.
+    } catch (_) {
+      // Nothing has been sent when the first durable write fails. Keep the
+      // editor usable so the user can correct metadata or free disk space.
+      if (!hadRequest) draft.request = null;
+      draft.allowDuplicate = previousAllowDuplicate;
+      draft.notifyChanged();
+      rethrow;
+    }
     if (!_active) return;
     final request = draft.request!;
     // Once a new attempt starts, the previous duplicate review is no longer
     // evidence that nothing was sent. A lost reply must block discarding it.
     draft.review = null;
+    draft.notifyChanged();
     notifyListeners();
     final result = await imports.commit(
       sessionId: sessionId,
@@ -307,6 +381,7 @@ class ImportSelection extends ChangeNotifier {
         if (command.state == edits.CommandState.applied)
           backend.libraryRevision.value++;
     }
+    draft.notifyChanged();
     notifyListeners();
   }
 
@@ -332,6 +407,7 @@ class ImportSelection extends ChangeNotifier {
       notifyListeners();
       rethrow;
     }
+    notifyListeners();
   });
   final BackendController backend;
   final String sessionId;
@@ -343,13 +419,24 @@ class ImportSelection extends ChangeNotifier {
   List<jobs.ImportFile> get files => List.unmodifiable(_files);
   bool get retrying => _jobId != null;
 
+  /// Exclude an individual file before it enters a backend job.
+  void excludeFile(jobs.ImportFile file) {
+    if (!_active || backend.busy || retrying) return;
+    final count = _files.length;
+    _files.removeWhere((item) => item.operationId == file.operationId);
+    if (_files.length != count) notifyListeners();
+  }
+
   Future<void> select(List<String> paths) => backend.action(() async {
     await _load();
     if (!_active || _files.isNotEmpty) return;
     final files = <jobs.ImportFile>[];
-    for (final path in paths) {
-      if (_drafts.any((draft) => draft.path == path && !draft.applied))
-        continue;
+    final existingPaths = _drafts
+        .where((draft) => !draft.applied)
+        .map((draft) => draft.path)
+        .toSet();
+    for (final path in paths.toSet()) {
+      if (!existingPaths.add(path)) continue;
       files.add(
         jobs.ImportFile(
           path: path,

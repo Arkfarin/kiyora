@@ -56,12 +56,15 @@ content.TrackDetail detail({
     year: 2024,
     genre: '',
     trackNumber: 0,
+      trackTotal: 0,
     discNumber: 0,
     bitrate: 0,
     codec: '',
     composer: '',
     comment: '/private/path',
     copyright: '',
+      publisher: '',
+      language: '',
   ),
 );
 

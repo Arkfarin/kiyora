@@ -50,6 +50,8 @@ pub fn valid_metadata(metadata: &Metadata) -> bool {
             &metadata.composer,
             &metadata.comment,
             &metadata.copyright,
+            &metadata.publisher,
+            &metadata.language,
         ]
         .iter()
         .all(|s| valid_text(s, 4096, false))

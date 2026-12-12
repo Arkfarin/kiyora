@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:kiyora/core/bridge/generated/api/edits.dart' as edits;
 import 'package:kiyora/core/bridge/generated/api/jobs.dart' as jobs;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
@@ -95,7 +96,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.ensureVisible(title);
       expect(
-        tester.widget<TextFormField>(title).initialValue,
+        tester.widget<ObsidianField>(title).controller?.text,
         'My edited song',
       );
       expect(native.committed, isEmpty);
@@ -103,6 +104,66 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'editing a draft keeps keyboard focus while sibling data changes',
+    (tester) async {
+      await selection.select(['/first.flac', '/second.flac']);
+      await selection.prepare(selection.files.first);
+      await selection.prepare(selection.files.single);
+      final first = selection.drafts.first;
+      final second = selection.drafts.last;
+      await tester.pumpWidget(page());
+      await tester.pumpAndSettle();
+      final title = find.byKey(ValueKey('import-${first.id}-title'));
+      await tester.ensureVisible(title);
+      await tester.enterText(title, 'Без потери фокуса');
+      await tester.pump();
+      expect(tester.widget<ObsidianField>(title).focusNode!.hasFocus, isTrue);
+
+      selection.update(second, (draft) => draft.fields['album'] = 'Other');
+      await tester.pump();
+      expect(tester.widget<ObsidianField>(title).focusNode!.hasFocus, isTrue);
+      expect(first.fields['title'], 'Без потери фокуса');
+      expect(second.fields['album'], 'Other');
+
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets('bulk dialog edits only explicitly selected fields', (
+    tester,
+  ) async {
+    await selection.select(['/first.flac', '/second.flac']);
+    await selection.prepare(selection.files.first);
+    await selection.prepare(selection.files.single);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await click(tester, find.text('Выбрать доступные'));
+    await click(tester, find.text('Изменить выбранные'));
+    final album = find
+        .byWidgetPredicate(
+          (widget) => widget is ObsidianField && widget.label == 'Альбом',
+        )
+        .last;
+    expect(tester.widget<ObsidianField>(album).enabled, isFalse);
+    await tester.tap(
+      find
+          .descendant(of: find.byType(Dialog), matching: find.byType(Checkbox))
+          .at(2),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget<ObsidianField>(album).enabled, isTrue);
+    await tester.enterText(album, 'Общий альбом');
+    await click(tester, find.text('Применить'));
+    expect(selection.drafts.map((draft) => draft.fields['album']), [
+      'Общий альбом',
+      'Общий альбом',
+    ]);
+    expect(selection.drafts.first.fields['artist'], 'Artist');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('duplicate decision and server acknowledgement are not success', (
     tester,
@@ -121,7 +182,7 @@ void main() {
     final draft = selection.drafts.single;
     expect(
       tester
-          .widget<TextFormField>(
+          .widget<ObsidianField>(
             find.byKey(ValueKey('import-${draft.id}-title')),
           )
           .enabled,
@@ -260,17 +321,17 @@ void main() {
       await selection.prepare(selection.files.single);
       await tester.pumpWidget(page());
       await tester.pumpAndSettle();
-      final removeCover = find.widgetWithText(TextButton, 'Удалить обложку');
+      final removeCover = find.widgetWithText(ObsidianButton, 'Удалить');
       await tester.ensureVisible(removeCover);
-      expect(tester.widget<TextButton>(removeCover).onPressed, isNull);
+      expect(tester.widget<ObsidianButton>(removeCover).onPressed, isNull);
       expect(selection.drafts.single.clearArtwork, isFalse);
-      await click(tester, find.text('Исходная обложка'));
+      await click(tester, find.text('Восстановить оригинал'));
       expect(selection.drafts.single.clearArtwork, isFalse);
       await click(tester, find.text('Сохранить встроенный текст'));
       await tester.tap(find.text('Заменить текст').last);
       await tester.pumpAndSettle();
       expect(selection.drafts.single.replaceLyrics, isTrue);
-      await tester.ensureVisible(find.byType(SwitchListTile));
+      await tester.ensureVisible(find.byType(ObsidianSwitch));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     });

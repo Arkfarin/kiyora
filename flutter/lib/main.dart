@@ -28,6 +28,7 @@ import 'core/widgets/selected_builder.dart';
 import 'features/onboarding/onboarding.dart';
 import 'features/onboarding/initial_library.dart';
 import 'features/library/track_actions.dart' show setTrackFavorite;
+import 'features/imports/import_draft_store.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -447,6 +448,8 @@ class _KiyoraAppState extends State<KiyoraApp> {
       } else {
         _preferences = UiPreferencesStore.linux();
       }
+      ImportDraftStore.applicationDataDirectory =
+          _preferences!.file.parent.path;
       await _preferences!.load();
       await KiyoraDiagnostics.instance.configure(
         File('${_preferences!.file.parent.path}/diagnostics.jsonl'),

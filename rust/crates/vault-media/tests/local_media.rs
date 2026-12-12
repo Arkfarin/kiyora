@@ -49,6 +49,30 @@ fn imports_probe_real_audio_metadata_and_hash_full_source() {
 }
 
 #[test]
+fn import_metadata_edits_round_trip_album_totals_publisher_and_language() {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/test-vectors/audio/tone.mp3");
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("updated.mp3");
+    std::fs::copy(source, &path).unwrap();
+    let mut metadata = inspect(&path).unwrap().metadata;
+    metadata.title = "Кийора тест".into();
+    metadata.track_number = 3;
+    metadata.track_total = 12;
+    metadata.disc_number = 2;
+    metadata.publisher = "Independent Label".into();
+    metadata.language = "ru".into();
+    vault_media::write_tags(&path, &metadata, None, None).unwrap();
+    let read = inspect(&path).unwrap().metadata;
+    assert_eq!(read.title, metadata.title);
+    assert_eq!(read.track_number, 3);
+    assert_eq!(read.track_total, 12);
+    assert_eq!(read.disc_number, 2);
+    assert_eq!(read.publisher, "Independent Label");
+    assert_eq!(read.language, "ru");
+}
+
+#[test]
 fn notification_thumbnail_is_bounded_and_rejects_malformed_images() {
     let source = image::RgbImage::from_pixel(1024, 512, image::Rgb([20, 80, 120]));
     let mut encoded = std::io::Cursor::new(Vec::new());

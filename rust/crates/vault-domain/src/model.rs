@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
@@ -21,6 +25,8 @@ pub struct Metadata {
     pub genre: String,
     #[serde(default)]
     pub track_number: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub track_total: u32,
     #[serde(default)]
     pub disc_number: u32,
     #[serde(default)]
@@ -35,6 +41,10 @@ pub struct Metadata {
     pub comment: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub copyright: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub publisher: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub language: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<LyricsReference>,
 }
@@ -58,6 +68,8 @@ pub struct MetadataPatch {
     pub year: Option<u32>,
     pub genre: Option<String>,
     pub track_number: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_total: Option<u32>,
     pub disc_number: Option<u32>,
     pub artwork: Option<Artwork>,
     pub clear_artwork: bool,
@@ -67,6 +79,10 @@ pub struct MetadataPatch {
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub copyright: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lyrics: Option<LyricsReference>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -91,10 +107,13 @@ impl MetadataPatch {
             year,
             genre,
             track_number,
+            track_total,
             disc_number,
             composer,
             comment,
-            copyright
+            copyright,
+            publisher,
+            language
         );
         if self.clear_lyrics {
             metadata.lyrics = None;

@@ -94,12 +94,15 @@ pub fn write_tags(
     tag.set_genre(metadata.genre.clone());
     tag.insert_text(ItemKey::Year, metadata.year.to_string());
     tag.set_track(metadata.track_number);
+    tag.insert_text(ItemKey::TrackTotal, metadata.track_total.to_string());
     tag.set_disk(metadata.disc_number);
     for (key, value) in [
         (ItemKey::AlbumArtist, &metadata.album_artist),
         (ItemKey::Composer, &metadata.composer),
         (ItemKey::Comment, &metadata.comment),
         (ItemKey::CopyrightMessage, &metadata.copyright),
+        (ItemKey::Publisher, &metadata.publisher),
+        (ItemKey::Language, &metadata.language),
     ] {
         tag.insert_text(key, value.clone());
     }

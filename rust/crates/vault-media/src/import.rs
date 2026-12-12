@@ -116,6 +116,14 @@ pub fn inspect_with_cancel(
             .get_string(ItemKey::CopyrightMessage)
             .unwrap_or_default()
             .to_owned();
+        normalized.publisher = tag
+            .get_string(ItemKey::Publisher)
+            .unwrap_or_default()
+            .to_owned();
+        normalized.language = tag
+            .get_string(ItemKey::Language)
+            .unwrap_or_default()
+            .to_owned();
         normalized.performer = tag.artist().unwrap_or_default().into_owned();
         normalized.album = tag.album().unwrap_or_default().into_owned();
         normalized.genre = tag.genre().unwrap_or_default().into_owned();
@@ -126,6 +134,11 @@ pub fn inspect_with_cancel(
         normalized.track_number = tag
             .get_string(ItemKey::TrackNumber)
             .and_then(parse_number)
+            .unwrap_or_default();
+        normalized.track_total = tag
+            .get_string(ItemKey::TrackTotal)
+            .and_then(parse_number)
+            .or_else(|| tag.get_string(ItemKey::TrackNumber).and_then(parse_total))
             .unwrap_or_default();
         normalized.disc_number = tag
             .get_string(ItemKey::DiscNumber)
@@ -212,6 +225,10 @@ pub fn inspect_with_cancel(
 }
 fn parse_number(value: &str) -> Option<u32> {
     value.split('/').next()?.trim().parse().ok()
+}
+
+fn parse_total(value: &str) -> Option<u32> {
+    value.split_once('/')?.1.trim().parse().ok()
 }
 
 /// Copies a selected import to a private staging file while recalculating its digest.

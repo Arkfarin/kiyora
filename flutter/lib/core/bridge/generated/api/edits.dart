@@ -192,10 +192,13 @@ class MetadataEdit {
   final int? year;
   final String? genre;
   final int? trackNumber;
+  final int? trackTotal;
   final int? discNumber;
   final String? composer;
   final String? comment;
   final String? copyright;
+  final String? publisher;
+  final String? language;
   final Uint8List? artwork;
   final bool clearArtwork;
   final Lyrics? lyrics;
@@ -211,10 +214,13 @@ class MetadataEdit {
     this.year,
     this.genre,
     this.trackNumber,
+    this.trackTotal,
     this.discNumber,
     this.composer,
     this.comment,
     this.copyright,
+    this.publisher,
+    this.language,
     this.artwork,
     required this.clearArtwork,
     this.lyrics,
@@ -232,10 +238,13 @@ class MetadataEdit {
       year.hashCode ^
       genre.hashCode ^
       trackNumber.hashCode ^
+      trackTotal.hashCode ^
       discNumber.hashCode ^
       composer.hashCode ^
       comment.hashCode ^
       copyright.hashCode ^
+      publisher.hashCode ^
+      language.hashCode ^
       artwork.hashCode ^
       clearArtwork.hashCode ^
       lyrics.hashCode ^
@@ -255,10 +264,13 @@ class MetadataEdit {
           year == other.year &&
           genre == other.genre &&
           trackNumber == other.trackNumber &&
+          trackTotal == other.trackTotal &&
           discNumber == other.discNumber &&
           composer == other.composer &&
           comment == other.comment &&
           copyright == other.copyright &&
+          publisher == other.publisher &&
+          language == other.language &&
           artwork == other.artwork &&
           clearArtwork == other.clearArtwork &&
           lyrics == other.lyrics &&

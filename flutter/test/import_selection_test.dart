@@ -6,6 +6,7 @@ import 'package:kiyora/features/imports/import_draft_store.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api/jobs.dart' as jobs;
+import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/api/imports.dart' as imports;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
@@ -27,6 +28,39 @@ class MemoryDraftStore extends ImportDraftStore {
 }
 
 class ImportApi extends TestApi {
+  @override
+  Future<imports.Preview> crateApiImportsPreview({
+    required String sessionId,
+    required String previewId,
+    required String path,
+    required auth.Operation operation,
+  }) async => imports.Preview(
+    id: previewId,
+    filename: path.split('/').last,
+    metadata: content.Metadata(
+      title: path.split('/').last,
+      artist: '',
+      album: '',
+      albumArtist: '',
+      durationMs: BigInt.zero,
+      year: 0,
+      genre: '',
+      trackNumber: 0,
+      trackTotal: 0,
+      discNumber: 0,
+      bitrate: 0,
+      codec: 'flac',
+      composer: '',
+      comment: '',
+      copyright: '',
+      publisher: '',
+      language: '',
+    ),
+    digest: 'preview-digest',
+    sizeBytes: BigInt.zero,
+    warnings: const [],
+  );
+
   @override
   Future<List<imports.Preview>> crateApiImportsPreviews({
     required String sessionId,
@@ -124,4 +158,56 @@ void main() {
     await Future.wait([selection.send(), selection.send()]);
     expect(native.calls, hasLength(1));
   });
+
+  test(
+    'selection deduplicates paths and can exclude a single queued file',
+    () async {
+      await selection.select([
+        '/music/one.flac',
+        '/music/two.flac',
+        '/music/one.flac',
+      ]);
+      expect(selection.files.map((file) => file.path), [
+        '/music/one.flac',
+        '/music/two.flac',
+      ]);
+      selection.excludeFile(selection.files.first);
+      await selection.send();
+      expect(native.calls.single.$3.map((file) => file.path), [
+        '/music/two.flac',
+      ]);
+    },
+  );
+
+  test(
+    'bulk changes notify only affected drafts and persist together',
+    () async {
+      await selection.select(['/music/one.flac', '/music/two.flac']);
+      for (final file in selection.files.toList()) {
+        await selection.prepare(file);
+      }
+      final drafts = selection.drafts;
+      var selectionRebuilds = 0;
+      final draftRebuilds = [0, 0];
+      selection.addListener(() => selectionRebuilds++);
+      for (var i = 0; i < drafts.length; i++) {
+        final index = i;
+        drafts[i].addListener(() => draftRebuilds[index]++);
+      }
+      selection.updateMany(drafts, (draft) => draft.fields['album'] = 'Shared');
+      expect(drafts.map((draft) => draft.fields['album']), [
+        'Shared',
+        'Shared',
+      ]);
+      expect(draftRebuilds, [1, 1]);
+      expect(selectionRebuilds, 0);
+      await selection.saveDrafts();
+      expect(
+        (await selection.store.read()).map(
+          (draft) => (draft['fields'] as Map)['album'],
+        ),
+        ['Shared', 'Shared'],
+      );
+    },
+  );
 }
