@@ -81,7 +81,7 @@ Platform support and release timing are not guaranteed. A working source tree do
 
 ## Building from Source
 
-Kiyora is currently an early-development project. Version 0.2.2 provides a directly installable Android ARM64 APK and a Linux x64 archive on [GitHub Releases](https://github.com/Arkfarin/kiyora/releases); the Linux archive is not a system installer.
+Kiyora is currently an early-development project. [GitHub Releases](https://github.com/Arkfarin/kiyora/releases) offer a signed Android ARM64 APK and, starting with v0.3.10, a Linux x86_64 **AppImage**. Download the AppImage, run `chmod +x kiyora-*.AppImage`, then launch it directly. Linux compatibility and real-device testing remain limited.
 
 The Flutter application is located in [`flutter/`](flutter/). The native Cargo workspace is in [`rust/`](rust/); build and test scripts use that directory. Native integration, generated bindings, and platform-specific dependencies may be required to build and run it.
 

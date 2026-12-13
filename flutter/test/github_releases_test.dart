@@ -20,9 +20,9 @@ Map<String, dynamic> payload({
           'https://github.com/Arkfarin/kiyora/releases/download/$tag/kiyora-$tag-android-arm64.apk',
     },
     {
-      'name': 'kiyora-$tag-linux-x64.tar.gz',
+      'name': 'kiyora-$tag-linux-x64.AppImage',
       'browser_download_url':
-          'https://github.com/Arkfarin/kiyora/releases/download/$tag/kiyora-$tag-linux-x64.tar.gz',
+          'https://github.com/Arkfarin/kiyora/releases/download/$tag/kiyora-$tag-linux-x64.AppImage',
     },
   ],
 };
@@ -52,7 +52,36 @@ void main() {
     expect(android.download!.path, endsWith('kiyora-v0.2.0-android-arm64.apk'));
 
     final linux = ReleaseInfo.parse(payload(), UpdatePlatform.linuxX64)!;
-    expect(linux.download!.path, endsWith('kiyora-v0.2.0-linux-x64.tar.gz'));
+    expect(linux.download!.path, endsWith('kiyora-v0.2.0-linux-x64.AppImage'));
+  });
+
+  test('Linux update ignores legacy archive assets and mismatched AppImage URLs', () {
+    final tag = 'v0.3.10';
+    final legacy = ReleaseInfo.parse({
+      ...payload(tag: tag),
+      'assets': [
+        {
+          'name': 'kiyora-$tag-linux-x64.tar.gz',
+          'browser_download_url':
+              'https://github.com/Arkfarin/kiyora/releases/download/$tag/kiyora-$tag-linux-x64.tar.gz',
+        },
+      ],
+    }, UpdatePlatform.linuxX64)!;
+    expect(legacy.download, isNull);
+    expect(legacy.preferredUrl, legacy.page);
+
+    final tampered = ReleaseInfo.parse({
+      ...payload(tag: tag),
+      'assets': [
+        {
+          'name': 'kiyora-$tag-linux-x64.AppImage',
+          'browser_download_url':
+              'https://github.com/Arkfarin/kiyora/releases/download/v0.3.9/kiyora-$tag-linux-x64.AppImage',
+        },
+      ],
+    }, UpdatePlatform.linuxX64)!;
+    expect(tampered.download, isNull);
+    expect(tampered.preferredUrl, tampered.page);
   });
 
   test('missing expected asset opens release page instead', () {

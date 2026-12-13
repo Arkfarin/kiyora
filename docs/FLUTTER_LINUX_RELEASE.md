@@ -1,8 +1,31 @@
 # Linux build and release status
 
-No stable release or validated system installer is available from this checkpoint.
-A release tar package has now passed extraction, native authentication setup and
-first-frame/normal-close checks on the current CachyOS host (2026-11-24).
+This document also preserves a historical tar packaging checkpoint from
+2026-11-24. Starting with **v0.3.10**, the release pipeline builds and verifies
+an executable Linux x86_64 AppImage instead of publishing that tar archive.
+The AppImage is a portable application bundle, not a fully validated system installer.
+
+## AppImage distribution (v0.3.10 onward)
+
+Release assets are named `kiyora-vX.Y.Z-linux-x64.AppImage`. Download one from
+[GitHub Releases](https://github.com/Arkfarin/kiyora/releases) and launch it:
+
+```sh
+chmod +x kiyora-vX.Y.Z-linux-x64.AppImage
+./kiyora-vX.Y.Z-linux-x64.AppImage
+```
+
+On systems without FUSE, use
+`APPIMAGE_EXTRACT_AND_RUN=1 ./kiyora-vX.Y.Z-linux-x64.AppImage`.
+The user profile and Vault state stay in private application storage, not in the
+AppImage. As before, an unlocked Secret Service provider is required for account
+credentials, and older distribution compatibility is not guaranteed.
+
+`python3 flutter/tool/package_desktop.py` now creates a Linux AppImage. The
+tag-triggered CI verifies the AppImage checksum, packaged Flutter/Rust/TDLib
+files, third-party licenses, native dependency resolution, and an X11 window
+smoke test before publication. Use the matching `SHA256SUMS` to verify the
+downloaded asset. The historical tar checks below are retained for reference.
 
 ## Reproduced build
 
@@ -63,20 +86,20 @@ Private D-Bus helper processes logged disconnection messages when their test bus
 was torn down after application exit. This was not a clean installation test,
 visual acceptance, or a test of native Xorg/KDE/GNOME.
 
-## TDLib and verified tar packaging
+## Historical TDLib and tar packaging (2026-11-24)
 
 Plain `flutter build linux` does not bundle TDLib. Onboarding/profile-only tests
 do not need it and do not prove Telegram connectivity. The native resolver accepts
 an explicit `KIYORA_TDJSON` path, then searches bundle resources and paths relative
 to the executable. It does not search the working directory.
 
-The existing Linux packaging entry point is:
+The Linux packaging entry point at this checkpoint was:
 
 ```sh
 python3 flutter/tool/package_desktop.py
 ```
 
-On Linux it prepares pinned native sources, builds a release bundle, adds TDLib
+At that checkpoint, it prepared pinned native sources, built a release bundle, added TDLib
 and license files, and creates a tar archive with SHA256SUMS under
 `flutter/build/packages/`. The Linux payload now includes the existing decoder
 licenses and the license/patch notice for the modified MPRIS dependency.

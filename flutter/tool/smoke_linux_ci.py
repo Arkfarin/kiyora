@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Launch the extracted release under an isolated X11 CI session."""
+"""Launch the released AppImage under an isolated X11 CI session."""
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 
@@ -89,17 +89,16 @@ def close_window(process, window):
 
 
 def main():
-    archive = Path(sys.argv[1]).resolve()
+    artifact = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="kiyora-ci-window-") as tmp:
         root = Path(tmp)
-        bundle = root / "bundle with spaces"
-        bundle.mkdir()
-        with tarfile.open(archive) as source:
-            source.extractall(bundle, filter="data")
+        image = root / "KIYORA with spaces.AppImage"
+        shutil.copyfile(artifact, image)
+        image.chmod(0o755)
         data = root / "data"
         data.mkdir(mode=0o700)
         env = dict(os.environ, GDK_BACKEND="x11", KIYORA_DATA_DIR=str(data),
-                   LIBGL_ALWAYS_SOFTWARE="1")
+                   LIBGL_ALWAYS_SOFTWARE="1", APPIMAGE_EXTRACT_AND_RUN="1")
         for name in ("KIYORA_NATIVE_LIBRARY", "KIYORA_TDJSON", "KIYORA_NATIVE_RESOURCES"):
             env.pop(name, None)
         with tempfile.TemporaryFile() as log:
@@ -112,7 +111,7 @@ def main():
                     if wm.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("Openbox did not become ready")
                     time.sleep(0.2)
-                process = subprocess.Popen(["dbus-run-session", "--", str(bundle / "kiyora")],
+                process = subprocess.Popen(["dbus-run-session", "--", str(image)],
                                            cwd=root, env=env, stdout=log, stderr=log,
                                            start_new_session=True)
                 window = wait_for_window(process)

@@ -7,6 +7,7 @@ void main() {
   Future<void> mount(
     WidgetTester tester, {
     required Future<ReleaseInfo?> Function(UpdatePlatform) loadRelease,
+    UpdatePlatform platform = UpdatePlatform.androidArm64,
     String installedVersion = '0.1.0',
     Future<bool> Function(Uri)? openUrl,
   }) async {
@@ -16,7 +17,7 @@ void main() {
           body: ListView(
             children: [
               ReleaseUpdates(
-                platform: UpdatePlatform.androidArm64,
+                platform: platform,
                 loadVersion: () async => (installedVersion, '1'),
                 loadRelease: loadRelease,
                 openUrl: openUrl ?? (_) async => true,
@@ -53,6 +54,30 @@ void main() {
     expect(find.text('Доступна новая версия: 0.2.0'), findsOneWidget);
     await tester.tap(find.text('Скачать APK 0.2.0'));
     expect(opened.single.path, endsWith('.apk'));
+  });
+
+  testWidgets('Linux update action downloads the AppImage', (tester) async {
+    final opened = <Uri>[];
+    final candidate = ReleaseInfo(
+      version: AppVersion.parse('0.3.10')!,
+      page: Uri.parse(
+        'https://github.com/Arkfarin/kiyora/releases/tag/v0.3.10',
+      ),
+      download: Uri.parse(
+        'https://github.com/Arkfarin/kiyora/releases/download/v0.3.10/kiyora-v0.3.10-linux-x64.AppImage',
+      ),
+    );
+    await mount(
+      tester,
+      platform: UpdatePlatform.linuxX64,
+      loadRelease: (_) async => candidate,
+      openUrl: (uri) async {
+        opened.add(uri);
+        return true;
+      },
+    );
+    await tester.tap(find.text('Скачать AppImage 0.3.10'));
+    expect(opened.single.path, endsWith('kiyora-v0.3.10-linux-x64.AppImage'));
   });
 
   testWidgets('current version does not display download action', (

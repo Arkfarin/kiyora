@@ -71,7 +71,7 @@ class ReleaseInfo {
 
     final expectedName = switch (platform) {
       UpdatePlatform.androidArm64 => 'kiyora-$tag-android-arm64.apk',
-      UpdatePlatform.linuxX64 => 'kiyora-$tag-linux-x64.tar.gz',
+      UpdatePlatform.linuxX64 => 'kiyora-$tag-linux-x64.AppImage',
     };
     Uri? download;
     final assets = json['assets'];

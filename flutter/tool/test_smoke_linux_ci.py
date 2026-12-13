@@ -4,7 +4,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -176,11 +175,12 @@ int main(int argc, char **argv) {
             flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "gtk+-3.0"], text=True).split()
             binary = root / "kiyora"
             subprocess.run(["cc", str(source), "-o", str(binary), *flags], check=True, timeout=30)
-            archive = root / "fixture.tar.gz"
-            with tarfile.open(archive, "w:gz") as output:
-                output.add(binary, arcname="kiyora")
+            # The fixture stands in for the executable AppImage runtime; CI
+            # additionally launches the actual generated AppImage.
+            image = root / "fixture.AppImage"
+            binary.rename(image)
             result = subprocess.run(["xvfb-run", "-a", "-s", "-screen 0 1600x1000x24",
-                                     sys.executable, str(Path(smoke.__file__)), str(archive)],
+                                     sys.executable, str(Path(smoke.__file__)), str(image)],
                                     capture_output=True, text=True, timeout=80)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("window mapped and closed normally", result.stdout)

@@ -48,9 +48,14 @@ if not library.is_file():
     raise SystemExit('Native preparation did not produce TDLib')
 output = flutter_root / 'build/packages'
 output.mkdir(parents=True, exist_ok=True)
-archive = shutil.make_archive(str(output / f'kiyora-flutter-{platform}-x64-{mode}'),
-                              'zip' if windows else 'gztar', root_dir=bundle)
-artifacts = [Path(archive)]
+package_base = output / f'kiyora-flutter-{platform}-x64-{mode}'
+if windows:
+    artifacts = [Path(shutil.make_archive(str(package_base), 'zip', root_dir=bundle))]
+else:
+    from build_appimage import build_appimage
+
+    artifacts = [build_appimage(bundle, package_base.with_suffix('.AppImage'),
+                                rust_root / 'icons/128x128@2x.png', output / '.appimage-tools')]
 if args.deb:
     if windows:
         raise SystemExit('--deb requires Linux')

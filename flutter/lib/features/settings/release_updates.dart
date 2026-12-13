@@ -219,7 +219,7 @@ class _ReleaseUpdatesState extends State<ReleaseUpdates> {
                 icon: Icons.system_update_alt,
                 title: _platform == UpdatePlatform.androidArm64
                     ? 'Скачать APK ${_latest!.version}'
-                    : 'Скачать Linux ${_latest!.version}',
+                    : 'Скачать AppImage ${_latest!.version}',
                 description: _latest!.download == null
                     ? 'Файл для этой платформы не найден. Открыть страницу релиза.'
                     : 'Откроется браузер. Установка выполняется вручную.',

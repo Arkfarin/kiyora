@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a Linux tar package and run its native libraries from a path with spaces."""
+"""Verify a Linux AppImage (or legacy tar package) from a path with spaces."""
 import argparse
 import hashlib
 import json
@@ -10,10 +10,38 @@ import sys
 import tarfile
 import tempfile
 
+from build_appimage import APP_ID
+
 
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def extract_bundle(archive, directory):
+    """Exercise the AppImage runtime's extraction path without requiring FUSE."""
+    bundle = directory / "application with spaces"
+    if archive.suffix == ".AppImage":
+        with archive.open("rb") as source:
+            header = source.read(11)
+        if header[:4] != b"\x7fELF" or header[8:11] != b"AI\x02":
+            raise SystemExit("Package is not a type-2 AppImage")
+        if not os.access(archive, os.X_OK):
+            raise SystemExit("AppImage lost its execute permission")
+        subprocess.run([str(archive), "--appimage-extract"], cwd=directory,
+                       stdout=subprocess.DEVNULL, check=True, timeout=180)
+        (directory / "squashfs-root").rename(bundle)
+        for name in ("AppRun", f"{APP_ID}.desktop", f"{APP_ID}.png", ".DirIcon"):
+            path = bundle / name
+            if not path.is_file() or not path.stat().st_size:
+                raise SystemExit(f"AppImage entry missing or empty: {name}")
+        if not os.access(bundle / "AppRun", os.X_OK):
+            raise SystemExit("AppRun lost its execute permission")
+    else:
+        bundle.mkdir()
+        with tarfile.open(archive) as source:
+            source.extractall(bundle, filter="data")
+    return bundle
 
 
 def main():
@@ -28,10 +56,7 @@ def main():
     if checksums.get(archive.name) != digest(archive):
         raise SystemExit("Package digest does not match SHA256SUMS")
     with tempfile.TemporaryDirectory(prefix="kiyora extracted package ") as temporary:
-        bundle = Path(temporary) / "application with spaces"
-        bundle.mkdir()
-        with tarfile.open(archive) as source:
-            source.extractall(bundle, filter="data")
+        bundle = extract_bundle(archive, Path(temporary))
         required = ["kiyora", "lib/libkiyora_flutter_bridge.so", "lib/libapp.so",
                     "lib/libflutter_linux_gtk.so", "data/icudtl.dat", "native/libtdjson.so",
                     "licenses/native/TDLib.txt", "licenses/native/OpenSSL.txt",
@@ -51,18 +76,22 @@ def main():
             raise SystemExit("Packaged TDLib identity differs from the reviewed pin")
         if manifest["sha256"] != digest(bundle / "native/libtdjson.so"):
             raise SystemExit("Packaged TDLib digest mismatch")
+        # Match AppRun's loader search path so plugin RUNPATH entries left by
+        # Flutter cannot silently resolve a library from the build machine.
+        env = dict(os.environ)
+        env["LD_LIBRARY_PATH"] = str(bundle / "lib")
         for path in [bundle / "kiyora", *sorted((bundle / "lib").glob("*.so")),
                      bundle / "native/libtdjson.so"]:
             linkage = subprocess.check_output(["ldd", str(path)], text=True,
-                                              stderr=subprocess.STDOUT)
+                                              stderr=subprocess.STDOUT, env=env)
             if "not found" in linkage:
                 raise SystemExit(f"Unresolved dependency in {path.name}:\n{linkage}")
-        print("Archive checksum, payload, licenses and host dependencies passed.", flush=True)
+        print("Package checksum, payload, licenses and host dependencies passed.", flush=True)
         subprocess.run([sys.executable, str(root / "flutter/tool/test_auth.py"),
-                        "--bundle", str(bundle)], cwd=temporary, check=True, timeout=310)
+                        "--bundle", str(bundle)], cwd=temporary, env=env, check=True, timeout=310)
         if args.window_smoke:
             subprocess.run([sys.executable, str(root / "flutter/tool/smoke_linux_window.py"),
-                            str(bundle)], cwd=temporary, check=True, timeout=100)
+                            str(bundle)], cwd=temporary, env=env, check=True, timeout=100)
     print("Extracted package verification passed; temporary installation removed.")
 
 

@@ -1,6 +1,6 @@
 # GitHub Actions builds
 
-The Build workflow runs on pushes to master, pull requests targeting master,
+The Build workflow runs on pushes to main, pull requests targeting main,
 manual dispatch and v* tags. Both jobs use Ubuntu 24.04 x86_64, Flutter 3.50.0
 at the reviewed SDK revision, Rust 1.99.1 and locked application dependencies.
 Android uses JDK 21, SDK 36, NDK 28.2.13676358 and Gradle 9.5.0.
@@ -16,14 +16,15 @@ Gradle build output are cached.
 
 The Linux job runs Flutter analysis/tests, Rust workspace tests, packaging and
 build-configuration checks. Both platforms build real native TDLib and bridge
-libraries. Linux verifies the extracted tar with the existing native auth
-lifecycle test and runs an X11 launch/close smoke using Xvfb and Openbox.
+libraries. Linux verifies the extracted AppImage payload with the existing
+native auth lifecycle test and runs the AppImage itself in an X11 launch/close
+smoke using Xvfb and Openbox, without requiring FUSE in the CI runner.
 Linux also checks `cargo fmt`, `cargo clippy` and regenerates bridge bindings
 with the pinned code generator. Generated Dart/Rust is formatted consistently
 before comparison, and the build fails when the result differs from Git.
 By default Android packages ARM64 only and checks native libraries, ELF/ZIP alignment
 and the APK signature. The profile APK is for test use; it uses debug signing.
-The Linux CI tar and profile APK contain deliberately synthetic Telegram
+The Linux CI AppImage and profile APK contain deliberately synthetic Telegram
 application credentials; they are not production distributions.
 
 Download versioned platform artifacts and SHA256SUMS from the workflow run.
@@ -39,7 +40,7 @@ In Actions → Build → Run workflow, choose a branch and enable
 `android_x86_64` (disabled by default). Alternatively:
 
 ```sh
-gh workflow run build.yml --ref master -f android_x86_64=true
+gh workflow run build.yml --ref main -f android_x86_64=true
 ```
 
 This adds a third matrix job, `android-x86_64`, with the Rust
@@ -112,14 +113,14 @@ against `pubspec.yaml`. Both platforms must pass before the separate release
 job (the only job with contents:write) checks checksums and
 creates a GitHub Release. Assets are:
 
-- kiyora-v0.1.0-linux-x64.tar.gz
+- kiyora-v0.3.10-linux-x64.AppImage
 - kiyora-v0.1.0-android-arm64.apk
 - SHA256SUMS
 
 A missing secret or invalid signature fails the tag build. The release job
 does not overwrite an existing release; use a new version tag for new assets.
 Manual dispatch on a regular branch produces CI artifacts; dispatch on a tag
-uses the release path. Linux tar is built against Ubuntu 24.04 system libraries;
+uses the release path. Linux AppImage is built against Ubuntu 24.04 system libraries;
 older distribution compatibility is not certified.
 
 These automated checks do not replace real Android hardware, 16 KiB-page
