@@ -26,6 +26,33 @@ void main() {
     await pending;
   });
 
+  test('equivalent paths share the same pending write queue', () async {
+    await Directory('${root.path}/nested').create();
+    final first = ImportDraftStore(File('${root.path}/drafts.json'));
+    final alias = ImportDraftStore(File('${root.path}/nested/../drafts.json'));
+    await first.write([
+      {'title': 'old'},
+    ]);
+    final pending = first.write([
+      {'title': 'latest'},
+    ]);
+    expect(await alias.read(), [
+      {'title': 'latest'},
+    ]);
+    await pending;
+    await Future.wait([
+      alias.write([
+        {'title': 'first'},
+      ]),
+      first.write([
+        {'title': 'last'},
+      ]),
+    ]);
+    expect(await alias.read(), [
+      {'title': 'last'},
+    ]);
+  });
+
   test(
     'stores for one profile serialize saves and snapshot mutable fields',
     () async {

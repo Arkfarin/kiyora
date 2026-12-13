@@ -164,8 +164,9 @@ class _ImportEditorState extends State<ImportEditor> {
       );
     }
     return ExpansionTile(
-      key: PageStorageKey('import-editor-${draft.id}'),
-      initiallyExpanded: !draft.applied,
+      key: ValueKey('import-editor-${draft.id}'),
+      initiallyExpanded: draft.editorExpanded,
+      onExpansionChanged: (expanded) => draft.editorExpanded = expanded,
       leading: widget.onSelected == null || draft.locked
           ? const Icon(Icons.music_note_outlined)
           : Checkbox(

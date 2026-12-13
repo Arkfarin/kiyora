@@ -49,9 +49,21 @@ class _ImportViewState extends State<ImportView> {
     if (_selection.drafts.isNotEmpty) _stage = _ImportStage.edit;
     _refresh();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && !_selection.restored) _selection.restore();
+      if (mounted && !_selection.restored) unawaited(_restoreDrafts());
     });
     b.jobRevision.addListener(_scheduleRefresh);
+  }
+
+  Future<void> _restoreDrafts() async {
+    final wasRestored = _selection.restored;
+    await _selection.restore();
+    if (mounted &&
+        !wasRestored &&
+        _selection.restored &&
+        _selection.drafts.isNotEmpty &&
+        _selection.files.isEmpty) {
+      setState(() => _stage = _ImportStage.edit);
+    }
   }
 
   @override
@@ -137,14 +149,15 @@ class _ImportViewState extends State<ImportView> {
   }
 
   Future<void> _prepareOne(jobs.ImportFile file) async {
-    await _selection.prepare(file);
     if (mounted) setState(() => _stage = _ImportStage.edit);
+    await _selection.prepare(file);
   }
 
   Future<void> _prepareAll() async {
     if (_preparing || _selection.retrying || _selection.files.isEmpty) return;
     final pending = _selection.files.toList();
     setState(() {
+      _stage = _ImportStage.edit;
       _preparing = true;
       _stopPreparing = false;
       _prepared = 0;
@@ -215,6 +228,9 @@ class _ImportViewState extends State<ImportView> {
       // once per visible row (which used to copy the entire batch repeatedly).
       final files = _selection.files;
       final drafts = _selection.drafts;
+      final hasSelectedEditableDraft = drafts.any(
+        (draft) => !draft.locked && _selectedDraftIds.contains(draft.id),
+      );
       final draftTitles = {
         for (final draft in drafts)
           draft.id: draft.fields['title'] ?? draft.filename,
@@ -292,7 +308,7 @@ class _ImportViewState extends State<ImportView> {
                     runSpacing: KiyoraMetrics.space8,
                     children: [
                       ObsidianButton(
-                        onPressed: b.busy ? null : _selection.restore,
+                        onPressed: b.busy ? null : _restoreDrafts,
                         icon: Icons.refresh,
                         label: _selection.restored
                             ? 'Проверить состояние импорта'
@@ -482,7 +498,7 @@ class _ImportViewState extends State<ImportView> {
                             label: 'Изменить выбранные',
                             icon: Icons.edit_note_outlined,
                             variant: ObsidianButtonVariant.primary,
-                            onPressed: _selectedDraftIds.isEmpty || b.busy
+                            onPressed: !hasSelectedEditableDraft || b.busy
                                 ? null
                                 : () => _bulkEdit(drafts),
                           ),

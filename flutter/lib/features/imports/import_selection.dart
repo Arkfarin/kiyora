@@ -29,7 +29,7 @@ class ImportSelection extends ChangeNotifier {
   }
   final ImportDraftStore store;
   final List<ImportDraft> _drafts = [];
-  final Set<String> _duplicateInFlight = {};
+  final Set<String> _draftOperationsInFlight = {};
   List<ImportDraft> get drafts => List.unmodifiable(_drafts);
   bool _loaded = false;
   bool restored = false;
@@ -64,11 +64,15 @@ class ImportSelection extends ChangeNotifier {
     final command = backend.commandResults.value;
     if (!_active || command == null) return;
     for (final draft in _drafts) {
-      if ((draft.id == command.operationId ||
-              draft.duplicateOperationId == command.operationId) &&
+      if ((draft.duplicateOperationId ?? draft.id) == command.operationId &&
           draft.locked) {
+        if (draft.applied && command.state != edits.CommandState.applied) {
+          continue;
+        }
+        final wasApplied = draft.applied;
         draft.command = command;
         draft.review = null;
+        if (!wasApplied && draft.applied) backend.libraryRevision.value++;
         draft.notifyChanged();
         notifyListeners();
       }
@@ -113,11 +117,19 @@ class ImportSelection extends ChangeNotifier {
       if (page.length < pageSize) break;
     }
     for (final draft in _drafts.where((d) => d.locked)) {
-      draft.command = await edits.commandStatus(
+      final previous = draft.command;
+      final operationId = draft.duplicateOperationId ?? draft.id;
+      final command = await edits.commandStatus(
         sessionId: sessionId,
-        operationId: draft.duplicateOperationId ?? draft.id,
+        operationId: operationId,
       );
       if (!_active) return;
+      // A command event can arrive while the status request is in flight.
+      if (!draft.applied &&
+          identical(draft.command, previous) &&
+          (draft.duplicateOperationId ?? draft.id) == operationId) {
+        draft.command = command;
+      }
       if (draft.command != null) draft.review = null;
     }
     restored = true;
@@ -297,6 +309,21 @@ class ImportSelection extends ChangeNotifier {
 
   Future<void> retryDuplicate(ImportDraft draft) => _runDuplicate(draft);
 
+  // Metadata-only duplicate edits use the local mutation lane, which can
+  // overlap the global busy lane. Serialize operations on each draft instead
+  // of blocking unrelated local edits during a long import or sync.
+  Future<void> _operateDraft(
+    ImportDraft draft,
+    Future<void> Function(auth.Operation) run,
+  ) async {
+    if (!_active || !_draftOperationsInFlight.add(draft.id)) return;
+    try {
+      await backend.operate(run);
+    } finally {
+      _draftOperationsInFlight.remove(draft.id);
+    }
+  }
+
   Future<void> _runDuplicate(
     ImportDraft draft, {
     DuplicateDecision? requested,
@@ -305,14 +332,14 @@ class ImportSelection extends ChangeNotifier {
     if (!_active ||
         !_drafts.contains(draft) ||
         draft.applied ||
-        !_duplicateInFlight.add(draft.id)) {
+        !_draftOperationsInFlight.add(draft.id)) {
       return;
     }
     try {
       final decision = draft.duplicateDecision ?? requested;
       if (decision == null) return;
       Future<void> operation(auth.Operation handle) async {
-        if (!_active || draft.applied) return;
+        if (!_active || draft.applied || !_drafts.contains(draft)) return;
         if (draft.request == null) {
           throw StateError('Отсутствует сохранённый запрос импорта');
         }
@@ -331,9 +358,9 @@ class ImportSelection extends ChangeNotifier {
           if (existing == null) {
             throw StateError('Выбранный трек больше не существует');
           }
-          if (!_active) return;
+          if (!_active || draft.applied || draft.review == null) return;
           final freshOperationId = await api.newOperationId();
-          if (!_active) return;
+          if (!_active || draft.applied || draft.review == null) return;
           draft.duplicateDecision = decision;
           draft.duplicateTrackId = target;
           draft.duplicateOperationId = freshOperationId;
@@ -359,6 +386,10 @@ class ImportSelection extends ChangeNotifier {
           );
         }
 
+        if (!_active || draft.applied || !_drafts.contains(draft)) return;
+        // The old review no longer proves that an import was not submitted.
+        draft.review = null;
+        draft.notifyChanged();
         final frozen = draft.request!;
         final edit = frozen.edit;
         if (decision == DuplicateDecision.updateMetadata) {
@@ -383,6 +414,7 @@ class ImportSelection extends ChangeNotifier {
             clearArtwork: false,
             clearLyrics: false,
           );
+          final previous = draft.command;
           final command = await edits.editMetadata(
             sessionId: sessionId,
             operationId: draft.duplicateOperationId!,
@@ -391,12 +423,13 @@ class ImportSelection extends ChangeNotifier {
             operation: handle,
           );
           if (!_active) return;
-          draft.command = command;
-          draft.review = null;
-          if (draft.applied) backend.libraryRevision.value++;
-          draft.notifyChanged();
-          notifyListeners();
+          _result(
+            draft,
+            imports.ImportResult.command(command: command),
+            previous,
+          );
         } else {
+          final previous = draft.command;
           final result = await imports.replace(
             sessionId: sessionId,
             previewId: draft.id,
@@ -408,7 +441,7 @@ class ImportSelection extends ChangeNotifier {
             writeTags: frozen.writeTags,
             operation: handle,
           );
-          if (_active) _result(draft, result);
+          if (_active) _result(draft, result, previous);
         }
       }
 
@@ -418,21 +451,25 @@ class ImportSelection extends ChangeNotifier {
         await backend.operate(operation, localErrorFeedback: true);
       }
     } finally {
-      _duplicateInFlight.remove(draft.id);
+      _draftOperationsInFlight.remove(draft.id);
     }
   }
 
   Future<void> submit(ImportDraft draft, {bool confirmDuplicate = false}) {
     if (draft.duplicateDecision != null) return retryDuplicate(draft);
-    return backend.operate((operation) async {
+    return _operateDraft(draft, (operation) async {
       if (!_active || !_drafts.contains(draft) || draft.applied) return;
+      if (confirmDuplicate && draft.review == null) {
+        throw StateError('Дубликат ещё не подтверждён backend');
+      }
       if (draft.recoveredWithoutRequest) {
+        final previous = draft.command;
         final result = await imports.resume(
           sessionId: sessionId,
           operationId: draft.id,
           operation: operation,
         );
-        if (_active) _result(draft, result);
+        if (_active) _result(draft, result, previous);
         return;
       }
       final hadRequest = draft.request != null;
@@ -504,8 +541,6 @@ class ImportSelection extends ChangeNotifier {
         draft.notifyChanged();
       }
       if (confirmDuplicate) {
-        if (draft.review == null)
-          throw StateError('Дубликат ещё не подтверждён backend');
         draft.allowDuplicate =
             true; // Only this flag is excluded from the fingerprint.
       }
@@ -519,13 +554,14 @@ class ImportSelection extends ChangeNotifier {
         draft.notifyChanged();
         rethrow;
       }
-      if (!_active) return;
+      if (!_active || draft.applied) return;
       final request = draft.request!;
       // Once a new attempt starts, the previous duplicate review is no longer
       // evidence that nothing was sent. A lost reply must block discarding it.
       draft.review = null;
       draft.notifyChanged();
       notifyListeners();
+      final previous = draft.command;
       final result = await imports.commit(
         sessionId: sessionId,
         previewId: draft.id,
@@ -536,16 +572,28 @@ class ImportSelection extends ChangeNotifier {
         allowDuplicate: draft.allowDuplicate,
         operation: operation,
       );
-      if (_active) _result(draft, result);
+      if (_active) _result(draft, result, previous);
     });
   }
 
-  void _result(ImportDraft draft, imports.ImportResult result) {
+  void _result(
+    ImportDraft draft,
+    imports.ImportResult result,
+    edits.Command? previous,
+  ) {
+    // Native command events and RPC replies arrive through independent paths.
+    // Keep a newer event; an applied receipt is terminal even if an older
+    // snapshot arrives later or the same operation is retried.
+    if (draft.applied) return;
     switch (result) {
       case imports.ImportResult_Review(:final review):
+        if (!identical(draft.command, previous)) return;
         draft.review = review;
         draft.command = null;
       case imports.ImportResult_Command(:final command):
+        if (!identical(draft.command, previous) &&
+            command.state != edits.CommandState.applied)
+          return;
         draft.command = command;
         draft.review = null;
         if (command.state == edits.CommandState.applied)
@@ -555,30 +603,36 @@ class ImportSelection extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> discard(ImportDraft draft) => backend.operate((operation) async {
-    if (!_active || !_drafts.contains(draft)) return;
-    if (draft.locked && !draft.applied && draft.review == null) {
-      throw StateError(
-        'Результат отправки не подтверждён. Сначала проверьте состояние.',
-      );
-    }
-    await imports.discard(
-      sessionId: sessionId,
-      previewId: draft.id,
-      operation: operation,
-    );
-    if (!_active) return;
-    final index = _drafts.indexOf(draft);
-    _drafts.remove(draft);
-    try {
-      await _save();
-    } catch (_) {
-      _drafts.insert(index, draft);
-      notifyListeners();
-      rethrow;
-    }
-    notifyListeners();
-  });
+  Future<void> discard(ImportDraft draft) =>
+      _operateDraft(draft, (operation) async {
+        if (!_active || !_drafts.contains(draft)) return;
+        if (draft.duplicateDecision != null && !draft.applied) {
+          throw StateError(
+            'Результат отправки не подтверждён. Сначала проверьте состояние.',
+          );
+        }
+        if (draft.locked && !draft.applied && draft.review == null) {
+          throw StateError(
+            'Результат отправки не подтверждён. Сначала проверьте состояние.',
+          );
+        }
+        await imports.discard(
+          sessionId: sessionId,
+          previewId: draft.id,
+          operation: operation,
+        );
+        if (!_active) return;
+        final index = _drafts.indexOf(draft);
+        _drafts.remove(draft);
+        try {
+          await _save();
+        } catch (_) {
+          _drafts.insert(index, draft);
+          notifyListeners();
+          rethrow;
+        }
+        notifyListeners();
+      });
   final BackendController backend;
   final String sessionId;
   List<jobs.ImportFile> _files = [];

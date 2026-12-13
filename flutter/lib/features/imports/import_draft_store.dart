@@ -30,7 +30,7 @@ class ImportDraftStore {
   // Share the queue by path so neither instance reads stale data or races the
   // other's temporary-file rename. Entries disappear once the queue drains.
   static final Map<String, Future<void>> _pending = {};
-  String get _key => file.absolute.path;
+  String get _key => file.absolute.uri.normalizePath().toFilePath();
 
   factory ImportDraftStore.forProfile(String profile, String? vault) {
     final env = Platform.environment;

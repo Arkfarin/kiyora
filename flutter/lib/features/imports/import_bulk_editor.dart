@@ -44,6 +44,11 @@ class _ImportBulkEditorState extends State<ImportBulkEditor> {
   final _inputs = <String, TextEditingController>{};
   bool _loadingCover = false;
 
+  bool get _canEdit =>
+      !_loadingCover &&
+      !widget.selection.backend.busy &&
+      widget.selection.backend.session?.sessionId == widget.selection.sessionId;
+
   @override
   void initState() {
     super.initState();
@@ -61,7 +66,7 @@ class _ImportBulkEditorState extends State<ImportBulkEditor> {
   }
 
   void _apply() {
-    if (_enabled.isEmpty) return;
+    if (_enabled.isEmpty || !_canEdit) return;
     final changes = {for (final key in _enabled) key: _inputs[key]!.text};
     widget.selection.updateMany(widget.drafts, (draft) {
       draft.fields.addAll(changes);
@@ -70,6 +75,7 @@ class _ImportBulkEditorState extends State<ImportBulkEditor> {
   }
 
   Future<void> _setCover() async {
+    if (!_canEdit) return;
     setState(() => _loadingCover = true);
     try {
       await widget.selection.loadArtworkMany(widget.drafts, () async {
@@ -93,84 +99,98 @@ class _ImportBulkEditorState extends State<ImportBulkEditor> {
   }
 
   @override
-  Widget build(BuildContext context) => Dialog(
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 600, maxHeight: 720),
-      child: Padding(
-        padding: const EdgeInsets.all(KiyoraMetrics.space24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Массовое редактирование',
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: KiyoraMetrics.space8),
-            Text(
-              'Выбрано композиций: ${widget.drafts.length}. Отметьте поля, которые нужно изменить.',
-            ),
-            const SizedBox(height: KiyoraMetrics.space16),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: fields.length,
-                itemBuilder: (context, index) {
-                  final field = fields.entries.elementAt(index);
-                  return Padding(
-                    padding: const EdgeInsets.only(
-                      bottom: KiyoraMetrics.space12,
-                    ),
-                    child: Row(
-                      children: [
-                        Checkbox(
-                          value: _enabled.contains(field.key),
-                          onChanged: (value) => setState(() {
-                            if (value == true) {
-                              _enabled.add(field.key);
-                            } else {
-                              _enabled.remove(field.key);
-                            }
-                          }),
-                        ),
-                        Expanded(
-                          child: ObsidianField(
-                            label: field.value,
-                            controller: _inputs[field.key],
-                            enabled: _enabled.contains(field.key),
-                          ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: KiyoraMetrics.space12),
-            ObsidianButton(
-              label: 'Установить общую обложку',
-              icon: Icons.image_outlined,
-              loading: _loadingCover,
-              onPressed: _loadingCover ? null : _setCover,
-            ),
-            const SizedBox(height: KiyoraMetrics.space16),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.selection.backend,
+    builder: (context, _) => PopScope(
+      canPop: !_loadingCover,
+      child: Dialog(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 600, maxHeight: 720),
+          child: Padding(
+            padding: const EdgeInsets.all(KiyoraMetrics.space24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ObsidianButton(
-                  label: 'Закрыть',
-                  variant: ObsidianButtonVariant.subtle,
-                  onPressed: () => Navigator.of(context).pop(),
+                Text(
+                  'Массовое редактирование',
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
-                const SizedBox(width: KiyoraMetrics.space8),
+                const SizedBox(height: KiyoraMetrics.space8),
+                Text(
+                  'Выбрано композиций: ${widget.drafts.length}. Отметьте поля, которые нужно изменить.',
+                ),
+                const SizedBox(height: KiyoraMetrics.space16),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: fields.length,
+                    itemBuilder: (context, index) {
+                      final field = fields.entries.elementAt(index);
+                      return Padding(
+                        padding: const EdgeInsets.only(
+                          bottom: KiyoraMetrics.space12,
+                        ),
+                        child: Row(
+                          children: [
+                            Checkbox(
+                              value: _enabled.contains(field.key),
+                              onChanged: (value) => setState(() {
+                                if (value == true) {
+                                  _enabled.add(field.key);
+                                } else {
+                                  _enabled.remove(field.key);
+                                }
+                              }),
+                            ),
+                            Expanded(
+                              child: ObsidianField(
+                                label: field.value,
+                                controller: _inputs[field.key],
+                                enabled: _enabled.contains(field.key),
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(height: KiyoraMetrics.space12),
                 ObsidianButton(
-                  label: 'Применить',
-                  variant: ObsidianButtonVariant.primary,
-                  onPressed: _enabled.isEmpty ? null : _apply,
+                  label: 'Установить общую обложку',
+                  icon: Icons.image_outlined,
+                  loading: _loadingCover,
+                  onPressed: _canEdit ? _setCover : null,
+                ),
+                const SizedBox(height: KiyoraMetrics.space16),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: KiyoraMetrics.space8,
+                    runSpacing: KiyoraMetrics.space8,
+                    children: [
+                      ObsidianButton(
+                        label: 'Закрыть',
+                        variant: ObsidianButtonVariant.subtle,
+                        onPressed: _loadingCover
+                            ? null
+                            : () => Navigator.of(context).pop(),
+                      ),
+                      ObsidianButton(
+                        label: 'Применить',
+                        variant: ObsidianButtonVariant.primary,
+                        onPressed: _enabled.isEmpty || !_canEdit
+                            ? null
+                            : _apply,
+                      ),
+                    ],
+                  ),
                 ),
               ],
             ),
-          ],
+          ),
         ),
       ),
     ),

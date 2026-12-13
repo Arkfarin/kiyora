@@ -106,6 +106,125 @@ void main() {
     },
   );
 
+  testWidgets('manual preparation opens the editor for newly prepared files', (
+    tester,
+  ) async {
+    await selection.select(['/one.flac']);
+    await selection.restore();
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(find.text('Подготовить метаданные'), findsOneWidget);
+    await click(tester, find.text('Подготовить метаданные'));
+
+    final draft = selection.drafts.single;
+    expect(find.byKey(ValueKey('import-${draft.id}-title')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('restored drafts are visible without reopening preparation', (
+    tester,
+  ) async {
+    final store = MemoryDraftStore();
+    selection.dispose();
+    selection = ImportSelection(backend, store: store);
+    await selection.select(['/one.flac']);
+    await selection.prepare(selection.files.single);
+    final id = selection.drafts.single.id;
+    await selection.saveDrafts();
+    selection.dispose();
+    selection = ImportSelection(backend, store: store);
+
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(selection.restored, isTrue);
+    expect(find.byKey(ValueKey('import-$id-title')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('failed single-file preview keeps retry action visible', (
+    tester,
+  ) async {
+    await selection.select(['/one.flac']);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    native.failPreview = true;
+    await click(tester, find.byTooltip('Редактировать перед импортом'));
+    final draft = selection.drafts.single;
+    expect(draft.preview, isNull);
+    expect(find.text('Повторить подготовку'), findsOneWidget);
+
+    native.failPreview = false;
+    await click(tester, find.text('Повторить подготовку'));
+    expect(draft.preview, isNotNull);
+    expect(find.byKey(ValueKey('import-${draft.id}-title')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('draft editor survives collapse and re-expansion with edits', (
+    tester,
+  ) async {
+    await selection.select(['/one.flac']);
+    await selection.prepare(selection.files.single);
+    final draft = selection.drafts.single;
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+
+    final title = find.byKey(ValueKey('import-${draft.id}-title'));
+    final album = find.byKey(ValueKey('import-${draft.id}-album'));
+    await tester.ensureVisible(title);
+    await tester.enterText(title, 'Edited before collapsing');
+    await tester.pumpAndSettle();
+
+    final header = find
+        .descendant(
+          of: find.byKey(ValueKey('import-editor-${draft.id}')),
+          matching: find.byType(ListTile),
+        )
+        .first;
+    Future<void> revealHeader() async {
+      for (var i = 0; i < 10; i++) {
+        final position = tester.getCenter(header).dy;
+        if (position > 90 && position < 510) return;
+        await tester.drag(
+          find.byType(CustomScrollView),
+          Offset(0, position < 90 ? 300 : -300),
+        );
+        await tester.pumpAndSettle();
+      }
+    }
+
+    await revealHeader();
+    await tester.tap(header);
+    await tester.pumpAndSettle();
+    expect(draft.fields['title'], 'Edited before collapsing');
+    expect(draft.editorExpanded, isFalse);
+
+    // A virtualized editor can be disposed and recreated while collapsed.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(title, findsNothing);
+    await revealHeader();
+    await tester.tap(header);
+    await tester.pumpAndSettle();
+    expect(draft.editorExpanded, isTrue);
+    await tester.ensureVisible(title);
+    expect(
+      tester.widget<ObsidianField>(title).controller?.text,
+      'Edited before collapsing',
+    );
+    await tester.ensureVisible(album);
+    await tester.enterText(album, 'Album after reopening');
+    await tester.pumpAndSettle();
+    expect(draft.fields['album'], 'Album after reopening');
+    expect(tester.takeException(), isNull);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'editing a draft keeps keyboard focus while sibling data changes',
     (tester) async {
@@ -163,6 +282,41 @@ void main() {
       'Общий альбом',
     ]);
     expect(selection.drafts.first.fields['artist'], 'Artist');
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('bulk action does not remain enabled for discarded selection', (
+    tester,
+  ) async {
+    await selection.select(['/one.flac', '/two.flac']);
+    await selection.prepare(selection.files.first);
+    await selection.prepare(selection.files.single);
+    final removed = selection.drafts.first;
+    for (final draft in selection.drafts) {
+      draft.editorExpanded = false;
+    }
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+
+    final firstCheckbox = find.descendant(
+      of: find.byKey(ValueKey('import-editor-${removed.id}')),
+      matching: find.byType(Checkbox),
+    );
+    await tester.ensureVisible(firstCheckbox);
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -160));
+    await tester.pumpAndSettle();
+    await tester.tap(firstCheckbox);
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 280));
+    await tester.pumpAndSettle();
+    final bulk = find.widgetWithText(ObsidianButton, 'Изменить выбранные');
+    expect(tester.widget<ObsidianButton>(bulk).onPressed, isNotNull);
+
+    await selection.discard(removed);
+    await tester.pumpAndSettle();
+    expect(selection.drafts, hasLength(1));
+    expect(tester.widget<ObsidianButton>(bulk).onPressed, isNull);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

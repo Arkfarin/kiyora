@@ -52,6 +52,11 @@ class ImportDraft extends ChangeNotifier {
   bool clearLyrics = false;
   bool writeTags = false;
   bool allowDuplicate = false;
+
+  /// Kept with the draft so virtualized editors remember their open state.
+  /// ExpansionTile must not save a bool in PageStorage: nested text fields
+  /// restore scroll offsets from the same storage key as doubles.
+  bool editorExpanded = true;
   bool recoveredWithoutRequest = false;
   PreparedRequest? request;
   jobs.ImportReview? review;
