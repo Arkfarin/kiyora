@@ -317,6 +317,21 @@ impl Drop for PartialDownloadLease {
         }
     }
 }
+impl CacheLease {
+    /// Keep a verified immutable cache file leased for an independent local reader.
+    pub(crate) fn duplicate(&self) -> Option<Self> {
+        let inner = self.inner.upgrade()?;
+        let mut state = inner.lock().ok()?;
+        let count = state.leases.get_mut(&self.entry.file_id)?;
+        *count = count.checked_add(1)?;
+        Some(Self {
+            path: self.path.clone(),
+            entry: self.entry.clone(),
+            inner: self.inner.clone(),
+        })
+    }
+}
+
 impl Drop for CacheLease {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.upgrade()

@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+mod loudness;
 mod opus;
 pub(crate) mod waveform;
 
@@ -37,6 +38,7 @@ fn reserve_blocks(frames: usize) -> usize {
 }
 const GAIN_SLEW: f32 = 1.0 / 4800.0;
 const TARGET_LOUDNESS_LUFS: f64 = -18.0;
+const PEAK_CEILING: f64 = 0.8912509381337456; // -1 dBFS / dBTP
 const LOUDNESS_ANALYSIS_SAMPLES: usize = 3 * RATE as usize * CHANNELS as usize;
 const LOUDNESS_CHECK_SAMPLES: usize = RATE as usize * CHANNELS as usize / 2;
 
@@ -83,20 +85,11 @@ impl LoudnessAnalyzer {
         if !lufs.is_finite() || lufs < -70.0 {
             return None;
         }
-        let mut gain = 10.0f64
-            .powf((TARGET_LOUDNESS_LUFS - lufs) / 20.0)
-            .clamp(0.25, 2.0);
-        // Sample-peak ceiling is a conservative clipping guard. True-peak
-        // analysis would be significantly more expensive on this hot producer.
+        let mut peak = 0.0_f64;
         for channel in 0..u32::from(CHANNELS) {
-            if let Ok(peak) = meter.sample_peak(channel)
-                && peak.is_finite()
-                && peak > 0.0
-            {
-                gain = gain.min(0.98 / peak);
-            }
+            peak = peak.max(meter.sample_peak(channel).ok()?);
         }
-        Some(gain.clamp(0.25, 2.0) as f32)
+        loudness::gain_for(lufs, peak)
     }
 }
 
@@ -173,6 +166,7 @@ impl Source for PrimedDecoder {
 struct RingSlot {
     epoch: AtomicU64,
     len: AtomicUsize,
+    peak_gain: AtomicU32,
 }
 struct PcmRing {
     slots: Box<[RingSlot]>,
@@ -193,6 +187,7 @@ impl PcmRing {
                 .map(|_| RingSlot {
                     epoch: AtomicU64::new(0),
                     len: AtomicUsize::new(0),
+                    peak_gain: AtomicU32::new(2.0f32.to_bits()),
                 })
                 .collect(),
             samples: (0..MAX_BLOCKS * BLOCK_SAMPLES)
@@ -223,9 +218,15 @@ impl PcmRing {
         debug_assert!(self.len() < MAX_BLOCKS);
         debug_assert!(!block.is_empty() && block.len() <= BLOCK_SAMPLES);
         let slot = self.slot(sequence);
+        let mut peak = 0.0_f32;
         for (target, sample) in self.samples(sequence).iter().zip(block) {
+            peak = peak.max(sample.abs());
             target.store(sample.to_bits(), Ordering::Release);
         }
+        // Compute once off the mixer, without touching the audio samples.
+        // A loud future block must not clip just because a prefix was quiet.
+        let peak_gain = ((PEAK_CEILING as f32) / peak).min(2.0);
+        slot.peak_gain.store(peak_gain.to_bits(), Ordering::Release);
         slot.len.store(block.len(), Ordering::Release);
         slot.epoch.store(epoch, Ordering::Release);
         self.write
@@ -269,6 +270,10 @@ struct Shared {
     terminal_sequence: AtomicUsize,
     terminal_samples: AtomicU64,
     loudness_gain: AtomicU32,
+    full_loudness_gain: AtomicU32, // zero means no verified full-file result
+    analysis_requested: AtomicBool,
+    analysis_pending: AtomicBool,
+    analysis_failed: AtomicBool,
     normalization_requested: AtomicBool,
     clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
@@ -286,6 +291,7 @@ struct Shared {
 pub(crate) struct PcmController {
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
+    local_analysis: Option<CacheLease>,
 }
 pub(crate) struct PcmSource {
     shared: Arc<Shared>,
@@ -299,6 +305,8 @@ pub(crate) struct PcmSource {
     initial_blocks: usize,
     stop_on_drop: bool,
     gain: f32,
+    block_peak_gain: f32,
+    frame_normalization: bool,
     normalization_requested: bool,
 }
 impl Shared {
@@ -342,6 +350,10 @@ impl PcmController {
             PlaybackInput::Cached(_) => 1,
             PlaybackInput::Remote(_) => 2,
         };
+        let local_analysis = match &input {
+            PlaybackInput::Cached(lease) => lease.duplicate(),
+            PlaybackInput::Remote(_) => None,
+        };
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 seek: Some(position_ms),
@@ -360,6 +372,10 @@ impl PcmController {
             terminal_sequence: AtomicUsize::new(0),
             terminal_samples: AtomicU64::new(0),
             loudness_gain: AtomicU32::new(1.0f32.to_bits()),
+            full_loudness_gain: AtomicU32::new(0),
+            analysis_requested: AtomicBool::new(false),
+            analysis_pending: AtomicBool::new(false),
+            analysis_failed: AtomicBool::new(false),
             normalization_requested: AtomicBool::new(false),
             clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
@@ -382,6 +398,7 @@ impl PcmController {
             Self {
                 shared,
                 worker: Some(worker),
+                local_analysis,
             },
             source,
         ))
@@ -397,6 +414,28 @@ impl PcmController {
             .store(reserve_blocks(frames), Ordering::Release);
         self.shared.wake.notify_all();
     }
+    /// Audio-control thread only. No work is scheduled for remote inputs
+    /// or while normalization is disabled.
+    pub(crate) fn set_normalization_analysis(&self, enabled: bool) {
+        self.shared
+            .analysis_requested
+            .store(enabled, Ordering::Release);
+        self.shared
+            .normalization_requested
+            .store(enabled, Ordering::Release);
+        self.ensure_normalization_analysis();
+    }
+
+    /// Called on the existing non-realtime progress tick. A saturated queue
+    /// or an off/on toggle can be retried without adding a periodic thread.
+    pub(crate) fn ensure_normalization_analysis(&self) {
+        if self.shared.analysis_requested.load(Ordering::Acquire)
+            && let Some(lease) = &self.local_analysis
+        {
+            loudness::schedule(lease, &self.shared);
+        }
+    }
+
     pub fn position_ms(&self) -> u64 {
         self.shared.position_samples() / (u64::from(RATE) * u64::from(CHANNELS) / 1000)
     }
@@ -535,6 +574,7 @@ impl Iterator for PcmSource {
         let epoch = self.shared.epoch.load(Ordering::Acquire);
         if epoch != self.epoch {
             self.current = None;
+            self.block_peak_gain = 2.0;
             self.epoch = epoch;
             self.consumed = 0;
             self.refill_blocks = self.initial_blocks;
@@ -578,6 +618,7 @@ impl Iterator for PcmSource {
                 let slot = self.shared.ring.slot(sequence);
                 let block_epoch = slot.epoch.load(Ordering::Acquire);
                 let len = slot.len.load(Ordering::Acquire);
+                let peak_gain = f32::from_bits(slot.peak_gain.load(Ordering::Acquire));
                 if !self.valid(sequence) {
                     return Some(self.underrun());
                 }
@@ -589,6 +630,7 @@ impl Iterator for PcmSource {
                 if len == 0 || len > BLOCK_SAMPLES {
                     return Some(self.underrun());
                 }
+                self.block_peak_gain = peak_gain;
                 self.current = Some(BlockCursor {
                     sequence,
                     len,
@@ -644,6 +686,8 @@ impl PcmSource {
             initial_blocks,
             stop_on_drop: true,
             gain: 1.0,
+            block_peak_gain: 2.0,
+            frame_normalization: false,
             normalization_requested: false,
         }
     }
@@ -679,16 +723,34 @@ impl PcmSource {
         }
         // Update gain once per stereo frame. Disabled steady state is bit exact.
         if self.phase == 0 {
+            self.frame_normalization = normalize;
             let target = if normalize {
-                f32::from_bits(self.shared.loudness_gain.load(Ordering::Acquire))
+                {
+                    let full = self.shared.full_loudness_gain.load(Ordering::Acquire);
+                    f32::from_bits(if full != 0 {
+                        full
+                    } else {
+                        self.shared.loudness_gain.load(Ordering::Acquire)
+                    })
+                }
             } else {
                 1.0
             };
             self.gain += (target - self.gain).clamp(-GAIN_SLEW, GAIN_SLEW);
         }
         let sample = self.next()?;
-        if normalize || self.gain != 1.0 {
-            Some((sample * self.gain).clamp(-1.0, 1.0))
+        if self.frame_normalization {
+            // Instant attenuation only when a new block would otherwise
+            // exceed the safety ceiling; recovery retains the frame slew.
+            // The block peak is shared by both channels.
+            self.gain = self.gain.min(self.block_peak_gain);
+        }
+        if self.frame_normalization || self.gain != 1.0 {
+            Some(if sample.is_finite() {
+                (sample * self.gain).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            })
         } else {
             Some(sample)
         }
@@ -1209,6 +1271,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let failed = Arc::new(AtomicBool::new(false));
     let mut loudness = None;
     let mut loudness_epoch = u64::MAX;
+    let mut prefix_measured = false;
     let mut decoder = None;
     let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
@@ -1346,16 +1409,22 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             }
             Ok(lookahead.is_none())
         })();
-        let measured_gain =
-            if result.is_ok() && shared.normalization_requested.load(Ordering::Acquire) {
-                if loudness_epoch != epoch {
-                    loudness = Some(LoudnessAnalyzer::new());
-                    loudness_epoch = epoch;
-                }
-                loudness.as_mut().and_then(|meter| meter.update(&block))
-            } else {
-                None
-            };
+        let measured_gain = if result.is_ok()
+            && shared.normalization_requested.load(Ordering::Acquire)
+            && shared.full_loudness_gain.load(Ordering::Acquire) == 0
+        {
+            if loudness_epoch != epoch {
+                loudness = if prefix_measured {
+                    None
+                } else {
+                    Some(LoudnessAnalyzer::new())
+                };
+                loudness_epoch = epoch;
+            }
+            loudness.as_mut().and_then(|meter| meter.update(&block))
+        } else {
+            None
+        };
         let Ok(mut queue) = shared.queue.lock() else {
             return;
         };
@@ -1364,6 +1433,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
         }
         if result.is_ok() {
             if let Some(gain) = measured_gain {
+                prefix_measured = true;
                 shared
                     .loudness_gain
                     .store(gain.to_bits(), Ordering::Release);
@@ -1950,6 +2020,62 @@ mod tests {
     }
 
     #[test]
+    fn normalized_crossfade_retains_exact_frames_and_peak_ceiling() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+        let (first, source) = effect_tone(&cache, dir.path(), "a.wav", 960, i16::MAX);
+        let (second, next) = effect_tone(&cache, dir.path(), "b.wav", 960, -i16::MAX);
+        for controller in [&first, &second] {
+            controller
+                .shared
+                .loudness_gain
+                .store(2.0f32.to_bits(), Ordering::Release);
+        }
+        let slot = Arc::new(BoundarySlot::default());
+        let token = BoundaryToken::new();
+        assert!(slot.attach(next, 0, token.clone(), Arc::new(BoundarySlot::default())));
+        let effects = Arc::new(AudioEffects::default());
+        effects.set(10, true);
+        let samples: Vec<_> = PcmSequence::with_effects(source, slot, effects).collect();
+        assert_eq!(samples.len(), 2880);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| f64::from(sample.abs()) <= PEAK_CEILING + 1e-6)
+        );
+        assert!(
+            samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0] == pair[1])
+        );
+        assert!(token.switched.load(Ordering::Acquire));
+        assert_eq!(first.shared.listened_samples.load(Ordering::Relaxed), 1920);
+        assert_eq!(second.shared.listened_samples.load(Ordering::Relaxed), 1920);
+    }
+
+    #[test]
+    fn normalized_seek_keeps_track_gain_and_stereo_phase() {
+        let (_dir, _cache, input) = input();
+        let (controller, mut source) = PcmController::start(input, 1000).unwrap();
+        controller
+            .shared
+            .full_loudness_gain
+            .store(0.4f32.to_bits(), Ordering::Release);
+        source.gain = 0.4;
+        wait_block(&controller);
+        assert_eq!(source.effect_sample(true), Some(0.1));
+        assert_eq!(source.effect_sample(true), Some(0.1));
+        controller.seek(500).unwrap();
+        wait_block(&controller);
+        assert_eq!(source.effect_sample(true), Some(0.1));
+        assert_eq!(source.effect_sample(true), Some(0.1));
+        assert_eq!(source.epoch, 1);
+        assert_eq!(source.gain, 0.4);
+    }
+
+    #[test]
     fn seek_during_overlap_drops_outgoing_and_keeps_successor_identity() {
         let dir = tempfile::tempdir().unwrap();
         let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
@@ -2062,6 +2188,36 @@ mod tests {
             );
             assert!((samples[samples.len() - 1] - raw * 0.5).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn loudness_late_peak_protection_is_stereo_consistent_and_bypass_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+        let (controller, mut source) = effect_tone(&cache, dir.path(), "peak.wav", 6000, i16::MAX);
+        controller
+            .shared
+            .loudness_gain
+            .store(2.0f32.to_bits(), Ordering::Release);
+        source.gain = 2.0; // a quiet prefix has already reached its boost
+        let first = source.effect_sample(true).unwrap();
+        // A toggle between left/right must not change the frame's gain.
+        let second = source.effect_sample(false).unwrap();
+        assert_eq!(first, second);
+        assert!((f64::from(first) - PEAK_CEILING).abs() < 1e-6);
+        let raw = f32::from(i16::MAX) / 32768.0;
+        let remaining = (0..11998)
+            .map(|_| source.effect_sample(false).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(remaining.last(), Some(&raw));
+        assert!(
+            remaining
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| pair[0] == pair[1])
+        );
+        assert!(source.effect_sample(false).is_none());
     }
 
     #[test]
@@ -2370,6 +2526,13 @@ mod tests {
     async fn remote_pcm_starts_before_complete_download_and_seeks_across_ranges() {
         let (_dir, server, input) = remote_input(&wav(48_000 * 30)).await;
         let (controller, mut source) = PcmController::start(input, 30_000).unwrap();
+        controller.set_normalization_analysis(true);
+        assert!(controller.local_analysis.is_none());
+        assert!(!controller.shared.analysis_pending.load(Ordering::Acquire));
+        assert_eq!(
+            controller.shared.full_loudness_gain.load(Ordering::Acquire),
+            0
+        );
         wait_block(&controller);
         assert_eq!(next_audio(&controller, &mut source), 0.25);
         assert!(server.download_calls().unwrap() < 11);

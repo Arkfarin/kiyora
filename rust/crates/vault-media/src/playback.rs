@@ -1506,6 +1506,7 @@ impl PlaybackEngine {
                             };
                             let PreparedPlayback { metadata, controller, source } = prepared;
                             controller.set_fade_reserve(effects.get().0);
+                            controller.set_normalization_analysis(effects.get().1);
                             let track = metadata.track_id;
                             let duration_ms = metadata.duration_ms;
                             if controller.failure().is_some() {
@@ -1589,6 +1590,7 @@ impl PlaybackEngine {
                                 continue;
                             }
                             controller.set_fade_reserve(effects.get().0);
+                            controller.set_normalization_analysis(effects.get().1);
                             controller.set_paused(paused);
                             let next_slot = Arc::new(BoundarySlot::default());
                             if slot.attach(source, request.seek_revision, request.transition.token.clone(), next_slot.clone()) {
@@ -1669,8 +1671,8 @@ impl PlaybackEngine {
                         Ok(Command::AudioEffects { crossfade_ms, normalization }) => {
                             effects.set(crossfade_ms, normalization);
                             let frames = effects.get().0;
-                            if let Some((_, controller, ..)) = &active { controller.set_fade_reserve(frames); }
-                            if let Some(next) = &armed { next.controller.set_fade_reserve(frames); }
+                            if let Some((_, controller, ..)) = &active { controller.set_fade_reserve(frames); controller.set_normalization_analysis(normalization); }
+                            if let Some(next) = &armed { next.controller.set_fade_reserve(frames); next.controller.set_normalization_analysis(normalization); }
                         }
                         Ok(Command::Equalizer(config)) => {
                             effects.1.set(config);
@@ -1730,9 +1732,11 @@ impl PlaybackEngine {
                     // before publishing Ended, including very short successors.
                     let ended = sink.as_ref().is_some_and(|current| current.empty());
                     reconcile!();
+                    if let Some(next) = &armed { next.controller.ensure_normalization_analysis(); }
                     if let (Some(current), Some((track, controller, duration_ms, playback_id))) =
                         (&sink, &active)
                     {
+                        controller.ensure_normalization_analysis();
                         let starvation = controller.underruns();
                         if starvation > reported_underruns {
                             // Only the independent audio-control worker logs.
