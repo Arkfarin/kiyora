@@ -1,5 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:desktop_drop/desktop_drop.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora_ui/kiyora_ui.dart';
@@ -78,6 +81,51 @@ void main() {
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('Linux drop stages supported files without submitting import', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    final drop = tester.widget<DropTarget>(find.byType(DropTarget));
+    expect(drop.enable, isTrue);
+    await tester.runAsync(() async {
+      final dir = await Directory.systemTemp.createTemp('kiyora-drop-screen-');
+      try {
+        final song = await File('${dir.path}/my song.flac').create();
+        await File('${dir.path}/notes.txt').create();
+        final prepared = Completer<void>();
+        void check() {
+          if (!prepared.isCompleted &&
+              selection.drafts.any((draft) => draft.preview != null)) {
+            prepared.complete();
+          }
+        }
+
+        selection.addListener(check);
+        try {
+          drop.onDragDone!(
+            DropDoneDetails(
+              files: [DropItemFile(dir.path), DropItemFile(song.path)],
+              localPosition: Offset.zero,
+              globalPosition: Offset.zero,
+            ),
+          );
+          await prepared.future.timeout(const Duration(seconds: 3));
+        } finally {
+          selection.removeListener(check);
+        }
+      } finally {
+        await dir.delete(recursive: true);
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(selection.drafts.single.filename, 'my song.flac');
+    expect(native.committed, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'prepares selected file and restores edited fields after navigation',
