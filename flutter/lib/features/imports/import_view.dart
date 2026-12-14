@@ -442,19 +442,19 @@ class _ImportViewState extends State<ImportView> {
                   trailing: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      IconButton(
+                      KiyoraIconButton(
                         tooltip: 'Исключить файл',
                         onPressed: b.busy
                             ? null
                             : () => _selection.excludeFile(file),
-                        icon: const Icon(Icons.close_outlined),
+                        icon: Icons.close_outlined,
                       ),
-                      IconButton(
+                      KiyoraIconButton(
                         tooltip: 'Редактировать перед импортом',
                         onPressed: b.busy || _selection.retrying
                             ? null
                             : () => _prepareOne(file),
-                        icon: const Icon(Icons.edit_outlined),
+                        icon: Icons.edit_outlined,
                       ),
                     ],
                   ),
@@ -558,9 +558,10 @@ class _ImportViewState extends State<ImportView> {
             builder: (context, snapshot) {
               if (snapshot.hasError)
                 return SliverToBoxAdapter(
-                  child: TextButton(
+                  child: ObsidianButton(
+                    label: 'Повторить загрузку операций',
+                    variant: ObsidianButtonVariant.subtle,
                     onPressed: _refresh,
-                    child: const Text('Повторить загрузку операций'),
                   ),
                 );
               final items = snapshot.data;
@@ -635,10 +636,10 @@ class _ImportViewState extends State<ImportView> {
             onTap: file.review == null || _selecting || b.busy ? null : _pick,
             trailing: file.review == null
                 ? null
-                : IconButton(
+                : KiyoraIconButton(
                     tooltip: 'Выбрать файл для проверки дубликата',
                     onPressed: _selecting || b.busy ? null : _pick,
-                    icon: const Icon(Icons.file_open_outlined),
+                    icon: Icons.file_open_outlined,
                   ),
           ),
         ),
@@ -725,20 +726,20 @@ class _JobFilesState extends State<_JobFiles> {
           Row(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              IconButton(
+              KiyoraIconButton(
                 tooltip: 'Предыдущие файлы',
                 onPressed: page == 0
                     ? null
                     : () => setState(() => _page = page - 1),
-                icon: const Icon(Icons.chevron_left),
+                icon: Icons.chevron_left,
               ),
               Text('${start + 1}–$end из $total'),
-              IconButton(
+              KiyoraIconButton(
                 tooltip: 'Следующие файлы',
                 onPressed: page == lastPage
                     ? null
                     : () => setState(() => _page = page + 1),
-                icon: const Icon(Icons.chevron_right),
+                icon: Icons.chevron_right,
               ),
             ],
           ),

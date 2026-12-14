@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:kiyora_ui/kiyora_ui.dart'
+    show ObsidianButton, ObsidianButtonVariant;
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api.dart' as api;
@@ -380,9 +382,10 @@ class InitialLibraryScreen extends StatelessWidget {
                   ],
                   if (onCancel != null) ...[
                     const SizedBox(height: KiyoraMetrics.space12),
-                    TextButton(
+                    ObsidianButton(
+                      label: 'Отменить',
+                      variant: ObsidianButtonVariant.subtle,
                       onPressed: onCancel,
-                      child: const Text('Отменить'),
                     ),
                   ],
                 ],

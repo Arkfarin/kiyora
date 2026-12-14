@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show kiyoraPlayerRoute;
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/state/ui_preferences.dart';
 import 'package:kiyora/core/theme/kiyora_motion.dart';
@@ -81,6 +82,103 @@ void main() {
     expect(find.text('Страница 2'), findsOneWidget);
     expect(find.text('Страница 0'), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('shared axis can reverse before navigation settles', (
+    tester,
+  ) async {
+    final active = ValueNotifier<int>(0);
+    addTearDown(active.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kiyoraTheme(Brightness.dark),
+        home: ValueListenableBuilder<int>(
+          valueListenable: active,
+          builder: (context, page, _) => KiyoraSharedAxis(
+            reverse: page == 0,
+            child: SizedBox(key: ValueKey(page), child: Text('Детали $page')),
+          ),
+        ),
+      ),
+    );
+    active.value = 1;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    active.value = 0;
+    await tester.pump();
+    await tester.pumpAndSettle();
+    expect(find.text('Детали 0'), findsOneWidget);
+    expect(find.text('Детали 1'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('reduced motion swaps pages without waiting on a transition', (
+    tester,
+  ) async {
+    final active = ValueNotifier<int>(0);
+    addTearDown(active.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(disableAnimations: true),
+          child: ValueListenableBuilder<int>(
+            valueListenable: active,
+            builder: (context, page, _) => KiyoraFadeThrough(
+              child: SizedBox(key: ValueKey(page), child: Text('Раздел $page')),
+            ),
+          ),
+        ),
+      ),
+    );
+    active.value = 1;
+    await tester.pump();
+    expect(find.text('Раздел 1'), findsOneWidget);
+    expect(find.text('Раздел 0'), findsNothing);
+    expect(tester.hasRunningAnimations, isFalse);
+  });
+
+  testWidgets('player route preserves open, close and motion intensity', (
+    tester,
+  ) async {
+    PageRoute<void>? route;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: kiyoraTheme(
+          Brightness.dark,
+          motion: KiyoraMotionIntensity.expressive,
+        ),
+        home: Builder(
+          builder: (context) => Center(
+            child: TextButton(
+              onPressed: () {
+                route = kiyoraPlayerRoute<void>(
+                  context,
+                  builder: (context) => Scaffold(
+                    body: Center(
+                      child: TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: const Text('Закрыть плеер'),
+                      ),
+                    ),
+                  ),
+                );
+                Navigator.of(context).push(route!);
+              },
+              child: const Text('Открыть плеер'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Открыть плеер'));
+    await tester.pumpAndSettle();
+    expect(route!.transitionDuration, const Duration(milliseconds: 405));
+    expect(route!.reverseTransitionDuration, const Duration(milliseconds: 324));
+    expect(find.text('Закрыть плеер'), findsOneWidget);
+    await tester.tap(find.text('Закрыть плеер'));
+    await tester.pumpAndSettle();
+    expect(find.text('Закрыть плеер'), findsNothing);
+    expect(find.text('Открыть плеер'), findsOneWidget);
   });
 
   test(

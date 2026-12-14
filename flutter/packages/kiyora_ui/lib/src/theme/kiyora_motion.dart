@@ -1,3 +1,4 @@
+import 'package:animations/animations.dart';
 import 'package:material_ui/material_ui.dart';
 
 /// A single semantic vocabulary for navigation, controls and player motion.
@@ -63,7 +64,6 @@ class KiyoraMotion extends ThemeExtension<KiyoraMotion> {
 
   Curve curve(KiyoraMotionRole role) => switch (role) {
     KiyoraMotionRole.spring => Curves.easeOutBack,
-    KiyoraMotionRole.fadeThrough => Curves.easeInOutCubicEmphasized,
     _ => Curves.easeOutCubic,
   };
 
@@ -89,23 +89,23 @@ class KiyoraFadeThrough extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final motion = KiyoraMotion.of(context);
-    return AnimatedSwitcher(
+    return PageTransitionSwitcher(
       duration: motion.duration(context, KiyoraMotionRole.fadeThrough),
-      switchInCurve: motion.curve(KiyoraMotionRole.fadeThrough),
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, animation) {
-        final position = Tween<Offset>(
-          begin: const Offset(0, 0.02),
-          end: Offset.zero,
-        ).animate(animation);
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(position: position, child: child),
-        );
-      },
+      transitionBuilder: _transition,
       child: child,
     );
   }
+
+  static Widget _transition(
+    Widget child,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) => FadeThroughTransition(
+    animation: animation,
+    secondaryAnimation: secondaryAnimation,
+    fillColor: Colors.transparent,
+    child: child,
+  );
 }
 
 /// For detail destinations along the same navigation axis; keeps the visual
@@ -123,25 +123,47 @@ class KiyoraSharedAxis extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final motion = KiyoraMotion.of(context);
-    return AnimatedSwitcher(
+    return PageTransitionSwitcher(
       duration: motion.duration(context, KiyoraMotionRole.sharedAxis),
-      transitionBuilder: (content, animation) => FadeTransition(
-        opacity: animation,
-        child: SlideTransition(
-          position:
-              Tween<Offset>(
-                begin: Offset(reverse ? -0.04 : 0.04, 0),
-                end: Offset.zero,
-              ).animate(
-                CurvedAnimation(
-                  parent: animation,
-                  curve: motion.curve(KiyoraMotionRole.sharedAxis),
-                ),
-              ),
-          child: content,
-        ),
-      ),
+      reverse: reverse,
+      transitionBuilder: _transition,
       child: child,
     );
   }
+
+  static Widget _transition(
+    Widget child,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) => SharedAxisTransition(
+    animation: animation,
+    secondaryAnimation: secondaryAnimation,
+    transitionType: SharedAxisTransitionType.horizontal,
+    fillColor: Colors.transparent,
+    child: child,
+  );
+}
+
+/// A route adapter that keeps Navigator and Hero behavior for the mini-player.
+/// Only the vertical transition is delegated; the shell owns the destination.
+PageRoute<T> kiyoraPlayerRoute<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+}) {
+  final motion = KiyoraMotion.of(context);
+  return PageRouteBuilder<T>(
+    transitionDuration: motion.duration(
+      context,
+      KiyoraMotionRole.containerTransform,
+    ),
+    reverseTransitionDuration: motion.duration(context, KiyoraMotionRole.panel),
+    pageBuilder: (context, _, _) => builder(context),
+    transitionsBuilder: (_, animation, _, child) => SharedAxisTransition(
+      animation: animation,
+      secondaryAnimation: kAlwaysDismissedAnimation,
+      transitionType: SharedAxisTransitionType.vertical,
+      fillColor: Colors.transparent,
+      child: child,
+    ),
+  );
 }

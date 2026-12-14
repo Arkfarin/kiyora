@@ -311,31 +311,15 @@ class _MusicShellState extends State<MusicShell> {
       return;
     }
     Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: KiyoraMotion.of(context)
-            .duration(context, KiyoraMotionRole.containerTransform),
-        reverseTransitionDuration: KiyoraMotion.of(context)
-            .duration(context, KiyoraMotionRole.panel),
-        pageBuilder: (_, _, _) => FullscreenPlayer(
+      kiyoraPlayerRoute<void>(
+        context,
+        builder: (_) => FullscreenPlayer(
           backend: b,
           navigation: _navigation,
           musicData: widget.musicDataPreferences,
           cacheDirectory: widget.musicDataCacheDirectory,
           openQueue: () => _openPanel(ContextPanel.queue),
           openLyrics: () => _openPanel(ContextPanel.lyrics),
-        ),
-        transitionsBuilder: (_, animation, _, child) => FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween(begin: const Offset(0, 0.08), end: Offset.zero)
-                .animate(
-                  CurvedAnimation(
-                    parent: animation,
-                    curve: Curves.easeOutCubic,
-                  ),
-                ),
-            child: child,
-          ),
         ),
       ),
     );
