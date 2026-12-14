@@ -333,6 +333,43 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets('bulk editor validates numbers and can explicitly clear them', (
+    tester,
+  ) async {
+    await selection.select(['/first.flac']);
+    await selection.prepare(selection.files.single);
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await click(tester, find.text('Выбрать доступные'));
+    await click(tester, find.text('Изменить выбранные'));
+    final year = find
+        .byWidgetPredicate(
+          (widget) => widget is ObsidianField && widget.label == 'Год',
+        )
+        .last;
+    final enableYear = find.byKey(const ValueKey('bulk-year-enabled'));
+    await tester.scrollUntilVisible(
+      enableYear,
+      100,
+      scrollable: find
+          .descendant(
+            of: find.byType(Dialog),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await click(tester, enableYear);
+    await tester.enterText(year, '-42');
+    await click(tester, find.text('Применить'));
+    expect(find.text('Введите целое число от 0 до 4294967295'), findsOneWidget);
+    expect(find.byType(Dialog), findsOneWidget);
+    await tester.enterText(year, '');
+    await click(tester, find.text('Применить'));
+    expect(selection.drafts.single.fields['year'], '0');
+    expect(find.byType(Dialog), findsNothing);
+    expect(native.committed, isEmpty);
+  });
+
   testWidgets('bulk action does not remain enabled for discarded selection', (
     tester,
   ) async {
