@@ -86,6 +86,7 @@ Kiyora is currently an early-development project. [GitHub Releases](https://gith
 The Flutter application is located in [`flutter/`](flutter/). The native Cargo workspace is in [`rust/`](rust/); build and test scripts use that directory. Native integration, generated bindings, and platform-specific dependencies may be required to build and run it.
 
 For technical context, see the [Flutter migration notes](docs/FLUTTER_LINUX_MIGRATION.md) and the [Flutter release-readiness notes](docs/FLUTTER_LINUX_RELEASE.md). Verification scope and remaining checks are recorded in the [Linux testing notes](docs/FLUTTER_LINUX_TESTING.md).
+The [dependency migration audit (2026-12-14)](docs/LIBRARY_MIGRATION_2026-12-14.md) records the assessed third-party libraries, actual replacement sites, compatibility constraints and test protocol.
 
 The [performance architecture and verification report (2026-12-05)](docs/PERFORMANCE_ARCHITECTURE_2026-12-05.md) documents benchmark methodology, database/audio/UI changes, unverified performance budgets, and reproducible Linux/Android acceptance steps.
 

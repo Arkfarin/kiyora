@@ -4,6 +4,7 @@ use crate::{
     CacheLease, PlaybackError, RemoteStream,
     equalizer::{EqualizerDsp, EqualizerShared},
 };
+use ebur128::{EbuR128, Mode};
 use rodio::Source;
 use std::{
     fs::File,
@@ -34,8 +35,70 @@ const MAX_BLOCKS: usize = MAX_RESERVE_BLOCKS.next_power_of_two();
 fn reserve_blocks(frames: usize) -> usize {
     ((frames.min(MAX_FADE_FRAMES) * CHANNELS as usize).div_ceil(BLOCK_SAMPLES) + 2).max(BLOCKS)
 }
-const RMS_TARGET: f32 = 0.125;
 const GAIN_SLEW: f32 = 1.0 / 4800.0;
+const TARGET_LOUDNESS_LUFS: f64 = -18.0;
+const LOUDNESS_ANALYSIS_SAMPLES: usize = 3 * RATE as usize * CHANNELS as usize;
+const LOUDNESS_CHECK_SAMPLES: usize = RATE as usize * CHANNELS as usize / 2;
+
+/// Analyze the first three seconds of decoded PCM on the decoder thread.
+/// EBU R128 uses K-weighting and gating, unlike the previous one-block RMS
+/// estimate. Measurements are incremental so playback startup never waits for
+/// a full-track analysis; no allocations or analysis run on the audio callback.
+struct LoudnessAnalyzer {
+    meter: Option<EbuR128>,
+    sampled: usize,
+    next_check: usize,
+}
+
+impl LoudnessAnalyzer {
+    fn new() -> Self {
+        Self {
+            meter: EbuR128::new(u32::from(CHANNELS), RATE, Mode::I | Mode::SAMPLE_PEAK).ok(),
+            sampled: 0,
+            next_check: LOUDNESS_CHECK_SAMPLES,
+        }
+    }
+
+    fn update(&mut self, samples: &[f32]) -> Option<f32> {
+        if self.sampled >= LOUDNESS_ANALYSIS_SAMPLES {
+            return None;
+        }
+        let len = samples.len().min(LOUDNESS_ANALYSIS_SAMPLES - self.sampled)
+            / usize::from(CHANNELS)
+            * usize::from(CHANNELS);
+        if len == 0 {
+            return None;
+        }
+        let meter = self.meter.as_mut()?;
+        if meter.add_frames_f32(&samples[..len]).is_err() {
+            self.meter = None;
+            return None;
+        }
+        self.sampled += len;
+        if self.sampled < self.next_check {
+            return None;
+        }
+        self.next_check = self.next_check.saturating_add(LOUDNESS_CHECK_SAMPLES);
+        let lufs = meter.loudness_global().ok()?;
+        if !lufs.is_finite() || lufs < -70.0 {
+            return None;
+        }
+        let mut gain = 10.0f64
+            .powf((TARGET_LOUDNESS_LUFS - lufs) / 20.0)
+            .clamp(0.25, 2.0);
+        // Sample-peak ceiling is a conservative clipping guard. True-peak
+        // analysis would be significantly more expensive on this hot producer.
+        for channel in 0..u32::from(CHANNELS) {
+            if let Ok(peak) = meter.sample_peak(channel)
+                && peak.is_finite()
+                && peak > 0.0
+            {
+                gain = gain.min(0.98 / peak);
+            }
+        }
+        Some(gain.clamp(0.25, 2.0) as f32)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct AudioEffects(AtomicU32, pub(crate) EqualizerShared);
@@ -205,7 +268,8 @@ struct Shared {
     terminal_epoch: AtomicU64,
     terminal_sequence: AtomicUsize,
     terminal_samples: AtomicU64,
-    rms_gain: AtomicU32,
+    loudness_gain: AtomicU32,
+    normalization_requested: AtomicBool,
     clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
@@ -235,6 +299,7 @@ pub(crate) struct PcmSource {
     initial_blocks: usize,
     stop_on_drop: bool,
     gain: f32,
+    normalization_requested: bool,
 }
 impl Shared {
     fn position_samples(&self) -> u64 {
@@ -294,7 +359,8 @@ impl PcmController {
             terminal_epoch: AtomicU64::new(u64::MAX),
             terminal_sequence: AtomicUsize::new(0),
             terminal_samples: AtomicU64::new(0),
-            rms_gain: AtomicU32::new(1.0f32.to_bits()),
+            loudness_gain: AtomicU32::new(1.0f32.to_bits()),
+            normalization_requested: AtomicBool::new(false),
             clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
@@ -578,6 +644,7 @@ impl PcmSource {
             initial_blocks,
             stop_on_drop: true,
             gain: 1.0,
+            normalization_requested: false,
         }
     }
 
@@ -602,10 +669,18 @@ impl PcmSource {
     }
 
     fn effect_sample(&mut self, normalize: bool) -> Option<f32> {
+        // One release store per effect toggle, not per sample. Skip EBU R128
+        // entirely when the effect is disabled, including after toggling off.
+        if normalize != self.normalization_requested {
+            self.shared
+                .normalization_requested
+                .store(normalize, Ordering::Release);
+            self.normalization_requested = normalize;
+        }
         // Update gain once per stereo frame. Disabled steady state is bit exact.
         if self.phase == 0 {
             let target = if normalize {
-                f32::from_bits(self.shared.rms_gain.load(Ordering::Acquire))
+                f32::from_bits(self.shared.loudness_gain.load(Ordering::Acquire))
             } else {
                 1.0
             };
@@ -1132,6 +1207,8 @@ impl Source for PcmSequence {
 
 fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let failed = Arc::new(AtomicBool::new(false));
+    let mut loudness = None;
+    let mut loudness_epoch = u64::MAX;
     let mut decoder = None;
     let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
@@ -1269,6 +1346,16 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             }
             Ok(lookahead.is_none())
         })();
+        let measured_gain =
+            if result.is_ok() && shared.normalization_requested.load(Ordering::Acquire) {
+                if loudness_epoch != epoch {
+                    loudness = Some(LoudnessAnalyzer::new());
+                    loudness_epoch = epoch;
+                }
+                loudness.as_mut().and_then(|meter| meter.update(&block))
+            } else {
+                None
+            };
         let Ok(mut queue) = shared.queue.lock() else {
             return;
         };
@@ -1276,18 +1363,10 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             continue;
         }
         if result.is_ok() {
-            // A fixed initial decoded window, not integrated LUFS. Never
-            // amplify near silence or allow nonfinite gain.
-            if produced == 0 && !block.is_empty() && epoch == 0 {
-                let power =
-                    block.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / block.len() as f64;
-                let rms = power.sqrt() as f32;
-                let gain = if rms.is_finite() && rms >= 0.005 {
-                    (RMS_TARGET / rms).clamp(0.25, 2.0)
-                } else {
-                    1.0
-                };
-                shared.rms_gain.store(gain.to_bits(), Ordering::Release);
+            if let Some(gain) = measured_gain {
+                shared
+                    .loudness_gain
+                    .store(gain.to_bits(), Ordering::Release);
             }
             produced = produced.saturating_add(block.len() as u64);
         }
@@ -1907,22 +1986,71 @@ mod tests {
     }
 
     #[test]
-    fn rms_gain_smoothly_reaches_target_without_amplifying_silence() {
-        for (sample, expected) in [(8192, 0.125), (2048, 0.125), (0, 0.0)] {
+    fn loudness_analyzer_uses_weighted_audio_not_dc_or_silence() {
+        fn gain_for_tone(amplitude: f32) -> Option<f32> {
+            let mut analyzer = LoudnessAnalyzer::new();
+            let mut last_gain = None;
+            for start in (0..RATE as usize).step_by(BLOCK_SAMPLES / 2) {
+                let frames = (RATE as usize - start).min(BLOCK_SAMPLES / 2);
+                let mut samples = Vec::with_capacity(frames * 2);
+                for frame in start..start + frames {
+                    let sample = amplitude
+                        * (std::f32::consts::TAU * 440.0 * frame as f32 / RATE as f32).sin();
+                    samples.extend_from_slice(&[sample, sample]);
+                }
+                last_gain = analyzer.update(&samples).or(last_gain);
+            }
+            last_gain
+        }
+
+        let Some(loud_gain) = gain_for_tone(0.25) else {
+            panic!("R128 must measure audible tone");
+        };
+        let Some(quiet_gain) = gain_for_tone(0.0625) else {
+            panic!("R128 must measure quiet tone");
+        };
+        assert!(quiet_gain > loud_gain, "quiet audio should gain more");
+        assert!((0.25..=2.0).contains(&quiet_gain));
+        assert!((0.25..=2.0).contains(&loud_gain));
+        assert!(
+            gain_for_tone(0.0).is_none(),
+            "silence must not be amplified"
+        );
+    }
+
+    #[test]
+    fn loudness_gain_smoothly_reaches_target_without_amplifying_silence() {
+        for sample in [8192, 2048, 0] {
             let dir = tempfile::tempdir().unwrap();
             let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
-            let (_controller, source) = effect_tone(&cache, dir.path(), "tone.wav", 6000, sample);
+            let (controller, source) = effect_tone(&cache, dir.path(), "tone.wav", 6000, sample);
+            controller
+                .shared
+                .loudness_gain
+                .store(0.5f32.to_bits(), Ordering::Release);
             let effects = Arc::new(AudioEffects::default());
             let mut seq = PcmSequence::with_effects(
                 source,
                 Arc::new(BoundarySlot::default()),
                 effects.clone(),
             );
+            assert!(
+                !controller
+                    .shared
+                    .normalization_requested
+                    .load(Ordering::Acquire)
+            );
             let raw = f32::from(sample) / 32768.0;
             assert_eq!(seq.next(), Some(raw));
             assert_eq!(seq.next(), Some(raw));
             effects.set(0, true);
             let samples: Vec<_> = seq.collect();
+            assert!(
+                controller
+                    .shared
+                    .normalization_requested
+                    .load(Ordering::Acquire)
+            );
             assert_eq!(samples.len(), 11998);
             assert!((samples[0] - raw).abs() <= 0.0001);
             assert!(
@@ -1932,8 +2060,81 @@ mod tests {
                     .iter()
                     .all(|frame| frame[0] == frame[1])
             );
-            assert!((samples[samples.len() - 1] - expected).abs() < 1e-5);
+            assert!((samples[samples.len() - 1] - raw * 0.5).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn loudness_analysis_tracks_normalization_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
+        let (controller, source) = effect_tone(&cache, dir.path(), "tone.wav", 6000, 8192);
+        let effects = Arc::new(AudioEffects::default());
+        let mut seq =
+            PcmSequence::with_effects(source, Arc::new(BoundarySlot::default()), effects.clone());
+        assert!(seq.next().is_some());
+        assert!(
+            !controller
+                .shared
+                .normalization_requested
+                .load(Ordering::Acquire)
+        );
+        effects.set(0, true);
+        assert!(seq.next().is_some());
+        assert!(
+            controller
+                .shared
+                .normalization_requested
+                .load(Ordering::Acquire)
+        );
+        effects.set(0, false);
+        assert!(seq.next().is_some());
+        assert!(
+            !controller
+                .shared
+                .normalization_requested
+                .load(Ordering::Acquire)
+        );
+    }
+
+    /// Manual same-host CPU comparison. RMS and EBU R128 measure different
+    /// quantities; elapsed time compares costs, not equivalent algorithms.
+    #[test]
+    #[ignore = "manual synthetic loudness timing, CPU load varies"]
+    fn benchmark_normalization_analysis_cost() {
+        use std::hint::black_box;
+        let mut pcm = Vec::with_capacity(3 * RATE as usize * CHANNELS as usize);
+        for frame in 0..3 * RATE as usize {
+            let wave = 0.125 * (std::f32::consts::TAU * 440.0 * frame as f32 / RATE as f32).sin();
+            pcm.extend_from_slice(&[wave, wave]);
+        }
+        const ITERATIONS: usize = 20;
+        let before = Instant::now();
+        for _ in 0..ITERATIONS {
+            let block = &pcm[..BLOCK_SAMPLES];
+            let power = block
+                .iter()
+                .map(|sample| f64::from(*sample).powi(2))
+                .sum::<f64>()
+                / block.len() as f64;
+            black_box(power.sqrt());
+        }
+        let old_rms = before.elapsed();
+        let before = Instant::now();
+        for _ in 0..ITERATIONS {
+            let mut analyzer = LoudnessAnalyzer::new();
+            let mut gain = None;
+            for block in pcm.chunks(BLOCK_SAMPLES) {
+                gain = analyzer.update(block).or(gain);
+            }
+            black_box(gain);
+        }
+        let ebur128 = before.elapsed();
+        println!(
+            "normalization CPU: old_first_block_rms_ns={} ebur128_3s_window_ns={} iterations={ITERATIONS}",
+            old_rms.as_nanos() / ITERATIONS as u128,
+            ebur128.as_nanos() / ITERATIONS as u128,
+        );
     }
 
     fn next_audio(controller: &PcmController, source: &mut PcmSource) -> f32 {

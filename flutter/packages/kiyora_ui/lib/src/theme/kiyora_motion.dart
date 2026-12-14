@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:animations/animations.dart';
 
 /// A single semantic vocabulary for navigation, controls and player motion.
 /// MediaQuery.reduceMotion takes priority over the user's intensity selection.
@@ -89,20 +90,17 @@ class KiyoraFadeThrough extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final motion = KiyoraMotion.of(context);
-    return AnimatedSwitcher(
-      duration: motion.duration(context, KiyoraMotionRole.fadeThrough),
-      switchInCurve: motion.curve(KiyoraMotionRole.fadeThrough),
-      switchOutCurve: Curves.easeInCubic,
-      transitionBuilder: (child, animation) {
-        final position = Tween<Offset>(
-          begin: const Offset(0, 0.02),
-          end: Offset.zero,
-        ).animate(animation);
-        return FadeTransition(
-          opacity: animation,
-          child: SlideTransition(position: position, child: child),
-        );
-      },
+    final duration = motion.duration(context, KiyoraMotionRole.fadeThrough);
+    if (duration == Duration.zero) return child;
+    return PageTransitionSwitcher(
+      duration: duration,
+      transitionBuilder: (child, animation, secondaryAnimation) =>
+          FadeThroughTransition(
+            animation: animation,
+            secondaryAnimation: secondaryAnimation,
+            fillColor: Colors.transparent,
+            child: child,
+          ),
       child: child,
     );
   }
@@ -123,24 +121,19 @@ class KiyoraSharedAxis extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final motion = KiyoraMotion.of(context);
-    return AnimatedSwitcher(
-      duration: motion.duration(context, KiyoraMotionRole.sharedAxis),
-      transitionBuilder: (content, animation) => FadeTransition(
-        opacity: animation,
-        child: SlideTransition(
-          position:
-              Tween<Offset>(
-                begin: Offset(reverse ? -0.04 : 0.04, 0),
-                end: Offset.zero,
-              ).animate(
-                CurvedAnimation(
-                  parent: animation,
-                  curve: motion.curve(KiyoraMotionRole.sharedAxis),
-                ),
-              ),
-          child: content,
-        ),
-      ),
+    final duration = motion.duration(context, KiyoraMotionRole.sharedAxis);
+    if (duration == Duration.zero) return child;
+    return PageTransitionSwitcher(
+      duration: duration,
+      reverse: reverse,
+      transitionBuilder: (child, animation, secondaryAnimation) =>
+          SharedAxisTransition(
+            animation: animation,
+            secondaryAnimation: secondaryAnimation,
+            transitionType: SharedAxisTransitionType.horizontal,
+            fillColor: Colors.transparent,
+            child: child,
+          ),
       child: child,
     );
   }

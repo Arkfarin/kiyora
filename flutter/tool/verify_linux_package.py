@@ -61,7 +61,8 @@ def main():
                     "lib/libflutter_linux_gtk.so", "data/icudtl.dat", "native/libtdjson.so",
                     "licenses/native/TDLib.txt", "licenses/native/OpenSSL.txt",
                     "licenses/native/zlib.txt", "licenses/libopus-COPYING",
-                    "licenses/opusic-sys-LICENSE", "licenses/opus-rs-LICENSE-MIT",
+                    "licenses/opusic-sys-LICENSE", "licenses/ebur128-LICENSE",
+                    "licenses/opus-rs-LICENSE-MIT",
                     "licenses/opus-rs-LICENSE-APACHE", "licenses/souvlaki-LICENSE",
                     "licenses/souvlaki-PATCH.md", "data/flutter_assets/NOTICES.Z"]
         for name in required:

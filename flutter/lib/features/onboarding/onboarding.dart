@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:pinput/pinput.dart';
 
 import '../../core/theme/kiyora_theme.dart';
+import '../../core/theme/kiyora_motion.dart';
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api/vault.dart' as vault;
@@ -669,26 +672,82 @@ class _OnboardingState extends State<Onboarding> {
           child: const Text('Подключиться снова'),
         ),
       ];
+    final pinLength = switch (authorization) {
+      auth.Authorization_CodeRequired(:final expectedLength)
+          when keyboard == TextInputType.number =>
+        expectedLength,
+      auth.Authorization_EmailCodeRequired(:final expectedLength) =>
+        expectedLength,
+      _ => null,
+    };
     return [
       _heading(title),
       if (authorization is auth.Authorization_CodeRequired)
         Text(_codeHelp(authorization.delivery)),
       const SizedBox(height: KiyoraMetrics.space20),
-      TextField(
-        controller: _input,
-        obscureText: secret,
-        keyboardType: keyboard,
-        enableSuggestions: !secret,
-        autocorrect: false,
-        textInputAction: TextInputAction.done,
-        decoration: InputDecoration(
-          labelText: label,
-          helperText: authorization is auth.Authorization_PhoneRequired
-              ? 'С кодом страны, например +996…'
-              : null,
+      if (pinLength != null && pinLength > 0 && pinLength <= 8)
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final theme = Theme.of(context);
+            final gap = (constraints.maxWidth / (pinLength * 6))
+                .clamp(2.0, 8.0)
+                .toDouble();
+            final width =
+                ((constraints.maxWidth - (pinLength - 1) * gap) / pinLength)
+                    .clamp(0.0, 48.0)
+                    .toDouble();
+            final motion = KiyoraMotion.of(context)
+                .duration(context, KiyoraMotionRole.textChange);
+            final pinTheme = PinTheme(
+              width: width,
+              height: 56,
+              textStyle: theme.textTheme.titleLarge,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: theme.colorScheme.outline),
+              ),
+            );
+            return Semantics(
+              label: label,
+              child: Pinput(
+                length: pinLength,
+                controller: _input,
+                defaultPinTheme: pinTheme,
+                focusedPinTheme: pinTheme.copyWith(
+                  decoration: pinTheme.decoration!.copyWith(
+                    border: Border.all(color: theme.colorScheme.primary),
+                  ),
+                ),
+                enabled: !b.busy,
+                separatorBuilder: (_) => SizedBox(width: gap),
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                textInputAction: TextInputAction.done,
+                animationDuration: motion,
+                pinAnimationType: motion == Duration.zero
+                    ? PinAnimationType.none
+                    : PinAnimationType.scale,
+                isCursorAnimationEnabled: motion != Duration.zero,
+                onSubmitted: (_) => _submit(authorization),
+              ),
+            );
+          },
+        )
+      else
+        TextField(
+          controller: _input,
+          obscureText: secret,
+          keyboardType: keyboard,
+          enableSuggestions: !secret,
+          autocorrect: false,
+          textInputAction: TextInputAction.done,
+          decoration: InputDecoration(
+            labelText: label,
+            helperText: authorization is auth.Authorization_PhoneRequired
+                ? 'С кодом страны, например +996…'
+                : null,
+          ),
+          onSubmitted: (_) => _submit(authorization),
         ),
-        onSubmitted: (_) => _submit(authorization),
-      ),
       const SizedBox(height: KiyoraMetrics.space20),
       FilledButton(
         onPressed: b.busy ? null : () => _submit(authorization),

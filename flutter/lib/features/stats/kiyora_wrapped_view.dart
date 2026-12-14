@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:fl_chart/fl_chart.dart';
 
 import 'package:kiyora_ui/kiyora_ui.dart';
 
@@ -527,31 +528,68 @@ class _Activity extends StatelessWidget {
           if (days.isEmpty)
             const Text('Нет доступных данных по дням.')
           else ...[
-            Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              children: [
-                for (final day in days)
-                  Semantics(
-                    label:
-                        '${_date(day.dayStartMs)} UTC: ${day.plays} прослушиваний',
-                    child: Tooltip(
-                      message: '${_date(day.dayStartMs)} · ${day.plays}',
-                      child: Container(
-                        width: 12,
-                        height: 24,
-                        decoration: BoxDecoration(
-                          color: Color.lerp(
-                            colors.card,
-                            theme.colorScheme.primary,
-                            (day.plays / maxPlays).clamp(0.15, 1.0),
-                          )!,
-                          borderRadius: BorderRadius.circular(3),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final chartWidth = (days.length * 16.0 + 8).clamp(
+                  constraints.maxWidth,
+                  double.infinity,
+                );
+                return Semantics(
+                  label: 'График прослушиваний по дням. Точные числа доступны ниже.',
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: SizedBox(
+                      width: chartWidth,
+                      height: 116,
+                      child: BarChart(
+                        BarChartData(
+                          minY: 0,
+                          maxY: maxPlays.toDouble(),
+                          alignment: BarChartAlignment.start,
+                          groupsSpace: 4,
+                          titlesData: const FlTitlesData(show: false),
+                          gridData: const FlGridData(show: false),
+                          borderData: FlBorderData(show: false),
+                          barTouchData: BarTouchData(
+                            touchTooltipData: BarTouchTooltipData(
+                              fitInsideHorizontally: true,
+                              fitInsideVertically: true,
+                              getTooltipColor: (_) => colors.card,
+                              getTooltipItem: (group, _, rod, _) => BarTooltipItem(
+                                '${_date(days[group.x].dayStartMs)} · ${rod.toY.toInt()}',
+                                TextStyle(color: theme.colorScheme.onSurface),
+                              ),
+                            ),
+                          ),
+                          barGroups: [
+                            for (var i = 0; i < days.length; i++)
+                              BarChartGroupData(
+                                x: i,
+                                barRods: [
+                                  BarChartRodData(
+                                    toY: days[i].plays.toDouble(),
+                                    width: 12,
+                                    borderRadius: BorderRadius.circular(3),
+                                    color: Color.lerp(
+                                      colors.card,
+                                      theme.colorScheme.primary,
+                                      (days[i].plays / maxPlays).clamp(
+                                        0.15,
+                                        1.0,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                          ],
                         ),
+                        duration: KiyoraMotion.of(context)
+                            .duration(context, KiyoraMotionRole.textChange),
                       ),
                     ),
                   ),
-              ],
+                );
+              },
             ),
             const SizedBox(height: 12),
             Text(
@@ -566,11 +604,16 @@ class _Activity extends StatelessWidget {
                 for (final day in days.reversed)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: [
-                        Expanded(child: Text(_date(day.dayStartMs))),
-                        Text('${day.plays}'),
-                      ],
+                    child: Semantics(
+                      label:
+                          '${_date(day.dayStartMs)} UTC: ${day.plays} прослушиваний',
+                      excludeSemantics: true,
+                      child: Row(
+                        children: [
+                          Expanded(child: Text(_date(day.dayStartMs))),
+                          Text('${day.plays}'),
+                        ],
+                      ),
                     ),
                   ),
               ],

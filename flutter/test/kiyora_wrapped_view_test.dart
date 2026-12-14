@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fl_chart/fl_chart.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
 import 'package:kiyora/features/stats/kiyora_wrapped_view.dart';
@@ -138,8 +139,15 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('последние 366 дней'), findsOneWidget);
-      expect(find.byTooltip('01.01.2025 · 1'), findsNothing);
-      expect(find.byTooltip('02.01.2025 · 2'), findsOneWidget);
+      final chart = tester.widget<BarChart>(find.byType(BarChart));
+      expect(chart.data.barGroups, hasLength(366));
+      expect(chart.data.barGroups.first.barRods.single.toY, 2);
+      expect(chart.data.barGroups.last.barRods.single.toY, 367);
+      await tester.ensureVisible(find.text('Числа по дням'));
+      await tester.tap(find.text('Числа по дням'));
+      await tester.pumpAndSettle();
+      expect(find.text('01.01.2025'), findsNothing);
+      expect(find.text('02.01.2025'), findsOneWidget);
       expect(
         find.bySemanticsLabel('02.01.2025 UTC: 2 прослушиваний'),
         findsOneWidget,

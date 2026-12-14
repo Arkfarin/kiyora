@@ -83,6 +83,66 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'page transitions immediately replace children in Reduce Motion',
+    (tester) async {
+      for (final sharedAxis in [false, true]) {
+        Widget page(int index) => MaterialApp(
+          theme: kiyoraTheme(Brightness.dark),
+          home: MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: sharedAxis
+                ? KiyoraSharedAxis(
+                    reverse: true,
+                    child: Text('Page $index', key: ValueKey(index)),
+                  )
+                : KiyoraFadeThrough(
+                    child: Text('Page $index', key: ValueKey(index)),
+                  ),
+          ),
+        );
+        await tester.pumpWidget(page(0));
+        await tester.pumpWidget(page(1));
+        expect(find.text('Page 0'), findsNothing);
+        expect(find.text('Page 1'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
+  testWidgets('shared axis reverses the incoming horizontal direction', (
+    tester,
+  ) async {
+    Future<double> incomingX(bool reverse) async {
+      Widget page(int index) => MaterialApp(
+        theme: kiyoraTheme(Brightness.dark),
+        home: Center(
+          child: KiyoraSharedAxis(
+            reverse: reverse,
+            child: SizedBox(
+              key: ValueKey(index),
+              width: 100,
+              height: 100,
+              child: Text('Page $index'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpWidget(page(0));
+      await tester.pumpWidget(page(1));
+      await tester.pump(const Duration(milliseconds: 130));
+      final moving = tester.getCenter(find.byKey(const ValueKey(1))).dx;
+      await tester.pumpAndSettle();
+      final settled = tester.getCenter(find.byKey(const ValueKey(1))).dx;
+      await tester.pumpWidget(const SizedBox.shrink());
+      return moving - settled;
+    }
+
+    expect(await incomingX(false), greaterThan(0));
+    expect(await incomingX(true), lessThan(0));
+  });
+
   test(
     'motion preference is validated and persisted independently of colors',
     () async {

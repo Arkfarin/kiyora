@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:smooth_sheets/smooth_sheets.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/routing/navigation.dart';
@@ -295,43 +296,76 @@ Future<void> showTrackDetailsSheet(
   // library subtree. Capture the device-local opt-in policy explicitly so
   // sheet lookups enforce the same policy as the desktop details panel.
   final dataScope = MusicDataScope.maybeOf(context);
-  return showModalBottomSheet<void>(
-    context: context,
-    useSafeArea: true,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (context) {
-      final sheet = DraggableScrollableSheet(
-        initialChildSize: 0.7,
-        minChildSize: 0.35,
-        maxChildSize: 1,
-        expand: false,
-        builder: (context, controller) => ListView(
-          controller: controller,
-          padding: const EdgeInsets.symmetric(
-            horizontal: KiyoraMetrics.space20,
+  final theme = Theme.of(context);
+  return Navigator.of(context).push<void>(
+    ModalSheetRoute<void>(
+      swipeDismissible: true,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      transitionDuration: KiyoraMotion.of(context)
+          .duration(context, KiyoraMotionRole.panel),
+      viewportBuilder: (context, child) =>
+          SafeArea(bottom: false, child: SheetViewport(child: child)),
+      builder: (context) {
+        final sheet = Sheet(
+          initialOffset: const SheetOffset(0.7),
+          snapGrid: const SheetSnapGrid.stepless(
+            minOffset: SheetOffset(0.35),
+            maxOffset: SheetOffset(1),
           ),
-          children: [
-            Text('Сведения', style: Theme.of(context).textTheme.headlineSmall),
-            const SizedBox(height: KiyoraMetrics.space20),
-            TrackDetails(
-              backend: backend,
-              track: detail,
-              navigation: navigation,
-              onLyrics: onLyrics,
-              onEdit: onEdit,
-              onOffline: onOffline,
-              onFavorite: onFavorite,
+          scrollConfiguration: const SheetScrollConfiguration(),
+          decoration: MaterialSheetDecoration(
+            size: SheetSize.stretch,
+            color: theme.bottomSheetTheme.modalBackgroundColor,
+            shape: theme.bottomSheetTheme.shape,
+            clipBehavior: Clip.antiAlias,
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              children: [
+                Center(
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(vertical: 16),
+                    width: 32,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.onSurfaceVariant,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    primary: true,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: KiyoraMetrics.space20,
+                    ),
+                    children: [
+                      Text('Сведения', style: theme.textTheme.headlineSmall),
+                      const SizedBox(height: KiyoraMetrics.space20),
+                      TrackDetails(
+                        backend: backend,
+                        track: detail,
+                        navigation: navigation,
+                        onLyrics: onLyrics,
+                        onEdit: onEdit,
+                        onOffline: onOffline,
+                        onFavorite: onFavorite,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      );
-      if (dataScope == null) return sheet;
-      return MusicDataScope(
-        preferences: dataScope.preferences,
-        cacheDirectory: dataScope.cacheDirectory,
-        child: sheet,
-      );
-    },
+          ),
+        );
+        if (dataScope == null) return sheet;
+        return MusicDataScope(
+          preferences: dataScope.preferences,
+          cacheDirectory: dataScope.cacheDirectory,
+          child: sheet,
+        );
+      },
+    ),
   );
 }

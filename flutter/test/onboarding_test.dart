@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pinput/pinput.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
@@ -693,6 +694,58 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  for (final email in [false, true]) {
+    testWidgets(
+      'known ${email ? 'email' : 'Telegram'} code accepts whole paste',
+      (tester) async {
+        await showStep(
+          tester,
+          email
+              ? const auth.Authorization.emailCodeRequired(expectedLength: 6)
+              : const auth.Authorization.codeRequired(
+                  delivery: 'TelegramMessage',
+                  expectedLength: 6,
+                ),
+        );
+        final pin = find.byType(Pinput);
+        expect(tester.widget<Pinput>(pin).length, 6);
+        await tester.enterText(
+          find.descendant(of: pin, matching: find.byType(EditableText)),
+          '012345',
+        );
+        await tester.pumpAndSettle();
+        expect(native.lastInput, isNull);
+        native.loginError = StateError('Invalid code');
+        await tester.tap(find.text('Продолжить'));
+        await tester.pumpAndSettle();
+        expect(
+          native.lastInput,
+          email
+              ? const auth.Login.emailCode('012345')
+              : const auth.Login.code('012345'),
+        );
+        expect(tester.widget<Pinput>(pin).controller!.text, '012345');
+        await tester.pumpWidget(const SizedBox.shrink());
+      },
+    );
+  }
+
+  testWidgets('word code retains unrestricted text entry', (tester) async {
+    await showStep(
+      tester,
+      const auth.Authorization.codeRequired(
+        delivery: 'SmsWord',
+        expectedLength: 6,
+      ),
+    );
+    expect(find.byType(Pinput), findsNothing);
+    await tester.enterText(find.byType(TextField), 'слово');
+    await tester.tap(find.text('Продолжить'));
+    await tester.pumpAndSettle();
+    expect(native.lastInput, const auth.Login.code('слово'));
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets(
     'switching away from a QR that just completed never logs out the account',
