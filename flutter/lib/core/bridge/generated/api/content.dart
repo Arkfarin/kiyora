@@ -10,7 +10,7 @@ import 'auth.dart';
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `page`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 Future<List<Track>> catalogTracks({
   required String sessionId,
@@ -151,6 +151,40 @@ Future<Lyrics?> lyrics({
   sessionId: sessionId,
   trackId: trackId,
   operation: operation,
+);
+
+Future<UserLyricsRecord?> readUserLyrics({
+  required String sessionId,
+  required String trackId,
+}) => RustLib.instance.api.crateApiContentReadUserLyrics(
+  sessionId: sessionId,
+  trackId: trackId,
+);
+
+Future<void> saveUserLyrics({
+  required String sessionId,
+  required UserLyricsRecord record,
+}) => RustLib.instance.api.crateApiContentSaveUserLyrics(
+  sessionId: sessionId,
+  record: record,
+);
+
+Future<void> removeUserLyrics({
+  required String sessionId,
+  required String trackId,
+}) => RustLib.instance.api.crateApiContentRemoveUserLyrics(
+  sessionId: sessionId,
+  trackId: trackId,
+);
+
+/// Idempotent legacy JSON import: replay after a process crash cannot
+/// overwrite a newer manual edit. The whole collection is one transaction.
+Future<void> importUserLyrics({
+  required String sessionId,
+  required List<UserLyricsRecord> records,
+}) => RustLib.instance.api.crateApiContentImportUserLyrics(
+  sessionId: sessionId,
+  records: records,
 );
 
 /// Validate and normalize a local cover before freezing an import request.
@@ -513,4 +547,57 @@ class TrackDetail {
           metadata == other.metadata &&
           preferredSourceId == other.preferredSourceId &&
           sources == other.sources;
+}
+
+/// A user's own text or timing correction. These records live in local SQLite
+/// under the profile lock, outside both the Telegram vault and provider cache.
+class UserLyricsRecord {
+  final String trackId;
+  final String format;
+  final String text;
+  final String source;
+  final PlatformInt64 fetchedAtMs;
+  final int offsetMs;
+  final String? sourceUrl;
+  final String? attribution;
+  final String? license;
+
+  const UserLyricsRecord({
+    required this.trackId,
+    required this.format,
+    required this.text,
+    required this.source,
+    required this.fetchedAtMs,
+    required this.offsetMs,
+    this.sourceUrl,
+    this.attribution,
+    this.license,
+  });
+
+  @override
+  int get hashCode =>
+      trackId.hashCode ^
+      format.hashCode ^
+      text.hashCode ^
+      source.hashCode ^
+      fetchedAtMs.hashCode ^
+      offsetMs.hashCode ^
+      sourceUrl.hashCode ^
+      attribution.hashCode ^
+      license.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UserLyricsRecord &&
+          runtimeType == other.runtimeType &&
+          trackId == other.trackId &&
+          format == other.format &&
+          text == other.text &&
+          source == other.source &&
+          fetchedAtMs == other.fetchedAtMs &&
+          offsetMs == other.offsetMs &&
+          sourceUrl == other.sourceUrl &&
+          attribution == other.attribution &&
+          license == other.license;
 }

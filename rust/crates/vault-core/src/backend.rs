@@ -610,6 +610,65 @@ impl Backend {
                 })
             })
     }
+    /// Run user-authored lyrics SQLite I/O under the same transition gate as
+    /// switching or deleting profiles. The captured lease keeps the selected
+    /// profile alive through the blocking transaction, including if the caller
+    /// drops its future midway through the operation.
+    pub async fn user_lyrics_io<T, F>(&self, session_id: Uuid, operation: F) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(std::path::PathBuf) -> Result<T, ApiError> + Send + 'static,
+    {
+        let transition = self.session_transition.clone().lock_owned().await;
+        let path = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            session.lease.directory().join("user-lyrics.sqlite")
+        };
+        tokio::task::spawn_blocking(move || {
+            let _transition = transition;
+            operation(path)
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
+    /// Scoped local import-recovery writes. The profile transition lock is
+    /// owned by the blocking transaction so cancellation of the FRB waiter
+    /// cannot release the profile lease while SQLite is still committing.
+    pub async fn import_drafts_io<T, F>(
+        &self,
+        session_id: Uuid,
+        vault_id: Uuid,
+        operation: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(PathBuf, Uuid) -> Result<T, ApiError> + Send + 'static,
+    {
+        let transition = self.session_transition.clone().lock_owned().await;
+        let path = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| ApiError::new(ErrorCode::NoProfile))?;
+            check_session(session, session_id)?;
+            if session.context.vault_id != Some(vault_id)
+                || session.config.binding.map(|binding| binding.vault_id) != Some(vault_id)
+            {
+                return Err(ApiError::new(ErrorCode::Conflict));
+            }
+            session.lease.directory().join("user-import-drafts.sqlite")
+        };
+        tokio::task::spawn_blocking(move || {
+            let _transition = transition;
+            operation(path, vault_id)
+        })
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    }
     /// Local-only recovery for a late or lagging IPC subscriber. Hold the session
     /// gate while reading so a profile switch cannot mix contexts or projections.
     pub async fn state_snapshot(&self, session_id: Uuid) -> Result<ProjectionSnapshot, ApiError> {
@@ -3218,14 +3277,25 @@ async fn close_session(mut session: Session) -> Result<(), ApiError> {
         .await
         .map_err(|_| ApiError::new(ErrorCode::Internal))?;
     session.jobs.shutdown().await;
-    session.close_playback().await?;
-    if let Some(service) = session.service.take() {
-        service.shutdown().await?;
-    }
-    if let Some(native) = session.native.take() {
-        native.client.close().await.map_err(ApiError::from)?;
-    }
-    session.queue.finish_checkpoint().await?;
+    // A playback failure must not skip the vault service, TDLib transport or
+    // queue flush. Profile deletion may release its filesystem lock only
+    // after all four shutdown paths have been attempted.
+    let playback_result = session.close_playback().await;
+    let service_result = if let Some(service) = session.service.take() {
+        service.shutdown().await
+    } else {
+        Ok(())
+    };
+    let native_result = if let Some(native) = session.native.take() {
+        native.client.close().await.map_err(ApiError::from)
+    } else {
+        Ok(())
+    };
+    let checkpoint_result = session.queue.finish_checkpoint().await;
+    playback_result?;
+    service_result?;
+    native_result?;
+    checkpoint_result?;
     Ok(())
 }
 fn spawn_listening_writer(
@@ -3707,6 +3777,82 @@ fn check_expected_download_context(
         ))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod import_drafts_gate_tests {
+    use super::*;
+    use vault_db::import_drafts::{ImportDraftDb, ImportDraftRow};
+    use vault_domain::{ChatId, UserId};
+
+    #[tokio::test]
+    async fn draft_storage_is_profile_and_vault_fenced_across_session_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let backend = Backend::new(ProfileStore::at(root.path()).unwrap(), "missing-tdjson.so");
+        let profile = backend.create_profile("First".into()).unwrap();
+        let other = backend.create_profile("Second".into()).unwrap();
+        let first = backend.switch_profile(profile.profile_id).await.unwrap();
+        let binding = Binding {
+            vault_id: Uuid::new_v4(),
+            owner_id: UserId::new(42).unwrap(),
+            chat_id: ChatId::new(-100).unwrap(),
+        };
+        {
+            let mut guard = backend.session.lock().await;
+            let active = guard.as_mut().unwrap();
+            active.context.vault_id = Some(binding.vault_id);
+            active.config.binding = Some(binding);
+        }
+        let id = Uuid::new_v4();
+        backend
+            .import_drafts_io(
+                first.context.session_id,
+                binding.vault_id,
+                move |path, vault| {
+                    ImportDraftDb::open(path, vault)?
+                        .apply(
+                            &[ImportDraftRow {
+                                draft_id: id,
+                                json: format!(r#"{{"id":"{id}","request":{{"writeTags":true}}}}"#),
+                            }],
+                            &[],
+                        )
+                        .map_err(ApiError::from)
+                },
+            )
+            .await
+            .unwrap();
+
+        let mismatched_vault = backend
+            .import_drafts_io(first.context.session_id, Uuid::new_v4(), |_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(mismatched_vault.code, ErrorCode::Conflict);
+        let second = backend.switch_profile(other.profile_id).await.unwrap();
+        let stale_session = backend
+            .import_drafts_io(first.context.session_id, binding.vault_id, |_, _| Ok(()))
+            .await
+            .unwrap_err();
+        assert_eq!(stale_session.code, ErrorCode::Conflict);
+        assert_ne!(second.context.profile_id, profile.profile_id);
+        assert!(
+            root.path()
+                .join("profiles")
+                .join(profile.profile_id.to_string())
+                .join("user-import-drafts.sqlite")
+                .exists()
+        );
+        assert!(
+            !root
+                .path()
+                .join("profiles")
+                .join(other.profile_id.to_string())
+                .join("user-import-drafts.sqlite")
+                .exists()
+        );
+        backend.shutdown().await.unwrap();
     }
 }
 

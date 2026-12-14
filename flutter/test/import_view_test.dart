@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:desktop_drop/desktop_drop.dart';
@@ -7,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora_ui/kiyora_ui.dart';
 import 'package:kiyora/core/bridge/generated/api/edits.dart' as edits;
+import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
+import 'package:kiyora/core/bridge/generated/api/imports.dart' as imports;
+import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/api/jobs.dart' as jobs;
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
@@ -23,6 +27,37 @@ class _ReviewApi extends EditorApi {
   int jobReads = 0;
   List<jobs.Job>? largeJobs;
   Completer<List<jobs.Job>>? pendingJobs;
+  int? failCommitAt;
+  int commitAttempts = 0;
+
+  @override
+  Future<imports.ImportResult> crateApiImportsCommit({
+    required String sessionId,
+    required String previewId,
+    required String trackId,
+    required String sourceId,
+    edits.MetadataEdit? edit,
+    required bool writeTags,
+    required bool allowDuplicate,
+    required auth.Operation operation,
+  }) async {
+    commitAttempts++;
+    if (failCommitAt != null) failCommit = commitAttempts == failCommitAt;
+    try {
+      return await super.crateApiImportsCommit(
+        sessionId: sessionId,
+        previewId: previewId,
+        trackId: trackId,
+        sourceId: sourceId,
+        edit: edit,
+        writeTags: writeTags,
+        allowDuplicate: allowDuplicate,
+        operation: operation,
+      );
+    } finally {
+      if (failCommitAt != null) failCommit = false;
+    }
+  }
 
   @override
   Future<List<jobs.Job>> crateApiJobsList({required String sessionId}) async {
@@ -75,12 +110,142 @@ void main() {
       body: ImportView(backend: backend, selection: selection),
     ),
   );
+  void enableBatchImport() {
+    const connected = api.Session(
+      profileId: 'profile',
+      sessionId: 'session',
+      vaultId: 'vault',
+    );
+    backend.session = connected;
+    backend.runtime = const vault.Status(
+      session: connected,
+      mode: vault.Mode.onlineReady,
+    );
+  }
+
   Future<void> click(WidgetTester tester, Finder finder) async {
     await tester.ensureVisible(finder);
     await tester.pump();
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
+
+  Future<void> revealBatchSummary(WidgetTester tester) async {
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, 1400));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('prepared batch imports only selected tracks', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(900, 1400);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    enableBatchImport();
+    await selection.select(['/first.flac', '/second.flac']);
+    await selection.prepare(selection.files.first);
+    await selection.prepare(selection.files.single);
+    final firstId = selection.drafts.first.id;
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    expect(find.text('Импортировать все подготовленные (2)'), findsOneWidget);
+
+    final checkbox = find.descendant(
+      of: find.byKey(ValueKey('import-editor-$firstId')),
+      matching: find.byType(Checkbox),
+    );
+    await tester.ensureVisible(checkbox);
+    await tester.tap(checkbox);
+    await tester.pumpAndSettle();
+    expect(find.text('Импортировать выбранные (1)'), findsOneWidget);
+    await click(tester, find.text('Импортировать выбранные (1)'));
+    expect(native.committed, hasLength(1));
+    expect(jsonDecode(native.committed.single)['preview'], firstId);
+    expect(selection.drafts.first.applied, isTrue);
+    expect(selection.drafts.last.applied, isFalse);
+    await revealBatchSummary(tester);
+    expect(find.textContaining('подтверждено 1'), findsOneWidget);
+
+    await click(tester, find.text('Снять выделение'));
+    expect(find.text('Импортировать все подготовленные (1)'), findsOneWidget);
+    await click(tester, find.text('Импортировать все подготовленные (1)'));
+    expect(native.committed, hasLength(2));
+    expect(selection.drafts.last.applied, isTrue);
+  });
+
+  testWidgets('batch counts duplicate review and ACK separately', (
+    tester,
+  ) async {
+    enableBatchImport();
+    await selection.select(['/duplicate.flac']);
+    await selection.prepare(selection.files.single);
+    native.duplicate = true;
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await click(tester, find.text('Импортировать все подготовленные (1)'));
+    expect(selection.drafts.single.applied, isFalse);
+    await revealBatchSummary(tester);
+    expect(find.textContaining('подтверждено 0; дубликатов 1'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('failed middle import does not hide later success', (
+    tester,
+  ) async {
+    enableBatchImport();
+    await selection.select(['/one.flac', '/two.flac', '/three.flac']);
+    for (final file in selection.files.toList()) {
+      await selection.prepare(file);
+    }
+    (native as _ReviewApi).failCommitAt = 2;
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await click(tester, find.text('Импортировать все подготовленные (3)'));
+    expect(native.committed, hasLength(3));
+    expect(selection.drafts[0].applied, isTrue);
+    expect(selection.drafts[1].applied, isFalse);
+    expect(selection.drafts[1].submissionError, isNotNull);
+    expect(selection.drafts[2].applied, isTrue);
+    await revealBatchSummary(tester);
+    expect(
+      find.textContaining(
+        'подтверждено 2; дубликатов 0; ожидают подтверждения 0; ошибок 1',
+      ),
+      findsOneWidget,
+    );
+    (native as _ReviewApi).failCommitAt = null;
+    await click(tester, find.text('Повторить ошибки (1)'));
+    expect(native.committed, hasLength(4));
+    expect(selection.drafts.every((draft) => draft.applied), isTrue);
+    expect(selection.drafts[1].submissionError, isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('server ACK is not counted as an imported track', (tester) async {
+    enableBatchImport();
+    await selection.select(['/one.flac']);
+    await selection.prepare(selection.files.single);
+    native.state = edits.CommandState.serverAck;
+    await tester.pumpWidget(page());
+    await tester.pumpAndSettle();
+    await click(tester, find.text('Импортировать все подготовленные (1)'));
+    expect(selection.drafts.single.applied, isFalse);
+    await revealBatchSummary(tester);
+    expect(
+      find.textContaining(
+        'подтверждено 0; дубликатов 0; ожидают подтверждения 1',
+      ),
+      findsOneWidget,
+    );
+    final draft = selection.drafts.single;
+    backend.commandResults.value = edits.Command(
+      operationId: draft.id,
+      entityId: draft.trackId,
+      state: edits.CommandState.applied,
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('подтверждено 1; дубликатов 0'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   testWidgets('Linux drop stages supported files without submitting import', (
     tester,

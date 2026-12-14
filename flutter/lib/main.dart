@@ -451,6 +451,7 @@ class _KiyoraAppState extends State<KiyoraApp> {
       ImportDraftStore.applicationDataDirectory =
           _preferences!.file.parent.path;
       await _preferences!.load();
+      widget.backend.configureProfileLocalData(_preferences!);
       await KiyoraDiagnostics.instance.configure(
         File('${_preferences!.file.parent.path}/diagnostics.jsonl'),
       );

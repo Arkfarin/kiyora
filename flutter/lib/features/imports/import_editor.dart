@@ -3,8 +3,10 @@ import 'dart:convert';
 import 'package:file_selector/file_selector.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora_ui/kiyora_ui.dart';
+import 'package:reactive_forms/reactive_forms.dart';
 
 import '../library/track_actions.dart';
+import '../metadata/metadata_form_fields.dart';
 import 'import_draft.dart';
 import 'import_duplicate_dialog.dart';
 import 'import_selection.dart';
@@ -29,52 +31,20 @@ class ImportEditor extends StatefulWidget {
 }
 
 class _ImportEditorState extends State<ImportEditor> {
-  static const fieldLabels = <String, String>{
-    'title': 'Название',
-    'artist': 'Исполнители',
-    'album': 'Альбом',
-    'albumArtist': 'Исполнитель альбома',
-    'year': 'Год',
-    'genre': 'Жанр',
-    'trackNumber': 'Номер трека',
-    'trackTotal': 'Всего треков в альбоме',
-    'discNumber': 'Номер диска',
-    'composer': 'Композитор',
-    'comment': 'Комментарий',
-    'copyright': 'Авторские права',
-    'publisher': 'Издатель',
-    'language': 'Язык',
-  };
-
-  final Map<String, TextEditingController> _controllers = {};
-  final Map<String, FocusNode> _focusNodes = {};
+  late final FormGroup _form = KiyoraMetadataFields.createForm(draft.fields);
   ImportSelection get selection => widget.selection;
   ImportDraft get draft => widget.draft;
 
   @override
   void initState() {
     super.initState();
-    for (final field in fieldLabels.keys) {
-      _controllers[field] = TextEditingController(
-        text: draft.fields[field] ?? '',
-      );
-      _focusNodes[field] = FocusNode();
-    }
     draft.addListener(_syncFromDraft);
   }
 
   /// Bulk edits or a refreshed preview can change a draft from outside this
   /// editor. Keep the caret intact on regular typing; only update changed text.
   void _syncFromDraft() {
-    for (final field in fieldLabels.keys) {
-      final controller = _controllers[field]!;
-      final value = draft.fields[field] ?? '';
-      if (controller.text == value) continue;
-      controller.value = TextEditingValue(
-        text: value,
-        selection: TextSelection.collapsed(offset: value.length),
-      );
-    }
+    KiyoraMetadataFields.update(_form, draft.fields);
   }
 
   @override
@@ -90,12 +60,7 @@ class _ImportEditorState extends State<ImportEditor> {
   @override
   void dispose() {
     draft.removeListener(_syncFromDraft);
-    for (final controller in _controllers.values) {
-      controller.dispose();
-    }
-    for (final focus in _focusNodes.values) {
-      focus.dispose();
-    }
+    _form.dispose();
     super.dispose();
   }
 
@@ -189,11 +154,15 @@ class _ImportEditorState extends State<ImportEditor> {
             ? 'Требуется решение о дубликате'
             : draft.command != null
             ? commandMessage(draft.command!)
+            : draft.submissionError != null
+            ? 'Ошибка отправки: ${draft.submissionError}'
             : draft.locked
             ? 'Результат отправки пока не подтверждён'
             : draft.preparationError != null
             ? 'Ошибка подготовки: ${draft.preparationError}'
-            : 'Черновик · ${draft.filename}',
+            : draft.preview != null
+            ? 'Готов к импорту · ${draft.filename}'
+            : 'Подготавливается · ${draft.filename}',
       ),
       tilePadding: const EdgeInsets.symmetric(
         horizontal: KiyoraMetrics.space16,
@@ -228,40 +197,11 @@ class _ImportEditorState extends State<ImportEditor> {
           const SizedBox(height: KiyoraMetrics.space16),
           Text('Метаданные', style: Theme.of(context).textTheme.titleMedium),
           const SizedBox(height: KiyoraMetrics.space12),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final width = constraints.maxWidth >= 600
-                  ? (constraints.maxWidth - 16) / 2
-                  : constraints.maxWidth;
-              return Wrap(
-                spacing: KiyoraMetrics.space16,
-                runSpacing: KiyoraMetrics.space16,
-                children: [
-                  for (final field in fieldLabels.entries)
-                    SizedBox(
-                      width: width,
-                      child: ObsidianField(
-                        key: ValueKey('import-${draft.id}-${field.key}'),
-                        controller: _controllers[field.key],
-                        focusNode: _focusNodes[field.key],
-                        enabled: editable,
-                        label: field.value,
-                        keyboardType:
-                            const {
-                              'year',
-                              'trackNumber',
-                              'trackTotal',
-                              'discNumber',
-                            }.contains(field.key)
-                            ? TextInputType.number
-                            : TextInputType.text,
-                        onChanged: (value) =>
-                            change((d) => d.fields[field.key] = value),
-                      ),
-                    ),
-                ],
-              );
-            },
+          MetadataFieldsForm(
+            form: _form,
+            enabled: editable,
+            keyPrefix: 'import-${draft.id}',
+            onChanged: (key, value) => change((d) => d.fields[key] = value),
           ),
           const SizedBox(height: KiyoraMetrics.space20),
           Text('Обложка', style: Theme.of(context).textTheme.titleMedium),

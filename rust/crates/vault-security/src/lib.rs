@@ -123,6 +123,7 @@ impl ProfileStore {
         &self,
         secrets: &(impl SecretStore + ?Sized),
     ) -> Result<(), SecurityError> {
+        let mut first_error = None;
         for entry in fs::read_dir(self.root.join("profiles"))? {
             let entry = entry?;
             let name = entry.file_name();
@@ -136,9 +137,18 @@ impl ProfileStore {
             if name.to_str() != Some(&format!("deleted-{id}")) {
                 continue;
             }
-            self.finish_deletion(id, secrets)?;
+            if let Err(error) = self.finish_deletion(id, secrets) {
+                // An unavailable keyring or invalid tombstone for one profile
+                // must not prevent cleanup of unrelated profiles.
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
     pub fn active_profile(&self) -> Result<Option<Uuid>, SecurityError> {
         let path = self.root.join("active-profile");

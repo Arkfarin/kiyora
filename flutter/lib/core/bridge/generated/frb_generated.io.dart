@@ -210,6 +210,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
+  UserLyricsRecord dco_decode_box_autoadd_user_lyrics_record(dynamic raw);
+
+  @protected
   BridgeError dco_decode_bridge_error(dynamic raw);
 
   @protected
@@ -251,6 +254,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DownloadRow dco_decode_download_row(dynamic raw);
 
   @protected
+  DraftCover dco_decode_draft_cover(dynamic raw);
+
+  @protected
+  DraftRow dco_decode_draft_row(dynamic raw);
+
+  @protected
+  DraftStats dco_decode_draft_stats(dynamic raw);
+
+  @protected
   EnrichmentSource dco_decode_enrichment_source(dynamic raw);
 
   @protected
@@ -288,6 +300,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int dco_decode_i_32(dynamic raw);
+
+  @protected
+  PlatformInt64 dco_decode_i_64(dynamic raw);
 
   @protected
   ImportFile dco_decode_import_file(dynamic raw);
@@ -330,6 +345,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DownloadRow> dco_decode_list_download_row(dynamic raw);
+
+  @protected
+  List<DraftCover> dco_decode_list_draft_cover(dynamic raw);
+
+  @protected
+  List<DraftRow> dco_decode_list_draft_row(dynamic raw);
 
   @protected
   List<ExternalLyricsCandidate> dco_decode_list_external_lyrics_candidate(
@@ -380,6 +401,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Track> dco_decode_list_track(dynamic raw);
+
+  @protected
+  List<UserLyricsRecord> dco_decode_list_user_lyrics_record(dynamic raw);
 
   @protected
   List<WrappedDay> dco_decode_list_wrapped_day(dynamic raw);
@@ -487,6 +511,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
+  UserLyricsRecord? dco_decode_opt_box_autoadd_user_lyrics_record(dynamic raw);
+
+  @protected
   Float32List? dco_decode_opt_list_prim_f_32_strict(dynamic raw);
 
   @protected
@@ -572,6 +599,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void dco_decode_unit(dynamic raw);
+
+  @protected
+  UserLyricsRecord dco_decode_user_lyrics_record(dynamic raw);
 
   @protected
   BigInt dco_decode_usize(dynamic raw);
@@ -783,6 +813,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  UserLyricsRecord sse_decode_box_autoadd_user_lyrics_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   BridgeError sse_decode_bridge_error(SseDeserializer deserializer);
 
   @protected
@@ -826,6 +861,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DownloadRow sse_decode_download_row(SseDeserializer deserializer);
 
   @protected
+  DraftCover sse_decode_draft_cover(SseDeserializer deserializer);
+
+  @protected
+  DraftRow sse_decode_draft_row(SseDeserializer deserializer);
+
+  @protected
+  DraftStats sse_decode_draft_stats(SseDeserializer deserializer);
+
+  @protected
   EnrichmentSource sse_decode_enrichment_source(SseDeserializer deserializer);
 
   @protected
@@ -865,6 +909,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
+
+  @protected
+  PlatformInt64 sse_decode_i_64(SseDeserializer deserializer);
 
   @protected
   ImportFile sse_decode_import_file(SseDeserializer deserializer);
@@ -909,6 +956,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<DownloadRow> sse_decode_list_download_row(SseDeserializer deserializer);
+
+  @protected
+  List<DraftCover> sse_decode_list_draft_cover(SseDeserializer deserializer);
+
+  @protected
+  List<DraftRow> sse_decode_list_draft_row(SseDeserializer deserializer);
 
   @protected
   List<ExternalLyricsCandidate> sse_decode_list_external_lyrics_candidate(
@@ -963,6 +1016,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Track> sse_decode_list_track(SseDeserializer deserializer);
+
+  @protected
+  List<UserLyricsRecord> sse_decode_list_user_lyrics_record(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<WrappedDay> sse_decode_list_wrapped_day(SseDeserializer deserializer);
@@ -1102,6 +1160,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  UserLyricsRecord? sse_decode_opt_box_autoadd_user_lyrics_record(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   Float32List? sse_decode_opt_list_prim_f_32_strict(
     SseDeserializer deserializer,
   );
@@ -1193,6 +1256,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_decode_unit(SseDeserializer deserializer);
+
+  @protected
+  UserLyricsRecord sse_decode_user_lyrics_record(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_usize(SseDeserializer deserializer);
@@ -1444,6 +1510,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
 
   @protected
+  void sse_encode_box_autoadd_user_lyrics_record(
+    UserLyricsRecord self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bridge_error(BridgeError self, SseSerializer serializer);
 
   @protected
@@ -1490,6 +1562,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_download_row(DownloadRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_draft_cover(DraftCover self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_draft_row(DraftRow self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_draft_stats(DraftStats self, SseSerializer serializer);
 
   @protected
   void sse_encode_enrichment_source(
@@ -1558,6 +1639,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
+  void sse_encode_i_64(PlatformInt64 self, SseSerializer serializer);
+
+  @protected
   void sse_encode_import_file(ImportFile self, SseSerializer serializer);
 
   @protected
@@ -1607,6 +1691,15 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     List<DownloadRow> self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_list_draft_cover(
+    List<DraftCover> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_draft_row(List<DraftRow> self, SseSerializer serializer);
 
   @protected
   void sse_encode_list_external_lyrics_candidate(
@@ -1682,6 +1775,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_track(List<Track> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_user_lyrics_record(
+    List<UserLyricsRecord> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_wrapped_day(
@@ -1861,6 +1960,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_user_lyrics_record(
+    UserLyricsRecord? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_list_prim_f_32_strict(
     Float32List? self,
     SseSerializer serializer,
@@ -1967,6 +2072,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_unit(void self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_user_lyrics_record(
+    UserLyricsRecord self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_usize(BigInt self, SseSerializer serializer);

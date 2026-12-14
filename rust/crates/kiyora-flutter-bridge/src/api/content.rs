@@ -294,6 +294,137 @@ pub async fn lyrics(
         .await?
         .map(Into::into))
 }
+
+/// A user's own text or timing correction. These records live in local SQLite
+/// under the profile lock, outside both the Telegram vault and provider cache.
+#[derive(Debug, Clone)]
+pub struct UserLyricsRecord {
+    pub track_id: String,
+    pub format: String,
+    pub text: String,
+    pub source: String,
+    pub fetched_at_ms: i64,
+    pub offset_ms: i32,
+    pub source_url: Option<String>,
+    pub attribution: Option<String>,
+    pub license: Option<String>,
+}
+
+impl TryFrom<UserLyricsRecord> for vault_db::UserLyrics {
+    type Error = ApiError;
+
+    fn try_from(value: UserLyricsRecord) -> Result<Self, Self::Error> {
+        let result = Self {
+            track_id: uuid::Uuid::parse_str(&value.track_id)
+                .map_err(|_| ApiError::new(ErrorCode::InvalidInput))?,
+            format: value.format,
+            text: value.text,
+            source: value.source,
+            fetched_at_ms: value.fetched_at_ms,
+            offset_ms: value.offset_ms,
+            source_url: value.source_url,
+            attribution: value.attribution,
+            license: value.license,
+        };
+        result
+            .validate()
+            .map_err(|_| ApiError::new(ErrorCode::InvalidInput))?;
+        Ok(result)
+    }
+}
+
+impl From<vault_db::UserLyrics> for UserLyricsRecord {
+    fn from(value: vault_db::UserLyrics) -> Self {
+        Self {
+            track_id: value.track_id.to_string(),
+            format: value.format,
+            text: value.text,
+            source: value.source,
+            fetched_at_ms: value.fetched_at_ms,
+            offset_ms: value.offset_ms,
+            source_url: value.source_url,
+            attribution: value.attribution,
+            license: value.license,
+        }
+    }
+}
+
+pub async fn read_user_lyrics(
+    session_id: String,
+    track_id: String,
+) -> Result<Option<UserLyricsRecord>, BridgeError> {
+    let session = id(&session_id)?;
+    let track = id(&track_id)?;
+    let state = runtime().await?;
+    let record = state
+        .backend
+        .user_lyrics_io(session, move |path| {
+            vault_db::UserLyricsStore::open(path)?
+                .read(track)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(record.map(Into::into))
+}
+
+pub async fn save_user_lyrics(
+    session_id: String,
+    record: UserLyricsRecord,
+) -> Result<(), BridgeError> {
+    let session = id(&session_id)?;
+    let record = vault_db::UserLyrics::try_from(record)?;
+    let state = runtime().await?;
+    state
+        .backend
+        .user_lyrics_io(session, move |path| {
+            vault_db::UserLyricsStore::open(path)?
+                .put(&record)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn remove_user_lyrics(session_id: String, track_id: String) -> Result<(), BridgeError> {
+    let session = id(&session_id)?;
+    let track = id(&track_id)?;
+    let state = runtime().await?;
+    state
+        .backend
+        .user_lyrics_io(session, move |path| {
+            vault_db::UserLyricsStore::open(path)?
+                .remove(track)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Idempotent legacy JSON import: replay after a process crash cannot
+/// overwrite a newer manual edit. The whole collection is one transaction.
+pub async fn import_user_lyrics(
+    session_id: String,
+    records: Vec<UserLyricsRecord>,
+) -> Result<(), BridgeError> {
+    if records.len() > 4096 {
+        return Err(invalid());
+    }
+    let session = id(&session_id)?;
+    let records = records
+        .into_iter()
+        .map(vault_db::UserLyrics::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let state = runtime().await?;
+    state
+        .backend
+        .user_lyrics_io(session, move |path| {
+            vault_db::UserLyricsStore::open(path)?
+                .import_legacy(&records)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(())
+}
 /// Validate and normalize a local cover before freezing an import request.
 /// This uses the same bounded decoder as metadata commits, without uploading.
 ///

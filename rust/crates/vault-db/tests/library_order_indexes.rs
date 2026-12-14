@@ -192,7 +192,7 @@ fn v5_upgrade_preserves_unicode_order_search_cache_and_projection() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        6
+        vault_db::SCHEMA_VERSION
     );
     for (i, order) in ORDERS.iter().enumerate().skip(1) {
         let post = plan(

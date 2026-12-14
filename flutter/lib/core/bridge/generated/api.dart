@@ -143,6 +143,11 @@ Future<bool> waitWindowRaiseRequest({required Operation operation}) =>
 Future<String> newOperationId() =>
     RustLib.instance.api.crateApiNewOperationId();
 
+/// Allocate identifiers in one bridge call for up to 1,000 staged files.
+/// The caller persists each triple before any native import submission.
+Future<List<String>> newOperationIds({required int count}) =>
+    RustLib.instance.api.crateApiNewOperationIds(count: count);
+
 /// Subscribe first, then capture the backend snapshot watermark. The UI discards
 /// its cached pages, reloads visible pages and processes newer invalidations.
 /// Never transfer the entire music collection to Dart just to recover a stream.

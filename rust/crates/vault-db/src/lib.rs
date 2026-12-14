@@ -3,11 +3,13 @@
 #[cfg(test)]
 mod fault_tests;
 mod fuzzy;
+pub mod import_drafts;
 mod listening;
 mod local_intents;
 mod migrations;
 mod projection;
 mod queries;
+mod user_lyrics;
 pub use listening::ListeningEntry;
 pub use migrations::SCHEMA_VERSION;
 pub use queries::*;
@@ -15,6 +17,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
+pub use user_lyrics::{UserLyrics, UserLyricsStore};
 use uuid::Uuid;
 use vault_domain::*;
 use vault_protocol::{Record, SnapshotCommit};
@@ -41,6 +44,8 @@ pub enum DbError {
     SnapshotBoundary,
     #[error("command already exists with different intent")]
     CommandCollision,
+    #[error("invalid user-authored lyrics")]
+    InvalidUserLyrics,
     #[error("invalid command lifecycle transition")]
     CommandTransition,
 }
@@ -217,6 +222,9 @@ impl Database {
                 })))
             },
         )?;
+        // Short-token FTS triggers invoke this deterministic scalar function
+        // during initial migration and every subsequent track edit.
+        fuzzy::register_search_functions(connection)?;
         Ok(())
     }
     fn initialize(mut connection: Connection, binding: Binding) -> Result<Self, DbError> {
@@ -600,67 +608,7 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<Track>, DbError> {
-        let query = query.map(str::trim).filter(|s| !s.is_empty());
-        let indexed = query.and_then(indexed_substring_query);
-        let cached = cached_keys.map(serde_json::to_string).transpose()?;
-        let source = if indexed.is_some() {
-            "tracks t JOIN track_grams g ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
-        } else {
-            "tracks t"
-        };
-        let search = if query.is_some() {
-            "AND KIYORA_SEARCH(t.title,t.performer,t.album,?4)=1"
-        } else {
-            "AND ?4 IS NULL"
-        };
-        let indexed_filter = if indexed.is_some() {
-            "AND track_grams MATCH ?6"
-        } else {
-            "AND ?6 IS NULL"
-        };
-        // The cache index can contain retired sources and non-audio entries.
-        // Match the full track:source key against live source IDs; DISTINCT
-        // prevents duplicate tracks when multiple copies are cached.
-        let filter = if cached.is_some() {
-            "AND t.track_id IN (
-                SELECT DISTINCT ctrack.track_id FROM json_each(?5) c
-                JOIN tracks ctrack ON ctrack.vault_id=?1 AND ctrack.track_id=substr(c.value,1,36)
-                JOIN json_each(ctrack.json,'$.sources') s
-                  ON c.value=ctrack.track_id || ':' || s.key
-            )"
-        } else {
-            "AND ?5 IS NULL"
-        };
-        let order = match sort {
-            TrackSort::Existing if query.is_some() => {
-                "CASE WHEN KIYORA_FOLD(t.title)=KIYORA_FOLD(?4) THEN 0 WHEN instr(KIYORA_FOLD(t.title),KIYORA_FOLD(?4))=1 THEN 1 WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?4) THEN 2 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?4))=1 THEN 3 ELSE 4 END,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
-            TrackSort::Existing => "t.track_id",
-            TrackSort::Title => "t.title COLLATE KIYORA_TEXT,t.track_id",
-            TrackSort::Artist => {
-                "t.performer COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
-            TrackSort::Album => {
-                "t.album COLLATE KIYORA_TEXT,t.title COLLATE KIYORA_TEXT,t.track_id"
-            }
-        };
-        let sql = format!(
-            "SELECT t.json FROM {source} WHERE t.vault_id=?1 {search} {indexed_filter} {filter} ORDER BY {order} LIMIT ?2 OFFSET ?3"
-        );
-        let mut stmt = self.connection.prepare(&sql)?;
-        let mut rows = stmt.query(params![
-            self.binding.vault_id.to_string(),
-            limit.clamp(1, 500),
-            offset,
-            query,
-            cached,
-            indexed
-        ])?;
-        let mut results = Vec::new();
-        while let Some(row) = rows.next()? {
-            results.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-        }
-        Ok(results)
+        self.exact_library_page(query, cached_keys, sort, offset, limit)
     }
     pub fn playlists(
         &self,

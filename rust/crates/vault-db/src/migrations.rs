@@ -10,7 +10,55 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/004_local_favorite_intents.sql"),
     include_str!("../migrations/005_local_edit_intents.sql"),
     include_str!("../migrations/006_library_order_indexes.sql"),
+    SHORT_SEARCH,
 ];
+// A separate durable rowid mapping avoids a scan of the FTS virtual table
+// when a track is edited or deleted. Rebuild also supports recovery fixtures
+// that rewind the schema version while preserving additive tables.
+const SHORT_SEARCH: &str = r"
+DROP TRIGGER IF EXISTS track_short_insert;
+DROP TRIGGER IF EXISTS track_short_update;
+DROP TRIGGER IF EXISTS track_short_delete;
+DROP TABLE IF EXISTS track_short_fts;
+DROP TABLE IF EXISTS track_short_keys;
+CREATE TABLE track_short_keys (
+    gram_id INTEGER PRIMARY KEY,
+    vault_id TEXT NOT NULL, track_id TEXT NOT NULL,
+    UNIQUE(vault_id,track_id)
+);
+CREATE VIRTUAL TABLE track_short_fts USING fts5(
+    vault_id UNINDEXED, track_id UNINDEXED, grams, tokenize='ascii'
+);
+INSERT INTO track_short_keys(vault_id,track_id)
+    SELECT vault_id,track_id FROM tracks ORDER BY vault_id,track_id;
+INSERT INTO track_short_fts(rowid,vault_id,track_id,grams)
+    SELECT k.gram_id,t.vault_id,t.track_id,KIYORA_SHORT_GRAMS(t.title,t.performer,t.album)
+    FROM tracks t JOIN track_short_keys k USING(vault_id,track_id);
+CREATE TRIGGER track_short_insert AFTER INSERT ON tracks BEGIN
+    INSERT INTO track_short_keys(vault_id,track_id) VALUES(new.vault_id,new.track_id);
+    INSERT INTO track_short_fts(rowid,vault_id,track_id,grams)
+        SELECT gram_id,new.vault_id,new.track_id,
+               KIYORA_SHORT_GRAMS(new.title,new.performer,new.album)
+        FROM track_short_keys WHERE vault_id=new.vault_id AND track_id=new.track_id;
+END;
+CREATE TRIGGER track_short_update AFTER UPDATE OF title,performer,album ON tracks
+WHEN old.title<>new.title OR old.performer<>new.performer OR old.album<>new.album BEGIN
+    DELETE FROM track_short_fts WHERE rowid=(
+        SELECT gram_id FROM track_short_keys WHERE vault_id=old.vault_id AND track_id=old.track_id
+    );
+    INSERT INTO track_short_fts(rowid,vault_id,track_id,grams)
+        SELECT gram_id,new.vault_id,new.track_id,
+               KIYORA_SHORT_GRAMS(new.title,new.performer,new.album)
+        FROM track_short_keys WHERE vault_id=new.vault_id AND track_id=new.track_id;
+END;
+CREATE TRIGGER track_short_delete AFTER DELETE ON tracks BEGIN
+    DELETE FROM track_short_fts WHERE rowid=(
+        SELECT gram_id FROM track_short_keys WHERE vault_id=old.vault_id AND track_id=old.track_id
+    );
+    DELETE FROM track_short_keys WHERE vault_id=old.vault_id AND track_id=old.track_id;
+END;
+";
+
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
 pub(crate) fn version(connection: &Connection) -> Result<u32, DbError> {

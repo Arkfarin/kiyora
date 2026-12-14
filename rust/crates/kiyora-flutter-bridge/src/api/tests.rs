@@ -3,6 +3,17 @@ use std::time::Duration;
 use tokio::time::timeout;
 use vault_security::ProfileStore;
 
+#[test]
+fn batched_import_ids_are_unique_and_bounded() {
+    let ids = new_operation_ids(3_000).unwrap();
+    assert_eq!(ids.len(), 3_000);
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len());
+    assert!(ids.iter().all(|id| Uuid::parse_str(id).is_ok()));
+    assert!(new_operation_ids(0).is_err());
+    assert!(new_operation_ids(3_001).is_err());
+}
+
 // One process-global lifecycle test: never point the bridge at a personal data
 // directory or require Telegram credentials/native TDLib for these assertions.
 #[tokio::test]

@@ -46,6 +46,31 @@ pub struct ArtistSummary {
     pub track_count: u64,
 }
 
+// CROSS JOIN fixes the FTS candidate lookup as the outer loop, so the
+// planner cannot scan the track sort index and probe FTS for every row.
+fn indexed_track_source(
+    query: Option<&str>,
+    parameter: usize,
+) -> (&'static str, Option<String>, String) {
+    if let Some(query) = query {
+        if let Some(indexed) = crate::indexed_substring_query(query) {
+            return (
+                "track_grams g CROSS JOIN tracks t ON g.vault_id=t.vault_id AND g.track_id=t.track_id",
+                Some(indexed),
+                format!("AND track_grams MATCH ?{parameter}"),
+            );
+        }
+        if let Some(indexed) = crate::fuzzy::short_query(query) {
+            return (
+                "track_short_fts g CROSS JOIN tracks t ON g.vault_id=t.vault_id AND g.track_id=t.track_id",
+                Some(indexed),
+                format!("AND track_short_fts MATCH ?{parameter}"),
+            );
+        }
+    }
+    ("tracks t", None, format!("AND ?{parameter} IS NULL"))
+}
+
 impl Database {
     /// Full, stable playback context without decoding 100,000 Track JSON
     /// records. The extra row lets the queue reject an unsupported oversized
@@ -56,21 +81,120 @@ impl Database {
         cached_keys: Option<&[String]>,
         sort: crate::TrackSort,
     ) -> Result<Vec<Uuid>, DbError> {
+        self.filtered_library_ids_cancellable(
+            query,
+            cached_keys,
+            sort,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// A cooperative cancellation token for callers holding a reader lease.
+    /// Pair with search_interrupt_handle() for cancellation during SQLite work.
+    pub fn filtered_library_ids_cancellable(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: crate::TrackSort,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Uuid>, DbError> {
+        crate::fuzzy::check_cancelled(cancelled)?;
         let query = query.map(str::trim).filter(|q| !q.is_empty());
-        let indexed = query.and_then(crate::indexed_substring_query);
+        let ids = self.exact_library_rows(query, cached_keys, sort, 0, 100001, false, cancelled)?;
+        if ids.is_empty()
+            && matches!(sort, crate::TrackSort::Existing)
+            && let Some(query) = query
+        {
+            return self.fuzzy_library_ids_cancellable(query, cached_keys, cancelled);
+        }
+        ids.into_iter()
+            .map(|id| Uuid::parse_str(&id).map_err(|_| DbError::Corrupt))
+            .collect()
+    }
+
+    /// Same page semantics as filtered_library, with cancellation checks
+    /// during row decoding and fuzzy ranking. Interruption is an error.
+    pub fn filtered_library_cancellable(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: crate::TrackSort,
+        offset: u32,
+        limit: u32,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<Track>, DbError> {
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let limit = limit.clamp(1, 500);
+        let exact =
+            self.exact_library_rows(query, cached_keys, sort, offset, limit, true, cancelled)?;
+        if exact.is_empty()
+            && matches!(sort, crate::TrackSort::Existing)
+            && let Some(query) = query
+            && crate::fuzzy::fuzzy_query_eligible(query)
+            && (offset == 0
+                || self
+                    .exact_library_rows(Some(query), cached_keys, sort, 0, 1, false, cancelled)?
+                    .is_empty())
+        {
+            let ids = self
+                .fuzzy_library_ids_cancellable(query, cached_keys, cancelled)?
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .collect::<Vec<_>>();
+            crate::fuzzy::check_cancelled(cancelled)?;
+            let tracks = self.tracks_by_ids(&ids)?.into_iter().flatten().collect();
+            crate::fuzzy::check_cancelled(cancelled)?;
+            return Ok(tracks);
+        }
+        let mut tracks = Vec::with_capacity(exact.len());
+        for json in exact {
+            crate::fuzzy::check_cancelled(cancelled)?;
+            tracks.push(serde_json::from_str(&json)?);
+        }
+        Ok(tracks)
+    }
+
+    pub(crate) fn exact_library_page(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: crate::TrackSort,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Track>, DbError> {
+        self.exact_library_rows(
+            query,
+            cached_keys,
+            sort,
+            offset,
+            limit.clamp(1, 500),
+            true,
+            &std::sync::atomic::AtomicBool::new(false),
+        )?
+        .into_iter()
+        .map(|json| serde_json::from_str(&json).map_err(DbError::from))
+        .collect()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared page/queue query preserves identical filter and ordering"
+    )]
+    fn exact_library_rows(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: crate::TrackSort,
+        offset: u32,
+        limit: u32,
+        json: bool,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<String>, DbError> {
+        crate::fuzzy::check_cancelled(cancelled)?;
+        let query = query.map(str::trim).filter(|q| !q.is_empty());
+        let (source, indexed, grams) = indexed_track_source(query, 4);
         let cached = cached_keys.map(serde_json::to_string).transpose()?;
-        // An FTS match should enumerate candidates before indexed track lookup,
-        // rather than scan a newly available sort index against the FTS table.
-        let source = if indexed.is_some() {
-            "track_grams g CROSS JOIN tracks t ON g.vault_id=t.vault_id AND g.track_id=t.track_id"
-        } else {
-            "tracks t"
-        };
-        let grams = if indexed.is_some() {
-            "AND track_grams MATCH ?4"
-        } else {
-            "AND ?4 IS NULL"
-        };
         let filter = if cached.is_some() {
             "AND t.track_id IN (
                 SELECT DISTINCT ctrack.track_id FROM json_each(?3) c
@@ -81,11 +205,6 @@ impl Database {
         } else {
             "AND ?3 IS NULL"
         };
-        // FTS candidates require a sort anyway. On UTF-8 databases, binary
-        // ordering of the folded UTF-8 string exactly matches KIYORA_TEXT's
-        // lowercased scalar iterator ordering. Compute each key once instead
-        // of repeating Unicode folding for every comparator invocation. An
-        // externally created UTF-16 database retains the original collation.
         let folded_sort = indexed.is_some()
             && self
                 .connection
@@ -118,24 +237,26 @@ impl Database {
         } else {
             "AND ?2 IS NULL"
         };
+        let projection = if json { "t.json" } else { "t.track_id" };
         let sql = format!(
-            "SELECT t.track_id FROM {source} WHERE t.vault_id=?1 {search} {filter} {grams} ORDER BY {order} LIMIT 100001"
+            "SELECT {projection} FROM {source} WHERE t.vault_id=?1 {search} {filter} {grams} ORDER BY {order} LIMIT ?5 OFFSET ?6"
         );
-        let mut statement = self.connection.prepare(&sql)?;
-        let ids = statement
-            .query_map(
-                params![self.binding.vault_id.to_string(), query, cached, indexed],
-                |row| row.get::<_, String>(0),
-            )?
-            .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
-            .collect::<Result<Vec<_>, _>>()?;
-        if ids.is_empty()
-            && matches!(sort, crate::TrackSort::Existing)
-            && let Some(query) = query
-        {
-            return self.fuzzy_library_ids(query, cached_keys);
+        let mut statement = self.connection.prepare_cached(&sql)?;
+        let mut rows = statement.query(params![
+            self.binding.vault_id.to_string(),
+            query,
+            cached,
+            indexed,
+            limit,
+            offset
+        ])?;
+        let mut results = Vec::new();
+        while let Some(row) = rows.next()? {
+            crate::fuzzy::check_cancelled(cancelled)?;
+            results.push(row.get(0)?);
         }
-        Ok(ids)
+        crate::fuzzy::check_cancelled(cancelled)?;
+        Ok(results)
     }
 
     pub fn catalog_track_ids(
@@ -377,16 +498,11 @@ impl Database {
             String::new()
         } else {
             values.push(Value::Text(query.to_string()));
-            let indexed = crate::indexed_substring_query(query);
-            if let Some(indexed) = indexed {
-                values.push(Value::Text(indexed));
-                // Narrow candidates before invoking the Unicode matcher.
-                // Separate IN subqueries scan the entire vault even for a
-                // highly selective trigram query.
-                " AND ordered.track_id IN (SELECT t.track_id FROM track_grams g JOIN tracks t ON t.vault_id=g.vault_id AND t.track_id=g.track_id WHERE t.vault_id=?1 AND track_grams MATCH ?4 AND KIYORA_SEARCH(t.title,t.performer,t.album,?3)=1)".to_string()
-            } else {
-                " AND ordered.track_id IN (SELECT track_id FROM tracks WHERE vault_id=?1 AND KIYORA_SEARCH(title,performer,album,?3)=1)".to_string()
-            }
+            let (source, indexed, grams) = indexed_track_source(Some(query), 4);
+            values.push(indexed.map_or(Value::Null, Value::Text));
+            format!(
+                " AND ordered.track_id IN (SELECT t.track_id FROM {source} WHERE t.vault_id=?1 {grams} AND KIYORA_SEARCH(t.title,t.performer,t.album,?3)=1)"
+            )
         };
         let count_sql = format!(
             "SELECT COUNT(*) FROM playlist_positions ordered WHERE ordered.vault_id=?1 AND ordered.playlist_id=?2{filter}"
@@ -502,14 +618,9 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<AlbumSummary>, DbError> {
-        let indexed = crate::indexed_substring_query(query);
-        let indexed_filter = if indexed.is_some() {
-            "AND track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?5)"
-        } else {
-            "AND ?5 IS NULL"
-        };
+        let (source, indexed, grams) = indexed_track_source(Some(query), 5);
         let sql = format!(
-            "SELECT album, COALESCE(NULLIF(json_extract(json,'$.metadata.album_artist'),''),performer) AS artist, count(*) FROM tracks WHERE vault_id=?1 AND album<>'' AND KIYORA_SEARCH(album,'','',?2)=1 {indexed_filter} GROUP BY album,artist ORDER BY CASE WHEN KIYORA_FOLD(album)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(album),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,album,artist LIMIT ?3 OFFSET ?4"
+            "SELECT t.album, COALESCE(NULLIF(json_extract(t.json,'$.metadata.album_artist'),''),t.performer) AS artist, count(*) FROM {source} WHERE t.vault_id=?1 AND t.album<>'' AND KIYORA_SEARCH(t.album,'','',?2)=1 {grams} GROUP BY t.album,artist ORDER BY CASE WHEN KIYORA_FOLD(t.album)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(t.album),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,t.album,artist LIMIT ?3 OFFSET ?4"
         );
         let mut stmt = self.connection.prepare(&sql)?;
         Ok(stmt
@@ -537,14 +648,9 @@ impl Database {
         offset: u32,
         limit: u32,
     ) -> Result<Vec<ArtistSummary>, DbError> {
-        let indexed = crate::indexed_substring_query(query);
-        let indexed_filter = if indexed.is_some() {
-            "AND track_id IN (SELECT track_id FROM track_grams WHERE vault_id=?1 AND track_grams MATCH ?5)"
-        } else {
-            "AND ?5 IS NULL"
-        };
+        let (source, indexed, grams) = indexed_track_source(Some(query), 5);
         let sql = format!(
-            "SELECT performer,count(*) FROM tracks WHERE vault_id=?1 AND performer<>'' AND KIYORA_SEARCH(performer,'','',?2)=1 {indexed_filter} GROUP BY performer ORDER BY CASE WHEN KIYORA_FOLD(performer)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(performer),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,performer LIMIT ?3 OFFSET ?4"
+            "SELECT t.performer,count(*) FROM {source} WHERE t.vault_id=?1 AND t.performer<>'' AND KIYORA_SEARCH(t.performer,'','',?2)=1 {grams} GROUP BY t.performer ORDER BY CASE WHEN KIYORA_FOLD(t.performer)=KIYORA_FOLD(?2) THEN 0 WHEN instr(KIYORA_FOLD(t.performer),KIYORA_FOLD(?2))=1 THEN 1 ELSE 2 END,t.performer LIMIT ?3 OFFSET ?4"
         );
         let mut stmt = self.connection.prepare(&sql)?;
         Ok(stmt

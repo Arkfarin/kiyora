@@ -14,7 +14,61 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'imports.freezed.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `try_from`
+
+Future<List<DraftRow>> draftRows({
+  required String sessionId,
+  required String vaultId,
+}) => RustLib.instance.api.crateApiImportsDraftRows(
+  sessionId: sessionId,
+  vaultId: vaultId,
+);
+
+/// Fetch only unique referenced covers (at most 32 and 32 MiB per call).
+/// Recovering 1,000 drafts sharing one cover transfers that image once.
+Future<List<DraftCover>> draftCovers({
+  required String sessionId,
+  required String vaultId,
+  required List<String> digests,
+}) => RustLib.instance.api.crateApiImportsDraftCovers(
+  sessionId: sessionId,
+  vaultId: vaultId,
+  digests: digests,
+);
+
+Future<void> applyDraftDelta({
+  required String sessionId,
+  required String vaultId,
+  required List<DraftRow> upserts,
+  required List<String> deletes,
+  required List<DraftCover> covers,
+}) => RustLib.instance.api.crateApiImportsApplyDraftDelta(
+  sessionId: sessionId,
+  vaultId: vaultId,
+  upserts: upserts,
+  deletes: deletes,
+  covers: covers,
+);
+
+/// Once the entire legacy JSON file is committed transactionally to SQLite,
+/// Flutter may retire it. Replaying this call is safe after a process crash.
+Future<void> migrateDraftRows({
+  required String sessionId,
+  required String vaultId,
+  required List<DraftRow> rows,
+}) => RustLib.instance.api.crateApiImportsMigrateDraftRows(
+  sessionId: sessionId,
+  vaultId: vaultId,
+  rows: rows,
+);
+
+Future<DraftStats> draftStats({
+  required String sessionId,
+  required String vaultId,
+}) => RustLib.instance.api.crateApiImportsDraftStats(
+  sessionId: sessionId,
+  vaultId: vaultId,
+);
 
 Future<Preview> preview({
   required String sessionId,
@@ -115,6 +169,69 @@ Future<ImportResult> resume({
   operationId: operationId,
   operation: operation,
 );
+
+class DraftCover {
+  final String digest;
+  final Uint8List bytes;
+
+  const DraftCover({required this.digest, required this.bytes});
+
+  @override
+  int get hashCode => digest.hashCode ^ bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DraftCover &&
+          runtimeType == other.runtimeType &&
+          digest == other.digest &&
+          bytes == other.bytes;
+}
+
+/// Recovery draft payload excluding no user-authored fields. Covers are
+/// extracted by the SQLite store and deduplicated by SHA256.
+class DraftRow {
+  final String id;
+  final String json;
+
+  const DraftRow({required this.id, required this.json});
+
+  @override
+  int get hashCode => id.hashCode ^ json.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DraftRow &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          json == other.json;
+}
+
+class DraftStats {
+  final BigInt count;
+  final BigInt artworkCount;
+  final BigInt artworkBytes;
+
+  const DraftStats({
+    required this.count,
+    required this.artworkCount,
+    required this.artworkBytes,
+  });
+
+  @override
+  int get hashCode =>
+      count.hashCode ^ artworkCount.hashCode ^ artworkBytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DraftStats &&
+          runtimeType == other.runtimeType &&
+          count == other.count &&
+          artworkCount == other.artworkCount &&
+          artworkBytes == other.artworkBytes;
+}
 
 @freezed
 sealed class ImportResult with _$ImportResult {

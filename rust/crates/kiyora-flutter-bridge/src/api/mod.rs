@@ -684,6 +684,15 @@ pub fn new_operation_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// Allocate identifiers in one bridge call for up to 1,000 staged files.
+/// The caller persists each triple before any native import submission.
+pub fn new_operation_ids(count: u32) -> Result<Vec<String>, BridgeError> {
+    if count == 0 || count > 3_000 {
+        return Err(invalid());
+    }
+    Ok((0..count).map(|_| Uuid::new_v4().to_string()).collect())
+}
+
 #[derive(Debug, Clone)]
 pub struct ProjectionMarker {
     pub session: Session,

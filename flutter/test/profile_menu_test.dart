@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
@@ -5,6 +7,7 @@ import 'package:kiyora/core/bridge/generated/api/auth.dart' as auth;
 import 'package:kiyora/core/bridge/generated/api/vault.dart' as vault;
 import 'package:kiyora/core/bridge/generated/frb_generated.dart';
 import 'package:kiyora/core/state/backend_controller.dart';
+import 'package:kiyora/core/state/ui_preferences.dart';
 import 'package:kiyora/features/onboarding/onboarding.dart';
 import 'package:kiyora/features/settings/profile_menu.dart';
 
@@ -265,6 +268,62 @@ void main() {
       expect(backend.profiles, hasLength(2));
       expect(native.deletedProfiles, isEmpty);
       expect(backend.busy, isFalse);
+    },
+  );
+
+  test(
+    'backend deletion also removes only its Flutter-owned profile data',
+    () async {
+      const removedId = '123e4567-e89b-42d3-a456-426614174000';
+      const retainedId = '123e4567-e89b-42d3-a456-426614174001';
+      final root = await Directory.systemTemp.createTemp(
+        'kiyora-backend-delete-',
+      );
+      addTearDown(() => root.delete(recursive: true));
+      final preferences = UiPreferencesStore(
+        File('${root.path}/ui-preferences.json'),
+      );
+      await preferences.setDesktopLayout(
+        removedId,
+        const DesktopLayout(page: 'library'),
+      );
+      await preferences.setDesktopLayout(
+        retainedId,
+        const DesktopLayout(page: 'search'),
+      );
+      await preferences.setSearchHistory(removedId, ['private']);
+      await preferences.setSearchHistory(retainedId, ['keep']);
+      await preferences.setLastAudibleVolume(removedId, 0.3);
+      await preferences.setLastAudibleVolume(retainedId, 0.7);
+      await Directory('${root.path}/enrichment').create();
+      final removedCache = File(
+        '${root.path}/enrichment/track-$removedId.json',
+      );
+      final retainedCache = File(
+        '${root.path}/enrichment/track-$retainedId.json',
+      );
+      await removedCache.writeAsString('private');
+      await retainedCache.writeAsString('keep');
+
+      native.savedProfiles.add(
+        const api.Profile(id: removedId, label: 'Remove'),
+      );
+      native.savedProfiles.add(
+        const api.Profile(id: retainedId, label: 'Keep'),
+      );
+      backend.configureProfileLocalData(preferences);
+      await backend.deleteProfile(removedId);
+
+      expect(backend.error, isNull);
+      expect(native.deletedProfiles, [removedId]);
+      expect(preferences.value.desktopLayouts, isNot(contains(removedId)));
+      expect(preferences.value.desktopLayouts, contains(retainedId));
+      expect(preferences.value.searchHistory, isNot(contains(removedId)));
+      expect(preferences.value.searchHistory[retainedId], ['keep']);
+      expect(preferences.value.lastAudibleVolume, isNot(contains(removedId)));
+      expect(preferences.value.lastAudibleVolume[retainedId], 0.7);
+      expect(await removedCache.exists(), isFalse);
+      expect(await retainedCache.readAsString(), 'keep');
     },
   );
 

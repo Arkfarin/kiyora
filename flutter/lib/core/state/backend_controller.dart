@@ -8,11 +8,41 @@ import '../bridge/generated/api/content.dart' as content;
 import '../bridge/generated/api/edits.dart' as edits;
 import '../bridge/generated/api.dart' as api;
 import '../bridge/generated/api/vault.dart' as vault;
+import 'profile_local_deletion.dart';
+import 'ui_preferences.dart';
+import '../../features/imports/import_draft_store.dart';
 
 /// Process-owned projection of Rust state. Widgets only attach listeners.
 class BackendController extends ChangeNotifier {
   BackendController() {
     libraryRevision.addListener(_refreshCurrentTrack);
+  }
+
+  ProfileLocalDeletion? _profileLocalDeletion;
+  final Set<Future<void> Function()> _profileTransitionFlushers = {};
+
+  /// Persist unsubmitted user intent before Rust closes the old session.
+  /// An unsuccessful flush must abort switching/deletion/shutdown rather than
+  /// silently discarding an editable draft or retrying under a new profile.
+  void registerProfileTransitionFlush(Future<void> Function() flush) =>
+      _profileTransitionFlushers.add(flush);
+
+  void unregisterProfileTransitionFlush(Future<void> Function() flush) =>
+      _profileTransitionFlushers.remove(flush);
+
+  Future<void> _flushBeforeProfileTransition() async {
+    for (final flush in _profileTransitionFlushers.toList(growable: false)) {
+      await flush();
+    }
+  }
+
+  /// Called after loading UI preferences, before native startup. Ensures a
+  /// deletion interrupted after Rust's commit also clears Flutter-owned data.
+  void configureProfileLocalData(UiPreferencesStore preferences) {
+    _profileLocalDeletion = ProfileLocalDeletion(
+      preferences,
+      importDraftRoot: ImportDraftStore.recoveryRoot(),
+    );
   }
 
   api.Session? session;
@@ -110,6 +140,15 @@ class BackendController extends ChangeNotifier {
       profiles = await api.profiles();
       if (_closing) return;
       try {
+        await _profileLocalDeletion?.reconcile(
+          profiles.map((profile) => profile.id),
+        );
+      } catch (failure) {
+        // Local cache cleanup is retryable; the durable marker remains.
+        // Do not prevent another valid profile from opening.
+        error = failure;
+      }
+      try {
         await _attach();
       } catch (failure) {
         // Permanent native errors need a visible user action; repeating a
@@ -134,6 +173,7 @@ class BackendController extends ChangeNotifier {
 
   Future<void> _chooseProfile(String id) async {
     await action(() async {
+      await _flushBeforeProfileTransition();
       await _detach();
       try {
         final next = await api.switchProfile(profileId: id);
@@ -149,6 +189,7 @@ class BackendController extends ChangeNotifier {
 
   Future<void> createProfile(String label) async {
     await action(() async {
+      await _flushBeforeProfileTransition();
       final profile = await api.createProfile(label: label.trim());
       profiles = await api.profiles();
       await _detach();
@@ -168,8 +209,10 @@ class BackendController extends ChangeNotifier {
   });
 
   Future<void> deleteProfile(String id) => action(() async {
+    await _flushBeforeProfileTransition();
     await _detach();
     try {
+      await _profileLocalDeletion?.begin(id);
       final next = await api.deleteProfile(profileId: id);
       if (next?.sessionId != session?.sessionId) {
         _clearSession();
@@ -185,8 +228,14 @@ class BackendController extends ChangeNotifier {
       }
       rethrow;
     } finally {
-      profiles = await api.profiles();
-      await _attach();
+      try {
+        profiles = await api.profiles();
+        await _profileLocalDeletion?.reconcile(
+          profiles.map((profile) => profile.id),
+        );
+      } finally {
+        await _attach();
+      }
     }
   });
 
@@ -863,6 +912,7 @@ class BackendController extends ChangeNotifier {
   Future<void> _close() async {
     _closing = true;
     try {
+      await _flushBeforeProfileTransition();
       await _detach();
       // If exit races startup, let initialization settle before shutting down
       // the runtime it created. An initialization error is already displayed.

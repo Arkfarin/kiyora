@@ -18,6 +18,13 @@ String? _coverJson(Uint8List? bytes) {
   return _encodedCovers[bytes] ??= base64Encode(bytes);
 }
 
+Uint8List? _coverFromJson(Object? value) {
+  if (value == null) return null;
+  if (value is Uint8List) return value;
+  if (value is String) return base64Decode(value);
+  throw const FormatException('Неверный формат обложки в черновике');
+}
+
 /// Only editor state lives here. Staged audio and import receipts belong to Rust.
 class ImportDraft extends ChangeNotifier {
   ImportDraft({
@@ -43,6 +50,10 @@ class ImportDraft extends ChangeNotifier {
   final String filename;
   imports.Preview? preview;
   String? preparationError;
+
+  /// Per-track submission failures survive subsequent batch attempts and
+  /// navigation; a later success explicitly clears the previous failure.
+  String? submissionError;
   Map<String, String> fields = {};
   Uint8List? artwork;
   bool clearArtwork = false;
@@ -70,7 +81,13 @@ class ImportDraft extends ChangeNotifier {
 
   /// Editor widgets observe only their own draft. Typing in one track should
   /// never invalidate the virtualized list of every other imported track.
-  void notifyChanged() => notifyListeners();
+  int _revision = 0;
+  int get revision => _revision;
+  void markDirty() => _revision++;
+  void notifyChanged() {
+    markDirty();
+    notifyListeners();
+  }
 
   void attach(imports.Preview value) {
     preview = value;
@@ -98,7 +115,7 @@ class ImportDraft extends ChangeNotifier {
     notifyChanged();
   }
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson({bool forNative = false}) => {
     'id': id,
     'trackId': trackId,
     'sourceId': sourceId,
@@ -106,7 +123,8 @@ class ImportDraft extends ChangeNotifier {
     'filename': filename,
     'fields': Map<String, String>.of(fields),
     'preparationError': preparationError,
-    'artwork': _coverJson(artwork),
+    'submissionError': submissionError,
+    'artwork': forNative ? artwork : _coverJson(artwork),
     'clearArtwork': clearArtwork,
     'lyricsText': lyricsText,
     'lyricsFormat': lyricsFormat,
@@ -115,7 +133,7 @@ class ImportDraft extends ChangeNotifier {
     'writeTags': writeTags,
     'allowDuplicate': allowDuplicate,
     'recoveredWithoutRequest': recoveredWithoutRequest,
-    'request': request?.toJson(),
+    'request': request?.toJson(forNative: forNative),
     'duplicateDecision': duplicateDecision?.name,
     'duplicateOperationId': duplicateOperationId,
     'duplicateTrackId': duplicateTrackId,
@@ -132,9 +150,8 @@ class ImportDraft extends ChangeNotifier {
     );
     draft.fields = Map<String, String>.from(json['fields'] as Map);
     draft.preparationError = json['preparationError'] as String?;
-    draft.artwork = json['artwork'] == null
-        ? null
-        : base64Decode(json['artwork'] as String);
+    draft.submissionError = json['submissionError'] as String?;
+    draft.artwork = _coverFromJson(json['artwork']);
     draft.clearArtwork = json['clearArtwork'] as bool;
     draft.lyricsText = json['lyricsText'] as String;
     draft.lyricsFormat = json['lyricsFormat'] as String;
@@ -174,7 +191,7 @@ class PreparedRequest {
   final edits.MetadataEdit edit;
   final bool writeTags;
 
-  Map<String, Object?> toJson() => {
+  Map<String, Object?> toJson({bool forNative = false}) => {
     'writeTags': writeTags,
     'title': edit.title,
     'artist': edit.artist,
@@ -190,7 +207,7 @@ class PreparedRequest {
     'copyright': edit.copyright,
     'publisher': edit.publisher,
     'language': edit.language,
-    'artwork': _coverJson(edit.artwork),
+    'artwork': forNative ? edit.artwork : _coverJson(edit.artwork),
     'clearArtwork': edit.clearArtwork,
     'clearLyrics': edit.clearLyrics,
     'lyrics': edit.lyrics == null
@@ -226,9 +243,7 @@ class PreparedRequest {
         copyright: json['copyright'] as String?,
         publisher: json['publisher'] as String?,
         language: json['language'] as String?,
-        artwork: json['artwork'] == null
-            ? null
-            : base64Decode(json['artwork'] as String).asUnmodifiableView(),
+        artwork: _coverFromJson(json['artwork'])?.asUnmodifiableView(),
         clearArtwork: json['clearArtwork'] as bool,
         clearLyrics: json['clearLyrics'] as bool,
         lyrics: lyrics == null

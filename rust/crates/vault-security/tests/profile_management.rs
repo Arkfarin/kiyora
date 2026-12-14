@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 struct Secrets {
     values: RefCell<BTreeMap<String, Vec<u8>>>,
     fail_delete: Cell<bool>,
+    deny_key: RefCell<Option<String>>,
 }
 impl SecretStore for Secrets {
     fn get(&self, key: &str) -> Result<Option<Zeroizing<Vec<u8>>>, SecurityError> {
@@ -20,7 +21,7 @@ impl SecretStore for Secrets {
         Ok(())
     }
     fn delete(&self, key: &str) -> Result<(), SecurityError> {
-        if self.fail_delete.replace(false) {
+        if self.fail_delete.replace(false) || self.deny_key.borrow().as_deref() == Some(key) {
             return Err(SecurityError::SecureStorageUnavailable);
         }
         self.values.borrow_mut().remove(key);
@@ -148,6 +149,54 @@ fn interrupted_deletion_is_resumable_and_never_restores_a_deleted_profile() {
         secrets
             .get(&format!("{}:tdlib-key", target.profile_id))
             .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_failed_tombstone_does_not_block_unrelated_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let store = ProfileStore::at(root.path()).unwrap();
+    let blocked = store.create("Blocked".into()).unwrap();
+    let other = store.create("Other".into()).unwrap();
+    let secrets = Secrets::default();
+    for id in [blocked.profile_id, other.profile_id] {
+        secrets.set(&format!("{id}:tdlib-key"), b"secret").unwrap();
+        secrets.fail_delete.set(true);
+        assert!(store.delete(id, &secrets).is_err());
+    }
+    *secrets.deny_key.borrow_mut() = Some(format!("{}:tdlib-key", blocked.profile_id));
+    assert!(matches!(
+        store.resume_deletions(&secrets),
+        Err(SecurityError::SecureStorageUnavailable)
+    ));
+    assert!(
+        root.path()
+            .join("profiles")
+            .join(format!("deleted-{}", blocked.profile_id))
+            .exists()
+    );
+    assert!(
+        !root
+            .path()
+            .join("profiles")
+            .join(format!("deleted-{}", other.profile_id))
+            .exists()
+    );
+    assert!(
+        secrets
+            .get(&format!("{}:tdlib-key", other.profile_id))
+            .unwrap()
+            .is_none()
+    );
+    *secrets.deny_key.borrow_mut() = None;
+    store.resume_deletions(&secrets).unwrap();
+    assert!(
+        root.path()
+            .join("profiles")
+            .read_dir()
+            .unwrap()
+            .next()
             .is_none()
     );
 }

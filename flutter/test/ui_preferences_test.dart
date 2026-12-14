@@ -47,6 +47,36 @@ void main() {
     },
   );
 
+  test(
+    'pinned playlists survive restart and remain isolated by profile',
+    () async {
+      final store = UiPreferencesStore(file);
+      await store.setPinnedPlaylistIds('first', [
+        'one',
+        'two',
+        'one',
+        ...List.generate(40, (i) => 'playlist-$i'),
+      ]);
+      await store.setPinnedPlaylistIds('second', ['different']);
+      await store.setTheme('dark');
+      final reopened = UiPreferencesStore(file);
+      await reopened.load();
+      expect(reopened.value.pinnedPlaylistIds['first']!.length, 20);
+      expect(reopened.value.pinnedPlaylistIds['first']!.take(2), [
+        'one',
+        'two',
+      ]);
+      expect(reopened.value.pinnedPlaylistIds['second'], ['different']);
+      await reopened.removeProfileData('first');
+      final cleaned = UiPreferencesStore(file);
+      await cleaned.load();
+      expect(cleaned.value.pinnedPlaylistIds, {
+        'second': ['different'],
+      });
+      expect(cleaned.value.theme, 'dark');
+    },
+  );
+
   test('rapid theme and window changes survive a new store instance', () async {
     final store = UiPreferencesStore(file);
     final writes = [

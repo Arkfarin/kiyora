@@ -122,10 +122,45 @@ class SmartPlaylistDefinitionsStore {
   );
   static bool isUuid(String value) => _uuid.hasMatch(value);
   static final _pending = <String, Future<void>>{};
+  static final _blocked = <String>{};
   static final _random = Random.secure();
 
   File get file => File('$directory/smart-playlists/$profileId.json');
   String get storageKey => file.path;
+
+  static String _profileFile(String root, String profileId) =>
+      File('$root/smart-playlists/${profileId.toLowerCase()}.json').absolute.uri
+          .normalizePath()
+          .toFilePath();
+
+  static void blockProfile(String root, String profileId) =>
+      _blocked.add(_profileFile(root, profileId));
+
+  static void unblockProfile(String root, String profileId) =>
+      _blocked.remove(_profileFile(root, profileId));
+
+  /// Block late writes and remove the deleted profile's smart playlists and
+  /// interrupted temporary files. All other profile definitions are retained.
+  static Future<void> deleteProfile(String root, String profileId) async {
+    if (!isUuid(profileId)) throw ArgumentError.value(profileId, 'profileId');
+    final target = _profileFile(root, profileId);
+    _blocked.add(target);
+    await _pending[target];
+    final directory = Directory('$root/smart-playlists');
+    if (!await directory.exists()) return;
+    await for (final entity in directory.list(followLinks: false)) {
+      final path = entity.absolute.uri.normalizePath().toFilePath();
+      if (path != target &&
+          !(path.startsWith('$target.') && path.endsWith('.tmp'))) {
+        continue;
+      }
+      if (await FileSystemEntity.type(path, followLinks: false) !=
+          FileSystemEntityType.file) {
+        throw FileSystemException('Invalid smart-playlist file', path);
+      }
+      await File(path).delete();
+    }
+  }
 
   static String _id() {
     final bytes = List.generate(16, (_) => _random.nextInt(256));
@@ -180,7 +215,11 @@ class SmartPlaylistDefinitionsStore {
   }
 
   Future<List<SmartPlaylistDefinition>> read() async {
+    if (_blocked.contains(storageKey))
+      throw StateError('Profile deletion in progress');
     await _pending[storageKey];
+    if (_blocked.contains(storageKey))
+      throw StateError('Profile deletion in progress');
     return List.unmodifiable(await _read());
   }
 
@@ -229,8 +268,13 @@ class SmartPlaylistDefinitionsStore {
     void Function(List<SmartPlaylistDefinition>) change,
   ) {
     final key = storageKey;
+    if (_blocked.contains(key)) {
+      return Future.error(StateError('Profile deletion in progress'));
+    }
     final previous = _pending[key] ?? Future<void>.value();
     final result = previous.then((_) async {
+      if (_blocked.contains(key))
+        throw StateError('Profile deletion in progress');
       final items = await _read();
       change(items);
       final bytes = utf8.encode(
@@ -245,7 +289,11 @@ class SmartPlaylistDefinitionsStore {
       await target.parent.create(recursive: true);
       final temp = File('${target.path}.${_id()}.tmp');
       try {
+        if (_blocked.contains(key))
+          throw StateError('Profile deletion in progress');
         await temp.writeAsBytes(bytes, flush: true);
+        if (_blocked.contains(key))
+          throw StateError('Profile deletion in progress');
         await temp.rename(target.path);
       } finally {
         if (await temp.exists()) await temp.delete();

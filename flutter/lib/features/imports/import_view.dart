@@ -40,6 +40,9 @@ class _ImportViewState extends State<ImportView> {
   bool _stopSubmitting = false;
   int _submitted = 0;
   int _submissionTotal = 0;
+  final List<ImportDraft> _attemptedBatch = [];
+  int _preparationErrors = 0;
+  bool _hasSubmissionResult = false;
   int _prepared = 0;
   int _preparationTotal = 0;
   _ImportStage _stage = _ImportStage.choose;
@@ -211,12 +214,22 @@ class _ImportViewState extends State<ImportView> {
       _preparing = true;
       _stopPreparing = false;
       _prepared = 0;
+      _preparationErrors = 0;
       _preparationTotal = pending.length;
     });
     try {
       for (final file in pending) {
         if (!mounted || _stopPreparing) break;
-        await _selection.prepare(file);
+        try {
+          await _selection.prepare(file);
+          // BackendController.operate reports native errors on its notifier
+          // and completes normally, so a failed preview need not throw here.
+          if (b.error != null) _preparationErrors++;
+        } catch (_) {
+          // prepare() retains the individual draft and its error. Continue
+          // preparing other files unless recovery persistence has failed.
+          _preparationErrors++;
+        }
         _prepared++;
         if (_prepared % 16 == 0 || _prepared == pending.length) {
           if (mounted) setState(() {});
@@ -240,25 +253,36 @@ class _ImportViewState extends State<ImportView> {
     );
   }
 
-  Future<void> _submitAll(List<ImportDraft> drafts) async {
+  Future<void> _submitAll(
+    List<ImportDraft> drafts, {
+    bool onlyFailed = false,
+  }) async {
     if (_submittingAll || !canWriteSharedLibrary(b)) return;
-    final pending = drafts
-        .where(
-          (draft) => !draft.locked && draft.preview != null && !draft.applied,
-        )
-        .toList();
+    final selected = drafts.where(
+      (draft) => _selectedDraftIds.contains(draft.id),
+    );
+    final scope = selected.isEmpty ? drafts : selected;
+    final pending = scope.where((draft) {
+      if (draft.applied) return false;
+      return onlyFailed
+          ? draft.locked && draft.submissionError != null
+          : !draft.locked && draft.preview != null;
+    }).toList();
     if (pending.isEmpty) return;
     setState(() {
       _submittingAll = true;
       _stopSubmitting = false;
       _submitted = 0;
       _submissionTotal = pending.length;
+      _attemptedBatch.clear();
+      _hasSubmissionResult = true;
     });
     try {
       for (final draft in pending) {
         if (!mounted || _stopSubmitting) break;
         await _selection.submit(draft);
         _submitted++;
+        _attemptedBatch.add(draft);
         if (_submitted % 16 == 0 || _submitted == pending.length) {
           if (mounted) setState(() {});
         }
@@ -281,6 +305,36 @@ class _ImportViewState extends State<ImportView> {
       final hasSelectedEditableDraft = drafts.any(
         (draft) => !draft.locked && _selectedDraftIds.contains(draft.id),
       );
+      final selectedDrafts = drafts
+          .where((draft) => _selectedDraftIds.contains(draft.id))
+          .toList();
+      final scopedDrafts = selectedDrafts.isEmpty ? drafts : selectedDrafts;
+      final readyToImport = scopedDrafts
+          .where(
+            (draft) => !draft.locked && draft.preview != null && !draft.applied,
+          )
+          .length;
+      final failedToRetry = scopedDrafts
+          .where(
+            (draft) =>
+                draft.locked && !draft.applied && draft.submissionError != null,
+          )
+          .length;
+      // Delayed native receipts update the counts without restarting the batch.
+      final batchConfirmed = _attemptedBatch.where((d) => d.applied).length;
+      final batchDuplicates = _attemptedBatch
+          .where((d) => !d.applied && d.review != null)
+          .length;
+      final batchErrors = _attemptedBatch
+          .where(
+            (d) => !d.applied && d.review == null && d.submissionError != null,
+          )
+          .length;
+      final batchAwaiting =
+          _attemptedBatch.length -
+          batchConfirmed -
+          batchDuplicates -
+          batchErrors;
       final draftTitles = {
         for (final draft in drafts)
           draft.id: draft.fields['title'] ?? draft.filename,
@@ -392,10 +446,14 @@ class _ImportViewState extends State<ImportView> {
                       onPressed: () => _stopPreparing = true,
                     ),
                   ],
+                  if (!_preparing && _preparationErrors > 0)
+                    Text(
+                      'Не удалось подготовить файлов: $_preparationErrors. Ошибки указаны у соответствующих композиций.',
+                    ),
                   if (_submittingAll) ...[
                     const SizedBox(height: KiyoraMetrics.space12),
                     Text(
-                      'Подтверждение импорта: $_submitted из $_submissionTotal',
+                      'Обработано попыток: $_submitted из $_submissionTotal',
                     ),
                     LinearProgressIndicator(
                       value: _submissionTotal == 0
@@ -408,6 +466,16 @@ class _ImportViewState extends State<ImportView> {
                       variant: ObsidianButtonVariant.subtle,
                       onPressed: () => _stopSubmitting = true,
                     ),
+                  ],
+                  if (_hasSubmissionResult && !_submittingAll) ...[
+                    const SizedBox(height: KiyoraMetrics.space12),
+                    Text(
+                      'Результат пакетной операции: подтверждено $batchConfirmed; дубликатов $batchDuplicates; ожидают подтверждения $batchAwaiting; ошибок $batchErrors; не отправлено ${_submissionTotal - _submitted}.',
+                    ),
+                    if (batchAwaiting > 0)
+                      const Text(
+                        'Ожидающие операции проверяются по их идентификаторам при восстановлении черновиков.',
+                      ),
                   ],
                   if (files.isNotEmpty) ...[
                     const SizedBox(height: KiyoraMetrics.space20),
@@ -513,6 +581,10 @@ class _ImportViewState extends State<ImportView> {
                       'Черновики сохраняются на этом устройстве',
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
+                    if (selectedDrafts.isNotEmpty)
+                      Text(
+                        'Выделено: ${selectedDrafts.length}. Импорт затронет только выбранные композиции.',
+                      ),
                     const SizedBox(height: KiyoraMetrics.space12),
                     Row(
                       children: [
@@ -542,19 +614,48 @@ class _ImportViewState extends State<ImportView> {
                         ),
                       ],
                     ),
+                    if (selectedDrafts.isNotEmpty) ...[
+                      const SizedBox(height: KiyoraMetrics.space8),
+                      ObsidianButton(
+                        label: 'Снять выделение',
+                        icon: Icons.deselect_outlined,
+                        variant: ObsidianButtonVariant.subtle,
+                        onPressed: _submittingAll
+                            ? null
+                            : () => setState(_selectedDraftIds.clear),
+                      ),
+                    ],
                     const SizedBox(height: KiyoraMetrics.space12),
                     ObsidianButton(
-                      label: 'Импортировать подготовленные',
+                      label: selectedDrafts.isEmpty
+                          ? 'Импортировать все подготовленные ($readyToImport)'
+                          : 'Импортировать выбранные ($readyToImport)',
                       icon: Icons.cloud_upload_outlined,
                       variant: ObsidianButtonVariant.primary,
                       onPressed:
                           b.busy ||
                               _preparing ||
                               _submittingAll ||
+                              readyToImport == 0 ||
                               !canWriteSharedLibrary(b)
                           ? null
                           : () => _submitAll(drafts),
                     ),
+                    if (failedToRetry > 0) ...[
+                      const SizedBox(height: KiyoraMetrics.space8),
+                      ObsidianButton(
+                        label: 'Повторить ошибки ($failedToRetry)',
+                        icon: Icons.refresh_outlined,
+                        variant: ObsidianButtonVariant.secondary,
+                        onPressed:
+                            b.busy ||
+                                _preparing ||
+                                _submittingAll ||
+                                !canWriteSharedLibrary(b)
+                            ? null
+                            : () => _submitAll(drafts, onlyFailed: true),
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -569,7 +670,7 @@ class _ImportViewState extends State<ImportView> {
                   selection: _selection,
                   draft: draft,
                   selected: _selectedDraftIds.contains(draft.id),
-                  onSelected: draft.locked
+                  onSelected: draft.locked || _submittingAll
                       ? null
                       : (selected) => setState(() {
                           if (selected) {

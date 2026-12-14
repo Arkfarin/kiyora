@@ -69,8 +69,13 @@ class _LyricsViewState extends State<LyricsView> {
   LyricsCacheStore? get _cacheStore {
     final root = widget.cacheDirectory;
     final profile = widget.backend.session?.profileId;
-    if (root == null || profile == null) return null;
-    return LyricsCacheStore(directory: root, profileId: profile);
+    final session = widget.backend.session?.sessionId;
+    if (root == null || profile == null || session == null) return null;
+    return LyricsCacheStore(
+      directory: root,
+      profileId: profile,
+      sessionId: session,
+    );
   }
 
   @override

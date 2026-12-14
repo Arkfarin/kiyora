@@ -103,6 +103,7 @@ class UiPreferences {
     this.minimized = false,
     this.desktopLayouts = const {},
     this.searchHistory = const {},
+    this.pinnedPlaylistIds = const {},
     this.lastAudibleVolume = const {},
     this.shortcutOverrides = const {},
     this.motionIntensity = 'standard',
@@ -117,6 +118,9 @@ class UiPreferences {
   final bool maximized, fullscreen, minimized;
   final Map<String, DesktopLayout> desktopLayouts;
   final Map<String, List<String>> searchHistory;
+
+  /// Per-profile presentation order only; playlist membership lives in Rust.
+  final Map<String, List<String>> pinnedPlaylistIds;
 
   /// Linux UI bindings only. Parsed by the central shortcut registry.
   final Map<String, String> shortcutOverrides;
@@ -145,6 +149,7 @@ class UiPreferences {
     final width = json['width'];
     final height = json['height'];
     final histories = <String, List<String>>{};
+    final pinnedPlaylists = <String, List<String>>{};
     final audible = <String, double>{};
     final shortcuts = <String, String>{};
     final rawShortcuts = json['shortcutOverrides'];
@@ -164,6 +169,28 @@ class UiPreferences {
           continue;
         final normalized = normalizeHistory(entry.value as List);
         if (normalized.isNotEmpty) histories[entry.key] = normalized;
+      }
+    }
+    final rawPinned = json['pinnedPlaylistIds'];
+    if (rawPinned is Map<String, dynamic>) {
+      for (final entry in rawPinned.entries.take(8)) {
+        if (entry.key.isEmpty ||
+            entry.key.length > 128 ||
+            entry.value is! List) {
+          continue;
+        }
+        final ids = <String>[];
+        final seen = <String>{};
+        for (final value in entry.value as List) {
+          if (value is String &&
+              value.isNotEmpty &&
+              value.length <= 128 &&
+              seen.add(value)) {
+            ids.add(value);
+          }
+          if (ids.length >= 20) break;
+        }
+        if (ids.isNotEmpty) pinnedPlaylists[entry.key] = List.unmodifiable(ids);
       }
     }
     final rawAudible = json['lastAudibleVolume'];
@@ -206,6 +233,7 @@ class UiPreferences {
       minimized: json['minimized'] == true,
       desktopLayouts: Map.unmodifiable(layouts),
       searchHistory: Map.unmodifiable(histories),
+      pinnedPlaylistIds: Map.unmodifiable(pinnedPlaylists),
       lastAudibleVolume: Map.unmodifiable(audible),
       shortcutOverrides: Map.unmodifiable(shortcuts),
     );
@@ -226,6 +254,7 @@ class UiPreferences {
           entry.key: entry.value.toJson(),
       },
     if (searchHistory.isNotEmpty) 'searchHistory': searchHistory,
+    if (pinnedPlaylistIds.isNotEmpty) 'pinnedPlaylistIds': pinnedPlaylistIds,
     if (lastAudibleVolume.isNotEmpty) 'lastAudibleVolume': lastAudibleVolume,
     if (shortcutOverrides.isNotEmpty) 'shortcutOverrides': shortcutOverrides,
   };
@@ -238,8 +267,43 @@ class UiPreferencesStore {
   final File file;
   UiPreferences value = const UiPreferences();
   Future<void> _pending = Future.value();
+  final Set<String> _blockedProfiles = <String>{};
 
   Future<void> flush() => _pending;
+
+  /// Fences writes queued by a route that is being torn down while its
+  /// profile is deleted. The deletion journal survives application restarts.
+  void blockProfile(String profileId) => _blockedProfiles.add(profileId);
+
+  void unblockProfile(String profileId) => _blockedProfiles.remove(profileId);
+
+  /// Removes only values belonging to the specified profile. Other profiles
+  /// and device-wide UI settings remain intact.
+  Future<void> removeProfileData(String profileId) async {
+    blockProfile(profileId);
+    await flush();
+    await _save(
+      UiPreferences.fromJson({
+        ...value.toJson(),
+        'desktopLayouts': {
+          for (final entry in value.desktopLayouts.entries)
+            if (entry.key != profileId) entry.key: entry.value.toJson(),
+        },
+        'searchHistory': {
+          for (final entry in value.searchHistory.entries)
+            if (entry.key != profileId) entry.key: entry.value,
+        },
+        'pinnedPlaylistIds': {
+          for (final entry in value.pinnedPlaylistIds.entries)
+            if (entry.key != profileId) entry.key: entry.value,
+        },
+        'lastAudibleVolume': {
+          for (final entry in value.lastAudibleVolume.entries)
+            if (entry.key != profileId) entry.key: entry.value,
+        },
+      }),
+    );
+  }
 
   factory UiPreferencesStore.linux() {
     final env = Platform.environment;
@@ -298,7 +362,11 @@ class UiPreferencesStore {
   );
 
   Future<void> setDesktopLayout(String profileId, DesktopLayout layout) {
-    if (profileId.isEmpty || profileId.length > 128) return Future.value();
+    if (profileId.isEmpty ||
+        profileId.length > 128 ||
+        _blockedProfiles.contains(profileId)) {
+      return Future.value();
+    }
     return _save(
       UiPreferences.fromJson({
         ...value.toJson(),
@@ -312,7 +380,11 @@ class UiPreferencesStore {
   }
 
   Future<void> setSearchHistory(String profileId, Iterable<String> queries) {
-    if (profileId.isEmpty || profileId.length > 128) return Future.value();
+    if (profileId.isEmpty ||
+        profileId.length > 128 ||
+        _blockedProfiles.contains(profileId)) {
+      return Future.value();
+    }
     final normalized = UiPreferences.normalizeHistory(queries);
     final histories = <String, List<String>>{
       if (normalized.isNotEmpty) profileId: normalized,
@@ -324,6 +396,32 @@ class UiPreferencesStore {
     );
   }
 
+  Future<void> setPinnedPlaylistIds(String profileId, Iterable<String> ids) {
+    if (profileId.isEmpty ||
+        profileId.length > 128 ||
+        _blockedProfiles.contains(profileId)) {
+      return Future.value();
+    }
+    final normalized = <String>[];
+    final unique = <String>{};
+    for (final id in ids) {
+      if (id.isNotEmpty && id.length <= 128 && unique.add(id)) {
+        normalized.add(id);
+      }
+      if (normalized.length >= 20) break;
+    }
+    return _save(
+      UiPreferences.fromJson({
+        ...value.toJson(),
+        'pinnedPlaylistIds': {
+          if (normalized.isNotEmpty) profileId: normalized,
+          for (final entry in value.pinnedPlaylistIds.entries)
+            if (entry.key != profileId) entry.key: entry.value,
+        },
+      }),
+    );
+  }
+
   Future<void> setShortcutOverrides(Map<String, String> bindings) => _save(
     UiPreferences.fromJson({...value.toJson(), 'shortcutOverrides': bindings}),
   );
@@ -332,6 +430,7 @@ class UiPreferencesStore {
   Future<void> setLastAudibleVolume(String profileId, double gain) {
     if (profileId.isEmpty ||
         profileId.length > 128 ||
+        _blockedProfiles.contains(profileId) ||
         !gain.isFinite ||
         gain <= 0 ||
         gain > 1) {

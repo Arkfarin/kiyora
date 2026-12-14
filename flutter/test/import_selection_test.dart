@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:kiyora/features/imports/import_draft_store.dart';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora/core/bridge/generated/api.dart' as api;
 import 'package:kiyora/core/bridge/generated/api/jobs.dart' as jobs;
 import 'package:kiyora/core/bridge/generated/api/content.dart' as content;
 import 'package:kiyora/core/bridge/generated/api/imports.dart' as imports;
@@ -29,7 +31,65 @@ class MemoryDraftStore extends ImportDraftStore {
   }
 }
 
+class DeltaDraftStore extends ImportDraftStore {
+  DeltaDraftStore() : super(File('/unused-native-draft-store'));
+  @override
+  bool get native => true;
+
+  final entries = <String, Map<String, dynamic>>{};
+  final batches =
+      <({List<Map<String, Object?>> upserts, List<String> deleted})>[];
+  bool fail = false;
+  Completer<void>? writeGate;
+  Completer<void>? writeStarted;
+
+  @override
+  Future<List<Map<String, dynamic>>> read() async => entries.values.toList();
+
+  @override
+  Future<void> writeDelta(
+    List<Map<String, Object?>> changed, {
+    required List<String> deleted,
+  }) async {
+    if (writeStarted case final started?) {
+      if (!started.isCompleted) started.complete();
+    }
+    await writeGate?.future;
+    if (fail) throw const FileSystemException('Injected SQLITE_FULL');
+    batches.add((upserts: changed, deleted: deleted));
+    for (final id in deleted) {
+      entries.remove(id);
+    }
+    for (final entry in changed) {
+      entries[entry['id']! as String] = Map<String, dynamic>.from(entry);
+    }
+  }
+}
+
 class ImportApi extends TestApi {
+  int profileSwitches = 0;
+
+  @override
+  Future<api.Session> crateApiSwitchProfile({required String profileId}) {
+    profileSwitches++;
+    return super.crateApiSwitchProfile(profileId: profileId);
+  }
+
+  @override
+  Future<content.Artwork> crateApiContentPrepareArtwork({
+    required List<int> bytes,
+  }) async => content.Artwork(
+    mimeType: 'image/png',
+    digest: 'test-cover',
+    bytes: Uint8List.fromList(bytes),
+  );
+
+  @override
+  Future<content.Lyrics> crateApiContentParseLyrics({
+    required String text,
+    required String format,
+  }) async => const content.Lyrics(language: 'ru', lines: []);
+
   @override
   Future<List<imports.Preview>> crateApiImportsPreviewsPage({
     required String sessionId,
@@ -77,6 +137,7 @@ class ImportApi extends TestApi {
     required auth.Operation operation,
   }) async => [];
   int nextId = 0;
+  int batchIdCalls = 0;
   final calls = <(String, String, List<jobs.ImportFile>)>[];
   Completer<void>? firstBatch;
   bool fail = false;
@@ -152,6 +213,12 @@ class ImportApi extends TestApi {
 
   @override
   Future<String> crateApiNewOperationId() async => 'id-${nextId++}';
+  @override
+  Future<List<String>> crateApiNewOperationIds({required int count}) async {
+    batchIdCalls++;
+    return List.generate(count, (_) => 'id-${nextId++}');
+  }
+
   @override
   Future<List<jobs.Job>> crateApiJobsList({required String sessionId}) async =>
       [];
@@ -234,6 +301,7 @@ void main() {
         hasLength(1001),
       );
       expect(selection.files, isEmpty);
+      expect(native.batchIdCalls, 2);
       expect(tester.takeException(), isNull);
     },
   );
@@ -493,6 +561,199 @@ void main() {
         ),
         ['Shared', 'Shared'],
       );
+    },
+  );
+
+  test(
+    'native store persists only changed rows and does no redundant writes',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/one.flac', '/music/two.flac']);
+      for (final file in selection.files.toList()) {
+        await selection.prepare(file);
+      }
+      final drafts = selection.drafts;
+      final initialBatches = durable.batches.length;
+      selection.update(
+        drafts.first,
+        (draft) => draft.fields['album'] = 'Only One',
+      );
+      await selection.saveDrafts();
+      expect(durable.batches.length, initialBatches + 1);
+      expect(durable.batches.last.upserts.map((row) => row['id']), [
+        drafts.first.id,
+      ]);
+      expect(durable.batches.last.deleted, isEmpty);
+      await selection.saveDrafts();
+      expect(durable.batches.length, initialBatches + 1);
+      selection.updateMany(drafts, (draft) => draft.fields['artist'] = 'Both');
+      await selection.saveDrafts();
+      expect(durable.batches.last.upserts.map((row) => row['id']).toSet(), {
+        drafts.first.id,
+        drafts.last.id,
+      });
+    },
+  );
+
+  test(
+    'frozen request and stable operation ID are durable before dispatch',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/frozen.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      final trackId = draft.trackId;
+      final sourceId = draft.sourceId;
+      native.pendingCommit = Completer<imports.ImportResult>();
+      final submitting = selection.submit(draft);
+      await native.commitStarted.future;
+      final persisted = durable.entries[draft.id]!;
+      expect(persisted['id'], draft.id);
+      expect(persisted['trackId'], trackId);
+      expect(persisted['sourceId'], sourceId);
+      expect((persisted['request'] as Map)['title'], 'frozen.flac');
+      expect((persisted['request'] as Map)['writeTags'], false);
+      native.pendingCommit!.complete(
+        imports.ImportResult.command(
+          command: edits.Command(
+            operationId: draft.id,
+            entityId: trackId,
+            state: edits.CommandState.applied,
+          ),
+        ),
+      );
+      await submitting;
+    },
+  );
+
+  test(
+    'failed native freeze blocks backend commit and retains draft identity',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/unsafe.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      final id = draft.id;
+      durable.fail = true;
+      await selection.submit(draft);
+      expect(backend.error, isA<FileSystemException>());
+      expect(native.commitStarted.isCompleted, false);
+      expect(draft.request, isNull);
+      expect(draft.id, id);
+      durable.fail = false;
+      native.pendingCommit = Completer<imports.ImportResult>();
+      final retry = selection.submit(draft);
+      await native.commitStarted.future;
+      expect(durable.entries[id]!['id'], id);
+      expect((durable.entries[id]!['request'] as Map)['title'], 'unsafe.flac');
+      native.pendingCommit!.complete(
+        imports.ImportResult.command(
+          command: edits.Command(
+            operationId: id,
+            entityId: draft.trackId,
+            state: edits.CommandState.applied,
+          ),
+        ),
+      );
+      await retry;
+    },
+  );
+
+  test(
+    'single artwork and lyrics edits bump revision before native delta',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/artwork.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      final before = durable.batches.length;
+
+      await selection.loadArtwork(
+        draft,
+        () async => Uint8List.fromList([1, 2, 3, 4]),
+      );
+      expect(durable.batches.length, before + 1);
+      expect(durable.entries[draft.id]!['artwork'], [1, 2, 3, 4]);
+
+      await selection.loadLyrics(
+        draft,
+        () async => (text: '[00:01.00]Hello', format: 'lrc'),
+      );
+      expect(durable.batches.length, before + 2);
+      expect(durable.entries[draft.id]!['lyricsText'], '[00:01.00]Hello');
+      expect(durable.entries[draft.id]!['replaceLyrics'], true);
+    },
+  );
+
+  test(
+    'profile switch flushes debounced edits before invalidating session',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/quick.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      selection.update(draft, (d) => d.fields['title'] = 'Last-second edit');
+
+      await backend.chooseProfile('another-profile');
+      expect(native.profileSwitches, 1);
+      expect(durable.entries[draft.id]!['fields']['title'], 'Last-second edit');
+    },
+  );
+
+  test(
+    'failed draft flush aborts profile switch until the delta succeeds',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/failed.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      selection.update(draft, (d) => d.fields['title'] = 'Not yet durable');
+      durable.fail = true;
+      await backend.chooseProfile('another-profile');
+      expect(native.profileSwitches, 0);
+      expect(backend.error, isA<FileSystemException>());
+
+      durable.fail = false;
+      await backend.chooseProfile('another-profile');
+      expect(native.profileSwitches, 1);
+      expect(durable.entries[draft.id]!['fields']['title'], 'Not yet durable');
+    },
+  );
+
+  test(
+    'switch waits for in-flight delta then persists the newer revision',
+    () async {
+      final durable = DeltaDraftStore();
+      selection.dispose();
+      selection = ImportSelection(backend, store: durable);
+      await selection.select(['/music/queued.flac']);
+      await selection.prepare(selection.files.single);
+      final draft = selection.drafts.single;
+      durable.writeStarted = Completer<void>();
+      durable.writeGate = Completer<void>();
+      selection.update(draft, (d) => d.fields['title'] = 'First');
+      await durable.writeStarted!.future;
+      selection.update(draft, (d) => d.fields['title'] = 'Second');
+
+      final switching = backend.chooseProfile('another-profile');
+      await Future<void>.delayed(Duration.zero);
+      expect(native.profileSwitches, 0);
+      durable.writeGate!.complete();
+      await switching;
+      expect(native.profileSwitches, 1);
+      expect(durable.entries[draft.id]!['fields']['title'], 'Second');
     },
   );
 }

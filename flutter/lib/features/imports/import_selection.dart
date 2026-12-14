@@ -24,12 +24,17 @@ class ImportSelection extends ChangeNotifier {
           ImportDraftStore.forProfile(
             backend.session!.profileId,
             backend.session!.vaultId,
+            sessionId: backend.sessionId,
           ) {
     backend.commandResults.addListener(_commandChanged);
+    backend.registerProfileTransitionFlush(_transitionFlush);
   }
   final ImportDraftStore store;
   final List<ImportDraft> _drafts = [];
+  final Map<String, int> _persistedDraftRevisions = {};
   final Set<String> _draftOperationsInFlight = {};
+  Future<void>? _saveInFlight;
+  late final Future<void> Function() _transitionFlush = _flushForTransition;
   List<ImportDraft> get drafts => List.unmodifiable(_drafts);
   bool _loaded = false;
   bool restored = false;
@@ -43,13 +48,55 @@ class ImportSelection extends ChangeNotifier {
     final loaded = saved.map(ImportDraft.fromJson).toList();
     if (!_active) return;
     _drafts.addAll(loaded);
+    _persistedDraftRevisions.addAll({
+      for (final draft in loaded) draft.id: draft.revision,
+    });
     _loaded = true;
   }
 
+  /// Serialize revision snapshots as well as SQLite transactions. Without
+  /// this gate a slow earlier delta can overwrite the later persisted revision
+  /// while a profile transition is waiting for the newest save.
   Future<void> _save() async {
     _saveTimer?.cancel();
+    while (_saveInFlight != null) {
+      await _saveInFlight;
+    }
+    final saving = _saveNow();
+    _saveInFlight = saving;
     try {
-      await store.write(_drafts.map((d) => d.toJson()).toList());
+      await saving;
+    } finally {
+      if (identical(_saveInFlight, saving)) _saveInFlight = null;
+    }
+  }
+
+  Future<void> _saveNow() async {
+    try {
+      if (store.native) {
+        final existing = {for (final draft in _drafts) draft.id};
+        final deleted = [
+          for (final id in _persistedDraftRevisions.keys)
+            if (!existing.contains(id)) id,
+        ];
+        final changed = [
+          for (final draft in _drafts)
+            if (_persistedDraftRevisions[draft.id] != draft.revision) draft,
+        ];
+        if (changed.isNotEmpty || deleted.isNotEmpty) {
+          final currentRevisions = {
+            for (final draft in changed) draft.id: draft.revision,
+          };
+          await store.writeDelta(
+            changed.map((draft) => draft.toJson(forNative: true)).toList(),
+            deleted: deleted,
+          );
+          _persistedDraftRevisions.removeWhere((id, _) => deleted.contains(id));
+          _persistedDraftRevisions.addAll(currentRevisions);
+        }
+      } else {
+        await store.write(_drafts.map((draft) => draft.toJson()).toList());
+      }
       final hadError = saveError != null;
       saveError = null;
       if (hadError && _active) notifyListeners();
@@ -58,6 +105,15 @@ class ImportSelection extends ChangeNotifier {
       if (_active) notifyListeners();
       rethrow;
     }
+  }
+
+  Future<void> _flushForTransition() async {
+    if (!_loaded && _saveInFlight == null && !(_saveTimer?.isActive ?? false)) {
+      return;
+    }
+    // Called before Rust invalidates the old session. A failed write aborts
+    // the transition rather than silently losing a 250 ms debounced edit.
+    await _save();
   }
 
   void _commandChanged() {
@@ -247,8 +303,8 @@ class ImportSelection extends ChangeNotifier {
     if (!_active) return;
     draft.artwork = artwork.bytes.asUnmodifiableView();
     draft.clearArtwork = false;
+    draft.notifyChanged();
     await _save();
-    if (_active) draft.notifyChanged();
   });
 
   /// Read and validate a shared cover exactly once before applying it to a
@@ -288,8 +344,8 @@ class ImportSelection extends ChangeNotifier {
     draft.lyricsFormat = value.format;
     draft.replaceLyrics = true;
     draft.clearLyrics = false;
+    draft.notifyChanged();
     await _save();
-    if (_active) draft.notifyChanged();
   });
 
   Future<void> saveDrafts() => backend.action(() async {
@@ -314,11 +370,31 @@ class ImportSelection extends ChangeNotifier {
   // of blocking unrelated local edits during a long import or sync.
   Future<void> _operateDraft(
     ImportDraft draft,
-    Future<void> Function(auth.Operation) run,
-  ) async {
+    Future<void> Function(auth.Operation) run, {
+    bool recordSubmissionError = false,
+  }) async {
     if (!_active || !_draftOperationsInFlight.add(draft.id)) return;
     try {
-      await backend.operate(run);
+      await backend.operate((operation) async {
+        try {
+          await run(operation);
+          if (recordSubmissionError && _active) {
+            draft.submissionError = null;
+            draft.notifyChanged();
+          }
+        } catch (error) {
+          if (recordSubmissionError && _active) {
+            draft.submissionError = userErrorMessage(error);
+            draft.notifyChanged();
+            // Keep the actual operation failure even when saving the error
+            // also fails; the frozen request remains independently durable.
+            try {
+              await _save();
+            } catch (_) {}
+          }
+          rethrow;
+        }
+      });
     } finally {
       _draftOperationsInFlight.remove(draft.id);
     }
@@ -365,6 +441,7 @@ class ImportSelection extends ChangeNotifier {
           draft.duplicateTrackId = target;
           draft.duplicateOperationId = freshOperationId;
           draft.duplicateExpectedRevision = existing.revision;
+          draft.markDirty(); // Persist UUID/target before any native dispatch.
           try {
             // An uncertain native response must always reuse this target and
             // revision, even after closing the Android or Linux application.
@@ -543,6 +620,7 @@ class ImportSelection extends ChangeNotifier {
       if (confirmDuplicate) {
         draft.allowDuplicate =
             true; // Only this flag is excluded from the fingerprint.
+        draft.markDirty();
       }
       try {
         await _save(); // No native commit without a durable exact request.
@@ -555,6 +633,23 @@ class ImportSelection extends ChangeNotifier {
         rethrow;
       }
       if (!_active || draft.applied) return;
+      // Reconcile a previously frozen operation before an idempotent retry.
+      // An ACK or applied receipt is not a reason to send a second command.
+      if (hadRequest && !confirmDuplicate) {
+        final known = await edits.commandStatus(
+          sessionId: sessionId,
+          operationId: draft.id,
+        );
+        if (!_active) return;
+        if (known != null && known.operationId == draft.id) {
+          _result(
+            draft,
+            imports.ImportResult.command(command: known),
+            draft.command,
+          );
+          return;
+        }
+      }
       final request = draft.request!;
       // Once a new attempt starts, the previous duplicate review is no longer
       // evidence that nothing was sent. A lost reply must block discarding it.
@@ -573,7 +668,7 @@ class ImportSelection extends ChangeNotifier {
         operation: operation,
       );
       if (_active) _result(draft, result, previous);
-    });
+    }, recordSubmissionError: true);
   }
 
   void _result(
@@ -659,18 +754,33 @@ class ImportSelection extends ChangeNotifier {
       ..._files.map((file) => file.path),
       ..._drafts.where((draft) => !draft.applied).map((draft) => draft.path),
     };
+    final uniquePaths = <String>[];
     for (final path in paths.toSet()) {
-      if (!existingPaths.add(path)) continue;
-      files.add(
-        jobs.ImportFile(
-          path: path,
-          trackId: await api.newOperationId(),
-          sourceId: await api.newOperationId(),
-          operationId: await api.newOperationId(),
-          allowDuplicate: false,
-        ),
-      );
+      if (existingPaths.add(path)) uniquePaths.add(path);
+    }
+    // Three native UUID calls per file caused 3,000 serialized bridge round
+    // trips for a 1,000-track picker selection. Bound batches at 1,000 files
+    // and retain the generated IDs through every subsequent retry.
+    const batchSize = 1000;
+    for (var start = 0; start < uniquePaths.length; start += batchSize) {
+      final end = (start + batchSize).clamp(0, uniquePaths.length);
+      final batch = uniquePaths.sublist(start, end);
+      final ids = await api.newOperationIds(count: batch.length * 3);
       if (!_active) return;
+      if (ids.length != batch.length * 3 || ids.toSet().length != ids.length) {
+        throw StateError('Некорректная пакетная выдача идентификаторов');
+      }
+      for (var index = 0; index < batch.length; index++) {
+        files.add(
+          jobs.ImportFile(
+            path: batch[index],
+            trackId: ids[index * 3],
+            sourceId: ids[index * 3 + 1],
+            operationId: ids[index * 3 + 2],
+            allowDuplicate: false,
+          ),
+        );
+      }
     }
     _files.addAll(files);
     for (final file in files) {
@@ -711,9 +821,24 @@ class ImportSelection extends ChangeNotifier {
   @override
   void dispose() {
     backend.commandResults.removeListener(_commandChanged);
-    if (_saveTimer?.isActive ?? false) {
-      _saveTimer!.cancel();
-      unawaited(_save().catchError((Object _) {}));
+    final pending = (_saveTimer?.isActive ?? false) || _saveInFlight != null;
+    _saveTimer?.cancel();
+    if (pending) {
+      // A widget can disappear before a profile transition begins. Keep the
+      // backend flush hook installed until the detached write is durable.
+      final saving = _save();
+      unawaited(
+        saving.then(
+          (_) => backend.unregisterProfileTransitionFlush(_transitionFlush),
+          onError: (Object failure, StackTrace stack) {
+            backend.reportError(failure);
+            // Retain the hook after failure so a subsequent profile switch
+            // must retry the write or abort instead of discarding the draft.
+          },
+        ),
+      );
+    } else {
+      backend.unregisterProfileTransitionFlush(_transitionFlush);
     }
     _disposed = true;
     super.dispose();

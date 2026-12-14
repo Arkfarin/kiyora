@@ -10,6 +10,166 @@ use super::{
 };
 use vault_core::{ApiError, ErrorCode, VaultRequest, VaultResponse};
 
+/// Recovery draft payload excluding no user-authored fields. Covers are
+/// extracted by the SQLite store and deduplicated by SHA256.
+#[derive(Debug, Clone)]
+pub struct DraftRow {
+    pub id: String,
+    pub json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftCover {
+    pub digest: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DraftStats {
+    pub count: u64,
+    pub artwork_count: u64,
+    pub artwork_bytes: u64,
+}
+
+pub async fn draft_rows(
+    session_id: String,
+    vault_id: String,
+) -> Result<Vec<DraftRow>, BridgeError> {
+    let session = id(&session_id)?;
+    let vault = id(&vault_id)?;
+    let runtime = runtime().await?;
+    let rows = runtime
+        .backend
+        .import_drafts_io(session, vault, |path, vault| {
+            Ok(vault_db::import_drafts::ImportDraftDb::open(path, vault)?
+                .list_refs()?
+                .into_iter()
+                .map(|row| DraftRow {
+                    id: row.draft_id.to_string(),
+                    json: row.json,
+                })
+                .collect())
+        })
+        .await?;
+    Ok(rows)
+}
+
+/// Fetch only unique referenced covers (at most 32 and 32 MiB per call).
+/// Recovering 1,000 drafts sharing one cover transfers that image once.
+pub async fn draft_covers(
+    session_id: String,
+    vault_id: String,
+    digests: Vec<String>,
+) -> Result<Vec<DraftCover>, BridgeError> {
+    let session = id(&session_id)?;
+    let vault = id(&vault_id)?;
+    let runtime = runtime().await?;
+    let covers = runtime
+        .backend
+        .import_drafts_io(session, vault, move |path, vault| {
+            Ok(vault_db::import_drafts::ImportDraftDb::open(path, vault)?
+                .covers(&digests)?
+                .into_iter()
+                .map(|cover| DraftCover {
+                    digest: cover.digest,
+                    bytes: cover.bytes,
+                })
+                .collect())
+        })
+        .await?;
+    Ok(covers)
+}
+
+pub async fn apply_draft_delta(
+    session_id: String,
+    vault_id: String,
+    upserts: Vec<DraftRow>,
+    deletes: Vec<String>,
+    covers: Vec<DraftCover>,
+) -> Result<(), BridgeError> {
+    let session = id(&session_id)?;
+    let vault = id(&vault_id)?;
+    let upserts = upserts
+        .into_iter()
+        .map(|row| {
+            Ok(vault_db::import_drafts::ImportDraftRow {
+                draft_id: id(&row.id)?,
+                json: row.json,
+            })
+        })
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    let deletes = deletes
+        .iter()
+        .map(|value| id(value))
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    let covers = covers
+        .into_iter()
+        .map(|cover| vault_db::import_drafts::ImportDraftCover {
+            digest: cover.digest,
+            bytes: cover.bytes,
+        })
+        .collect::<Vec<_>>();
+    let runtime = runtime().await?;
+    runtime
+        .backend
+        .import_drafts_io(session, vault, move |path, vault| {
+            vault_db::import_drafts::ImportDraftDb::open(path, vault)?
+                .apply_with_covers(&upserts, &deletes, &covers)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(())
+}
+
+/// Once the entire legacy JSON file is committed transactionally to SQLite,
+/// Flutter may retire it. Replaying this call is safe after a process crash.
+pub async fn migrate_draft_rows(
+    session_id: String,
+    vault_id: String,
+    rows: Vec<DraftRow>,
+) -> Result<(), BridgeError> {
+    let session = id(&session_id)?;
+    let vault = id(&vault_id)?;
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            Ok(vault_db::import_drafts::ImportDraftRow {
+                draft_id: id(&row.id)?,
+                json: row.json,
+            })
+        })
+        .collect::<Result<Vec<_>, BridgeError>>()?;
+    let runtime = runtime().await?;
+    runtime
+        .backend
+        .import_drafts_io(session, vault, move |path, vault| {
+            vault_db::import_drafts::ImportDraftDb::open(path, vault)?
+                .migrate_legacy(&rows)
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn draft_stats(session_id: String, vault_id: String) -> Result<DraftStats, BridgeError> {
+    let session = id(&session_id)?;
+    let vault = id(&vault_id)?;
+    let runtime = runtime().await?;
+    let stats = runtime
+        .backend
+        .import_drafts_io(session, vault, |path, vault| {
+            vault_db::import_drafts::ImportDraftDb::open(path, vault)?
+                .stats()
+                .map_err(ApiError::from)
+        })
+        .await?;
+    Ok(DraftStats {
+        count: stats.draft_count,
+        artwork_count: stats.artwork_count,
+        artwork_bytes: stats.artwork_bytes,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub id: String,
