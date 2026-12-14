@@ -8,12 +8,16 @@ import '../../core/bridge/generated/api/edits.dart' as edits;
 import '../../core/bridge/generated/api/auth.dart' as auth;
 import '../../core/bridge/generated/api.dart' as api;
 import '../../core/notifications/user_error.dart';
+import '../../core/notifications/command_messages.dart';
 import '../../core/routing/navigation.dart';
 import '../../core/state/backend_controller.dart';
 import '../../core/state/sync_capabilities.dart';
 import '../../core/state/paged_query.dart';
 import 'track_offline.dart';
 import 'track_details.dart';
+import '../metadata/metadata_editor_dialog.dart';
+
+export '../../core/notifications/command_messages.dart' show commandMessage;
 
 /// Append the selected occurrences in one revision-checked bridge call. Run
 /// through the existing interactive lane, but fence again at actual dispatch:
@@ -797,7 +801,11 @@ Future<void> showTrackActions(
           onFavorite: (liked) => setTrackFavorite(b, detail.id, liked),
           onEdit: () => showDialog<void>(
             context: context,
-            builder: (_) => _MetadataEditor(backend: b, track: track),
+            builder: (_) => KiyoraMetadataEditorDialog(
+              backend: b,
+              track: track,
+              initialDetail: detail,
+            ),
           ),
           onOffline: () => showTrackOffline(context, b, track),
         );
@@ -880,7 +888,7 @@ Future<void> showTrackActions(
     case 'edit':
       await showDialog<void>(
         context: context,
-        builder: (_) => _MetadataEditor(backend: b, track: track),
+        builder: (_) => KiyoraMetadataEditorDialog(backend: b, track: track),
       );
   }
 }
@@ -980,222 +988,3 @@ class _PlaylistPickerState extends State<_PlaylistPicker> {
     ),
   );
 }
-
-class _MetadataEditor extends StatefulWidget {
-  const _MetadataEditor({required this.backend, required this.track});
-  final BackendController backend;
-  final api.Track track;
-  @override
-  State<_MetadataEditor> createState() => _MetadataEditorState();
-}
-
-class _MetadataEditorState extends State<_MetadataEditor> {
-  late final _title = TextEditingController(text: widget.track.title);
-  late final _artist = TextEditingController(text: widget.track.artist);
-  late final _album = TextEditingController(text: widget.track.album);
-  late String _revision = widget.track.revision;
-  String? _operationId;
-  bool _saving = false;
-  bool _rejected = false;
-  edits.MetadataEdit? _attempt;
-  String? _outcome;
-  String? _sessionId;
-
-  @override
-  void initState() {
-    super.initState();
-    _sessionId = widget.backend.session?.sessionId;
-    widget.backend.commandResults.addListener(_commandUpdated);
-  }
-
-  void _commandUpdated() {
-    final command = widget.backend.commandResults.value;
-    if (!mounted ||
-        widget.backend.session?.sessionId != _sessionId ||
-        command == null ||
-        command.operationId != _operationId) {
-      return;
-    }
-    setState(() {
-      _outcome = commandMessage(command);
-      _rejected = command.state == edits.CommandState.rejected;
-    });
-  }
-
-  @override
-  void dispose() {
-    widget.backend.commandResults.removeListener(_commandUpdated);
-    if (_operationId case final operationId?) {
-      widget.backend.releaseLocalCommand(operationId);
-    }
-    _title.dispose();
-    _artist.dispose();
-    _album.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('Данные композиции'),
-    content: SizedBox(
-      width: 420,
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: _title,
-              enabled: _attempt == null,
-              decoration: const InputDecoration(labelText: 'Название'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _artist,
-              enabled: _attempt == null,
-              decoration: const InputDecoration(labelText: 'Исполнитель'),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: _album,
-              enabled: _attempt == null,
-              decoration: const InputDecoration(labelText: 'Альбом'),
-            ),
-            if (_saving) const LinearProgressIndicator(),
-            if (_outcome != null)
-              Padding(
-                padding: const EdgeInsets.only(top: 16),
-                child: Text(_outcome!),
-              ),
-            if (_rejected)
-              Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: OutlinedButton.icon(
-                  onPressed: _saving || widget.backend.busy ? null : _reload,
-                  icon: const Icon(Icons.refresh),
-                  label: const Text('Загрузить актуальные данные'),
-                ),
-              ),
-          ],
-        ),
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: _saving ? null : () => Navigator.pop(context),
-        child: const Text('Закрыть'),
-      ),
-      FilledButton(
-        onPressed:
-            _saving || _rejected || !canEditLocalVersioned(widget.backend)
-            ? null
-            : _save,
-        child: Text(_attempt == null ? 'Сохранить' : 'Проверить результат'),
-      ),
-    ],
-  );
-  Future<void> _save() async {
-    if (_saving || _rejected || !canEditLocalVersioned(widget.backend)) return;
-    setState(() => _saving = true);
-    final b = widget.backend;
-    await b.localMutation((op) async {
-      if (_attempt != null) {
-        final result = await edits.commandStatus(
-          sessionId: b.sessionId,
-          operationId: _operationId!,
-        );
-        if (mounted) {
-          setState(() {
-            _outcome = result == null
-                ? 'Команда ещё не подтверждена. Изменения не отправлены повторно.'
-                : commandMessage(result);
-            _rejected = result?.state == edits.CommandState.rejected;
-          });
-        }
-        return;
-      }
-      _operationId = await api.newOperationId();
-      b.presentCommandLocally(_operationId!);
-      _attempt = edits.MetadataEdit(
-        expectedRevision: _revision,
-        title: _title.text,
-        artist: _artist.text,
-        album: _album.text,
-        albumArtist: null,
-        durationMs: null,
-        year: null,
-        genre: null,
-        trackNumber: null,
-        discNumber: null,
-        composer: null,
-        comment: null,
-        copyright: null,
-        artwork: null,
-        clearArtwork: false,
-        lyrics: null,
-        clearLyrics: false,
-      );
-      final result = await edits.editMetadata(
-        sessionId: b.sessionId,
-        operationId: _operationId!,
-        trackId: widget.track.id,
-        edit: _attempt!,
-        operation: op,
-      );
-      b.commandResults.value = result;
-      if (mounted)
-        setState(() {
-          _outcome = commandMessage(result);
-          _rejected = result.state == edits.CommandState.rejected;
-        });
-    }, localErrorFeedback: true);
-    if (mounted)
-      setState(() {
-        _saving = false;
-        _outcome ??= b.error == null ? null : userErrorMessage(b.error);
-      });
-  }
-
-  Future<void> _reload() async {
-    if (!_rejected || _saving || widget.backend.busy) return;
-    setState(() => _saving = true);
-    final b = widget.backend;
-    await b.action(() async {
-      final latest = await content.track(
-        sessionId: b.sessionId,
-        trackId: widget.track.id,
-      );
-      if (latest == null) throw StateError('Композиция больше не найдена');
-      if (!mounted) return;
-      _title.text = latest.metadata.title;
-      _artist.text = latest.metadata.artist;
-      _album.text = latest.metadata.album;
-      setState(() {
-        _revision = latest.revision;
-        if (_operationId case final operationId?) {
-          b.releaseLocalCommand(operationId);
-        }
-        _operationId = null;
-        _attempt = null;
-        _rejected = false;
-        _outcome = 'Данные обновлены. Внесите изменения и сохраните.';
-      });
-    }, localErrorFeedback: true);
-    if (mounted)
-      setState(() {
-        _saving = false;
-        if (b.error != null) _outcome = userErrorMessage(b.error);
-      });
-  }
-}
-
-String commandMessage(edits.Command command) => switch (command.state) {
-  edits.CommandState.applied => 'Изменения сохранены',
-  edits.CommandState.created =>
-    'Изменение сохранено локально. Ожидает синхронизации.',
-  edits.CommandState.rejected =>
-    'Изменение отклонено. Обновите данные и повторите действие.',
-  edits.CommandState.telegramError => 'Telegram не подтвердил изменение.',
-  edits.CommandState.unknown =>
-    'Результат пока неизвестен. Дождитесь синхронизации.',
-  _ => 'Изменения отправлены. Ожидаем подтверждения.',
-};

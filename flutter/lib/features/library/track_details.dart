@@ -31,6 +31,9 @@ List<(String, String)> knownTrackFields(content.TrackDetail track) {
   if (metadata.trackNumber > 0) {
     add('Номер композиции', '${metadata.trackNumber}');
   }
+  if (metadata.trackTotal > 0) {
+    add('Всего композиций на диске', '${metadata.trackTotal}');
+  }
   if (metadata.discNumber > 0) add('Номер диска', '${metadata.discNumber}');
   if (metadata.durationMs > BigInt.zero) {
     final seconds = metadata.durationMs ~/ BigInt.from(1000);
@@ -51,6 +54,8 @@ List<(String, String)> knownTrackFields(content.TrackDetail track) {
   }
   add('Комментарий', metadata.comment);
   add('Авторские права', metadata.copyright);
+  add('Издатель', metadata.publisher);
+  add('Язык', metadata.language);
   return values;
 }
 
@@ -148,6 +153,8 @@ class TrackDetails extends StatelessWidget {
                   sessionId: session,
                   trackId: detail.id,
                   digest: metadata.artworkDigest,
+                  artist: metadata.artist,
+                  album: metadata.album,
                   size: 112,
                 ),
               ),
@@ -297,6 +304,7 @@ Future<void> showTrackDetailsSheet(
   // sheet lookups enforce the same policy as the desktop details panel.
   final dataScope = MusicDataScope.maybeOf(context);
   final theme = Theme.of(context);
+  final hostContext = context;
   return Navigator.of(context).push<void>(
     ModalSheetRoute<void>(
       swipeDismissible: true,
@@ -325,12 +333,16 @@ Future<void> showTrackDetailsSheet(
               children: [
                 Center(
                   child: Container(
-                    margin: const EdgeInsets.symmetric(vertical: 16),
+                    margin: const EdgeInsets.symmetric(
+                      vertical: KiyoraMetrics.space16,
+                    ),
                     width: 32,
                     height: 4,
                     decoration: BoxDecoration(
                       color: theme.colorScheme.onSurfaceVariant,
-                      borderRadius: BorderRadius.circular(2),
+                      borderRadius: BorderRadius.circular(
+                        KiyoraMetrics.smallRadius,
+                      ),
                     ),
                   ),
                 ),
@@ -348,7 +360,19 @@ Future<void> showTrackDetailsSheet(
                         track: detail,
                         navigation: navigation,
                         onLyrics: onLyrics,
-                        onEdit: onEdit,
+                        // Close the sheet before opening the editor. Keeping
+                        // the source overflow route mounted caused its menu
+                        // to resurface as soon as the dialog was dismissed.
+                        onEdit: onEdit == null
+                            ? null
+                            : () {
+                                Navigator.of(context).pop();
+                                WidgetsBinding.instance.addPostFrameCallback((
+                                  _,
+                                ) {
+                                  if (hostContext.mounted) onEdit();
+                                });
+                              },
                         onOffline: onOffline,
                         onFavorite: onFavorite,
                       ),

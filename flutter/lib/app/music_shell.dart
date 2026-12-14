@@ -64,6 +64,8 @@ class MusicShell extends StatefulWidget {
     this.musicDataCacheDirectory,
     this.searchHistory = const [],
     this.onSearchHistoryChanged,
+    this.pinnedPlaylistIds = const [],
+    this.onPinnedPlaylistIdsChanged,
     this.lastAudibleVolume = 0.7,
     this.onLastAudibleVolumeChanged,
     this.desktopLayout = const DesktopLayout(),
@@ -81,6 +83,8 @@ class MusicShell extends StatefulWidget {
   final String? musicDataCacheDirectory;
   final List<String> searchHistory;
   final ValueChanged<List<String>>? onSearchHistoryChanged;
+  final List<String> pinnedPlaylistIds;
+  final ValueChanged<List<String>>? onPinnedPlaylistIdsChanged;
   final DesktopLayout desktopLayout;
   final ValueChanged<DesktopLayout>? onDesktopLayoutChanged;
   final Map<String, String> shortcutOverrides;
@@ -416,6 +420,8 @@ class _MusicShellState extends State<MusicShell> {
         backend: b,
         navigation: _navigation,
         mobile: mobile,
+        pinnedPlaylistIds: widget.pinnedPlaylistIds,
+        onPinnedPlaylistIdsChanged: widget.onPinnedPlaylistIdsChanged,
         onOpenLibraryTracks: mobile
             ? () {
                 _mobileLibraryFilter = LibraryFilter.tracks;

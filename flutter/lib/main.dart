@@ -638,6 +638,17 @@ class _KiyoraAppState extends State<KiyoraApp> {
     }
   }
 
+  Future<void> _changePinnedPlaylists(
+    String profileId,
+    List<String> playlistIds,
+  ) async {
+    try {
+      await _preferences?.setPinnedPlaylistIds(profileId, playlistIds);
+    } catch (_) {
+      _reportPreferencesError('Не удалось сохранить закреплённые плейлисты.');
+    }
+  }
+
   Future<void> _changeShortcuts(Map<String, String> bindings) async {
     try {
       final store = _preferences;
@@ -770,6 +781,16 @@ class _KiyoraAppState extends State<KiyoraApp> {
                           searchHistory:
                               _preferences?.value.searchHistory[profileId] ??
                               const [],
+                          pinnedPlaylistIds:
+                              _preferences
+                                  ?.value
+                                  .pinnedPlaylistIds[profileId] ??
+                              const [],
+                          onPinnedPlaylistIdsChanged: (ids) {
+                            if (profileId != null) {
+                              unawaited(_changePinnedPlaylists(profileId, ids));
+                            }
+                          },
                           lastAudibleVolume:
                               _preferences
                                   ?.value

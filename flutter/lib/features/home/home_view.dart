@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora_ui/kiyora_ui.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 
 import '../../core/bridge/generated/api/content.dart' as content;
 import '../../core/bridge/generated/api/edits.dart' as edits;
@@ -17,11 +18,15 @@ class HomeView extends StatefulWidget {
     required this.navigation,
     this.mobile = false,
     this.onOpenLibraryTracks,
+    this.pinnedPlaylistIds = const [],
+    this.onPinnedPlaylistIdsChanged,
   });
   final BackendController backend;
   final MusicNavigation navigation;
   final bool mobile;
   final VoidCallback? onOpenLibraryTracks;
+  final List<String> pinnedPlaylistIds;
+  final ValueChanged<List<String>>? onPinnedPlaylistIdsChanged;
   @override
   State<HomeView> createState() => _HomeViewState();
 }
@@ -31,6 +36,7 @@ enum _HomeTracksContext { library, favorites, listeningHistory }
 class _HomeViewState extends State<HomeView> {
   api.Session? _session;
   int _generation = 0;
+  late List<String> _pinnedIds;
 
   // Sliver children may subscribe after a request has already failed.
   // Attach an error handler immediately; FutureBuilder still sees the error.
@@ -49,6 +55,7 @@ class _HomeViewState extends State<HomeView> {
   @override
   void initState() {
     super.initState();
+    _pinnedIds = List.of(widget.pinnedPlaylistIds);
     _refresh();
     _subscribe(widget.backend);
   }
@@ -74,6 +81,9 @@ class _HomeViewState extends State<HomeView> {
   @override
   void didUpdateWidget(covariant HomeView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!listEquals(oldWidget.pinnedPlaylistIds, widget.pinnedPlaylistIds)) {
+      _pinnedIds = List.of(widget.pinnedPlaylistIds);
+    }
     if (oldWidget.backend != widget.backend) {
       _unsubscribe(oldWidget.backend);
       _subscribe(widget.backend);
@@ -126,7 +136,8 @@ class _HomeViewState extends State<HomeView> {
   void _loadPlaylists() {
     final id = _id;
     _playlistsFuture = _request(
-      () => content.playlists(sessionId: id, query: null, offset: 0, limit: 6),
+      // Show a bounded set of actual playlists while allowing useful pins.
+      () => content.playlists(sessionId: id, query: null, offset: 0, limit: 60),
     );
   }
 
@@ -208,6 +219,113 @@ class _HomeViewState extends State<HomeView> {
         ),
       );
 
+  void _togglePlaylistPin(String id) {
+    if (widget.onPinnedPlaylistIdsChanged == null) return;
+    final next = List<String>.of(_pinnedIds);
+    if (next.contains(id)) {
+      next.remove(id);
+    } else {
+      if (next.length >= 20) return;
+      next.add(id);
+    }
+    setState(() => _pinnedIds = next);
+    widget.onPinnedPlaylistIdsChanged?.call(List.unmodifiable(next));
+  }
+
+  Widget _continueListening() => SliverToBoxAdapter(
+    child: ValueListenableBuilder<content.TrackDetail?>(
+      valueListenable: widget.backend.currentTrack,
+      builder: (context, detail, _) {
+        final session = _session;
+        if (detail == null ||
+            session == null ||
+            widget.backend.session?.sessionId != session.sessionId) {
+          return const SizedBox.shrink();
+        }
+        final metadata = detail.metadata;
+        return Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: widget.mobile
+                ? KiyoraMetrics.space16
+                : KiyoraMetrics.space24,
+            vertical: KiyoraMetrics.space12,
+          ),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              color: KiyoraColors.of(context).card,
+              borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(KiyoraMetrics.space12),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 80,
+                    height: 80,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(
+                        KiyoraMetrics.controlRadius,
+                      ),
+                      child: MusicArtwork(
+                        sessionId: session.sessionId,
+                        trackId: detail.id,
+                        digest: metadata.artworkDigest,
+                        artist: metadata.artist,
+                        album: metadata.album,
+                        size: 80,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: KiyoraMetrics.space12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Продолжить прослушивание',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.labelMedium,
+                        ),
+                        Text(
+                          metadata.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                        if (metadata.artist.isNotEmpty)
+                          Text(
+                            metadata.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
+                  ),
+                  ValueListenableBuilder<api.Playback>(
+                    valueListenable: widget.backend.playback,
+                    builder: (context, playback, _) => KiyoraIconButton(
+                      tooltip: playbackWantsAudio(playback)
+                          ? 'Пауза'
+                          : 'Продолжить воспроизведение',
+                      icon: playbackWantsAudio(playback)
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      onPressed: widget.backend.switchingProfile
+                          ? null
+                          : widget.backend.togglePlayback,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+
   Widget _section<T>({
     required String title,
     required Future<List<T>> future,
@@ -244,6 +362,7 @@ class _HomeViewState extends State<HomeView> {
       key: PageStorageKey(('home', _session!.profileId, _session!.sessionId)),
       physics: widget.mobile ? const AlwaysScrollableScrollPhysics() : null,
       slivers: [
+        _continueListening(),
         SliverPadding(
           padding: widget.mobile
               ? const EdgeInsets.fromLTRB(16, 12, 16, 16)
@@ -411,42 +530,75 @@ class _HomeViewState extends State<HomeView> {
             );
           }
           if (playlists.isEmpty) return const SizedBox.shrink();
+          final pinned = <content.Playlist>[];
+          final others = <content.Playlist>[];
+          for (final playlist in playlists) {
+            (_pinnedIds.contains(playlist.id) ? pinned : others).add(playlist);
+          }
+          pinned.sort(
+            (a, b) =>
+                _pinnedIds.indexOf(a.id).compareTo(_pinnedIds.indexOf(b.id)),
+          );
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const KiyoraSectionHeader(title: 'Ваши плейлисты'),
-              const SizedBox(height: KiyoraMetrics.space12),
-              ResponsiveGrid(
-                minItemWidth:
-                    180 *
-                    MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.5),
-                maxColumns: 3,
-                children: [
-                  for (final playlist in playlists)
-                    Material(
-                      color: KiyoraColors.of(context).card,
-                      borderRadius: BorderRadius.circular(
-                        KiyoraMetrics.surfaceRadius,
-                      ),
-                      child: KiyoraPlaylistRow(
-                        title: playlist.title,
-                        artwork: const ObsidianArtwork(
-                          child: Icon(Icons.playlist_play),
-                        ),
-                        onTap: () => nav.go(
-                          MusicLocation(
-                            Destination.playlist,
-                            id: playlist.id,
-                            title: playlist.title,
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+              if (pinned.isNotEmpty) ...[
+                const KiyoraSectionHeader(title: 'Закреплённые плейлисты'),
+                const SizedBox(height: KiyoraMetrics.space12),
+                _playlistGrid(nav, pinned),
+                const SizedBox(height: KiyoraMetrics.space16),
+              ],
+              if (others.isNotEmpty) ...[
+                const KiyoraSectionHeader(title: 'Ваши плейлисты'),
+                const SizedBox(height: KiyoraMetrics.space12),
+                _playlistGrid(nav, others.take(6).toList()),
+              ],
             ],
           );
         },
+      );
+
+  Widget _playlistGrid(MusicNavigation nav, List<content.Playlist> playlists) =>
+      ResponsiveGrid(
+        minItemWidth:
+            180 * MediaQuery.textScalerOf(context).scale(1).clamp(1, 1.5),
+        maxColumns: 3,
+        children: [
+          for (final playlist in playlists)
+            Material(
+              color: KiyoraColors.of(context).card,
+              borderRadius: BorderRadius.circular(KiyoraMetrics.surfaceRadius),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: KiyoraPlaylistRow(
+                      title: playlist.title,
+                      artwork: const ObsidianArtwork(
+                        child: Icon(Icons.playlist_play),
+                      ),
+                      onTap: () => nav.go(
+                        MusicLocation(
+                          Destination.playlist,
+                          id: playlist.id,
+                          title: playlist.title,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (widget.onPinnedPlaylistIdsChanged != null)
+                    KiyoraIconButton(
+                      tooltip: _pinnedIds.contains(playlist.id)
+                          ? 'Открепить плейлист'
+                          : 'Закрепить плейлист',
+                      icon: _pinnedIds.contains(playlist.id)
+                          ? Icons.push_pin_rounded
+                          : Icons.push_pin_outlined,
+                      onPressed: () => _togglePlaylistPin(playlist.id),
+                    ),
+                ],
+              ),
+            ),
+        ],
       );
 
   Widget _emptyLibrary(MusicNavigation nav) => SliverToBoxAdapter(
@@ -602,6 +754,8 @@ class _TrackCardState extends State<_TrackCard> {
               sessionId: widget.sessionId,
               trackId: widget.track.id,
               digest: widget.track.artworkDigest,
+              artist: widget.track.artist,
+              album: widget.track.album,
               size: widget.mobile
                   ? KiyoraMetrics.artworkGridMobile
                   : KiyoraMetrics.artworkGridDesktop,

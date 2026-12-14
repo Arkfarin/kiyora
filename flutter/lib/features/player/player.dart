@@ -19,6 +19,7 @@ import '../settings/audio_controls_page.dart';
 import '../library/track_actions.dart';
 import '../library/track_details.dart';
 import '../lyrics/lyrics_view.dart';
+import '../metadata/metadata_editor_dialog.dart';
 import 'external_track_art.dart';
 
 String musicTime(int milliseconds) {
@@ -1268,7 +1269,8 @@ class _FullscreenPlayerState extends State<FullscreenPlayer> {
                       onFavorite: (liked) =>
                           setTrackFavorite(b, track.id, liked),
                       onLyrics: widget.openLyrics,
-                      onEdit: () => _openTrackActions(track),
+                      onEdit: () =>
+                          showMetadataEditorForDetail(context, b, track),
                     ),
             ),
             ObsidianMenuAction(

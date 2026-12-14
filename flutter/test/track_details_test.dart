@@ -23,15 +23,15 @@ content.TrackDetail _detail({bool complete = true}) => content.TrackDetail(
     year: complete ? 2024 : 0,
     genre: '',
     trackNumber: 0,
-      trackTotal: 0,
+    trackTotal: complete ? 12 : 0,
     discNumber: 0,
     bitrate: complete ? 320 : 0,
     codec: complete ? 'MP3' : '',
     composer: '',
     comment: '',
     copyright: '',
-      publisher: '',
-      language: '',
+    publisher: complete ? 'Independent' : '',
+    language: complete ? 'ky' : '',
   ),
 );
 
@@ -46,6 +46,16 @@ void main() {
     expect(values.keys, isNot(contains('Частота дискретизации')));
     expect(values.keys, isNot(contains('Год выпуска')));
     expect(values.keys, isNot(contains('Количество прослушиваний')));
+  });
+
+  test('track details expose release metadata when the backend has it', () {
+    final values = Map.fromEntries(
+      knownTrackFields(_detail()).map((field) => MapEntry(field.$1, field.$2)),
+    );
+    expect(values['Всего композиций на диске'], '12');
+    expect(values['Издатель'], 'Independent');
+    expect(values['Язык'], 'ky');
+    expect(values.keys, isNot(contains('Кодировщик')));
   });
 
   testWidgets(
