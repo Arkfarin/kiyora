@@ -44,6 +44,169 @@ class ObsidianArtwork extends StatelessWidget {
   );
 }
 
+/// Stable, entirely local cover artwork for music without an image.
+/// Uses a 32-bit FNV-1a hash instead of Dart's randomized hashCode so the
+/// same album keeps its composition across processes and on both platforms.
+class ObsidianArtworkPlaceholder extends StatelessWidget {
+  const ObsidianArtworkPlaceholder({
+    super.key,
+    required this.identity,
+    this.label,
+  });
+
+  final String identity;
+  final String? label;
+
+  static int stableSeed(String identity) {
+    var hash = 0x811c9dc5;
+    for (final byte in identity.trim().toLowerCase().codeUnits) {
+      hash = (hash ^ byte) * 0x01000193 & 0xffffffff;
+    }
+    return hash;
+  }
+
+  static String initials(String value) {
+    final words = value.trim().split(RegExp(r'\s+')).where((w) => w.isNotEmpty);
+    if (words.isEmpty) return '♪';
+    final parts = words.toList(growable: false);
+    if (parts.length >= 2) {
+      return '${String.fromCharCode(parts.first.runes.first)}${String.fromCharCode(parts.last.runes.first)}'
+          .toUpperCase();
+    }
+    final runes = parts.first.runes.take(2).toList(growable: false);
+    return String.fromCharCodes(runes).toUpperCase();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = KiyoraColors.of(context);
+    final seed = stableSeed(identity);
+    final palette = <Color>[
+      KiyoraColors.accent,
+      colors.secondary,
+      colors.muted,
+      colors.hover,
+      colors.pressed,
+    ];
+    final accent = palette[seed % palette.length];
+    return RepaintBoundary(
+      child: Semantics(
+        label: 'Обложка без изображения',
+        image: true,
+        child: CustomPaint(
+          painter: _ObsidianPlaceholderPainter(
+            seed: seed,
+            base: colors.card,
+            accent: accent,
+          ),
+          child: Center(
+            child: FractionallySizedBox(
+              widthFactor: 0.82,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  initials(label ?? identity),
+                  maxLines: 1,
+                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -1,
+                    color: Theme.of(context).colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ObsidianPlaceholderPainter extends CustomPainter {
+  const _ObsidianPlaceholderPainter({
+    required this.seed,
+    required this.base,
+    required this.accent,
+  });
+
+  final int seed;
+  final Color base;
+  final Color accent;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.isEmpty) return;
+    final bounds = Offset.zero & size;
+    final start = Color.lerp(base, accent, 0.28)!;
+    final end = Color.lerp(base, accent, 0.07)!;
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [start, end],
+        ).createShader(bounds),
+    );
+    final side = size.shortestSide;
+    final shape = Paint()..color = accent.withValues(alpha: 0.18);
+    final second = Paint()
+      ..color = accent.withValues(alpha: 0.12)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = side * 0.035;
+    final x = 0.16 + ((seed >> 5) % 65) / 100;
+    final y = 0.15 + ((seed >> 13) % 65) / 100;
+    switch (seed % 3) {
+      case 0:
+        canvas.drawCircle(
+          Offset(size.width * x, size.height * y),
+          side * 0.52,
+          shape,
+        );
+        canvas.drawCircle(
+          Offset(size.width * x, size.height * y),
+          side * 0.36,
+          second,
+        );
+      case 1:
+        canvas.save();
+        canvas.translate(size.width * x, size.height * y);
+        canvas.rotate(((seed >> 7) % 45) * math.pi / 180);
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromCenter(
+              center: Offset.zero,
+              width: side,
+              height: side * 0.42,
+            ),
+            Radius.circular(side * 0.09),
+          ),
+          shape,
+        );
+        canvas.restore();
+      default:
+        final path = Path()
+          ..moveTo(0, size.height * y)
+          ..quadraticBezierTo(
+            size.width * 0.5,
+            -side * 0.22,
+            size.width,
+            size.height * x,
+          )
+          ..lineTo(size.width, size.height)
+          ..lineTo(0, size.height)
+          ..close();
+        canvas.drawPath(path, shape);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ObsidianPlaceholderPainter oldDelegate) =>
+      seed != oldDelegate.seed ||
+      base != oldDelegate.base ||
+      accent != oldDelegate.accent;
+}
+
 class ObsidianMiniPlayer extends StatelessWidget {
   const ObsidianMiniPlayer({
     super.key,

@@ -581,6 +581,8 @@ class _QueueRow extends StatelessWidget {
           sessionId: backend.sessionId,
           trackId: track?.id,
           digest: track?.metadata.artworkDigest,
+          artist: track?.metadata.artist,
+          album: track?.metadata.album,
           size: KiyoraMetrics.artworkRow,
         ),
         if (selected)

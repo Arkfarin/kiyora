@@ -146,6 +146,8 @@ class _CurrentTrackArtworkState extends State<CurrentTrackArtwork> {
       digest: activeSession == null
           ? null
           : widget.track.metadata.artworkDigest,
+      artist: widget.track.metadata.artist,
+      album: widget.track.metadata.album,
       size: widget.size,
     );
     final pending = _lookupFuture;

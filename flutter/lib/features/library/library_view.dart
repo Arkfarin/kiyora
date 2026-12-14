@@ -1379,6 +1379,8 @@ class _LibraryViewState extends State<LibraryView> {
             sessionId: b.sessionId,
             trackId: track?.id,
             digest: track?.artworkDigest,
+            artist: track?.artist,
+            album: track?.album,
             size: narrow ? 156 : 190,
           );
     final art =
@@ -1865,6 +1867,8 @@ class TrackRow extends StatelessWidget {
                   sessionId: backend.sessionId,
                   trackId: track.id,
                   digest: track.artworkDigest,
+                  artist: track.artist,
+                  album: track.album,
                 ),
           trailing: selecting
               ? null

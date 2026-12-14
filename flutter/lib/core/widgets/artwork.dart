@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
+import 'package:kiyora_ui/kiyora_ui.dart';
 
 import '../bridge/generated/api/auth.dart' as auth;
 import '../bridge/generated/api/content.dart' as content;
@@ -149,12 +150,16 @@ class MusicArtwork extends StatefulWidget {
     required this.sessionId,
     required this.trackId,
     this.digest,
+    this.artist,
+    this.album,
     this.size = 48,
     this.round = false,
   });
   final String sessionId;
   final String? trackId;
   final String? digest;
+  final String? artist;
+  final String? album;
   final double size;
   final bool round;
   @override
@@ -293,12 +298,30 @@ class _MusicArtworkState extends State<MusicArtwork> {
     );
   }
 
-  Widget _fallback(BuildContext context) => ColoredBox(
-    color: Theme.of(context).colorScheme.surfaceContainerHighest,
-    child: Icon(
-      widget.round ? Icons.person_outline : Icons.music_note_rounded,
-      size: widget.size * .38,
-      color: Theme.of(context).colorScheme.onSurfaceVariant,
-    ),
-  );
+  Widget _fallback(BuildContext context) {
+    if (widget.trackId == null) {
+      return ColoredBox(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        child: Icon(
+          widget.round ? Icons.person_outline : Icons.music_note_rounded,
+          size: widget.size * .38,
+          color: Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      );
+    }
+    final album = widget.album?.trim() ?? '';
+    final artist = widget.artist?.trim() ?? '';
+    return ObsidianArtworkPlaceholder(
+      identity: album.isNotEmpty
+          ? 'album:$album'
+          : artist.isNotEmpty
+          ? 'artist:$artist'
+          : 'track:${widget.trackId}',
+      label: album.isNotEmpty
+          ? album
+          : artist.isNotEmpty
+          ? artist
+          : '♪',
+    );
+  }
 }
