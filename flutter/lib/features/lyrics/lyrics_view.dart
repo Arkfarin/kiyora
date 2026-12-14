@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
+import 'package:flutter_lyric/flutter_lyric.dart' as timeline;
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:file_selector/file_selector.dart';
 
@@ -43,6 +44,8 @@ class LyricsView extends StatefulWidget {
 
 class _LyricsViewState extends State<LyricsView> {
   final _scroll = ItemScrollController();
+  final _timeline = timeline.LyricController();
+  final _rowIndices = Map<timeline.LyricLine, int>.identity();
   auth.Operation? _operation;
   content.Lyrics? _lyrics;
   Object? _error;
@@ -62,7 +65,6 @@ class _LyricsViewState extends State<LyricsView> {
   String _rawFormat = 'lrc';
   CachedLyrics? _stored;
   int _offsetMs = 0;
-  List<(int, int)> _timings = [];
 
   LyricsCacheStore? get _cacheStore {
     final root = widget.cacheDirectory;
@@ -135,23 +137,36 @@ class _LyricsViewState extends State<LyricsView> {
       _rawFormat = rawFormat;
       _offsetMs = offset;
       _active = -1;
-      _timings =
-          [
-            for (var i = 0; i < (lyrics?.lines.length ?? 0); i++)
-              if (lyrics!.lines[i].startMs != null)
-                (
-                  (lyrics.lines[i].startMs!.toInt() + offset).clamp(
-                    0,
-                    0x7FFFFFFF,
-                  ),
-                  i,
-                ),
-          ]..sort((a, b) {
-            final cmp = a.$1.compareTo(b.$1);
-            return cmp == 0 ? a.$2.compareTo(b.$2) : cmp;
-          });
     });
+    _loadTimeline(lyrics?.lines ?? []);
     _tick();
+  }
+
+  Duration _cueTime(BigInt time) =>
+      Duration(milliseconds: (time.toInt() + _offsetMs).clamp(0, 0x7FFFFFFF));
+
+  void _loadTimeline(List<content.LyricLine> rows) {
+    // Only timed rows participate. Preserve plain rows in the accessible
+    // Flutter list, and keep Rust's parsed LRC and persisted user offset.
+    _rowIndices.clear();
+    for (var i = 0; i < rows.length; i++) {
+      final row = rows[i];
+      final start = row.startMs;
+      if (start == null) continue;
+      final cue = timeline.LyricLine(
+        start: _cueTime(start),
+        end: row.endMs == null ? null : _cueTime(row.endMs!),
+        text: row.text,
+      );
+      _rowIndices[cue] = i;
+    }
+    if (_rowIndices.isEmpty) {
+      _timeline.clear();
+    } else {
+      _timeline.loadDocument(
+        timeline.LyricDocument(lines: _rowIndices.keys.toList()),
+      );
+    }
   }
 
   bool _needsSynchronizedLyrics(content.Lyrics? lyrics) =>
@@ -665,6 +680,7 @@ class _LyricsViewState extends State<LyricsView> {
     widget.backend.removeListener(_sessionChanged);
     widget.backend.libraryRevision.removeListener(_reload);
     unawaited(_operation?.cancel());
+    _timeline.dispose();
     super.dispose();
   }
 
@@ -675,27 +691,18 @@ class _LyricsViewState extends State<LyricsView> {
       _load();
       return;
     }
-    final lines = _lyrics?.lines;
-    if (lines == null || lines.isEmpty) return;
-    final position = playbackTime(widget.backend.playback.value).$1;
-    // Parsed timed documents are ordered by the Rust parser; untimed lines
-    // never receive synthetic timestamps or a seek action.
-    var low = 0;
-    var high = _timings.length;
-    while (low < high) {
-      final middle = (low + high) ~/ 2;
-      if (_timings[middle].$1 <= position) {
-        low = middle + 1;
-      } else {
-        high = middle;
-      }
-    }
-    var next = low == 0 ? -1 : _timings[low - 1].$2;
-    if (next >= 0 &&
-        lines[next].endMs != null &&
-        position >=
-            (lines[next].endMs!.toInt() + _offsetMs).clamp(0, 0x7FFFFFFF))
-      next = -1;
+    if (_rowIndices.isEmpty) return;
+    final position = Duration(
+      milliseconds: playbackTime(widget.backend.playback.value).$1,
+    );
+    _timeline.setPosition(position);
+    final cue = _timeline.activeLine;
+    // The package selects the latest start. Honor explicit end times from
+    // the Rust model too, so a silent gap doesn't keep a lyric highlighted.
+    final end = cue?.end;
+    final next = cue == null || (end != null && position >= end)
+        ? -1
+        : _rowIndices[cue]!;
     if (next == _active) return;
     setState(() => _active = next);
     _followActive();
@@ -709,11 +716,11 @@ class _LyricsViewState extends State<LyricsView> {
     ++_followRevision;
     final previous = _operation;
     _operation = null;
+    _loadTimeline(const []);
     // Clear stale lines immediately; a slow cancellation must not leave the
     // previous song's text visible or seekable on the new song.
     setState(() {
       _lyrics = null;
-      _timings = [];
       _error = null;
       _active = -1;
       _loading = _track != null;
@@ -1046,8 +1053,8 @@ class _LyricsViewState extends State<LyricsView> {
                                 widget.backend.transport(
                                   api.Transport.seek(
                                     milliseconds: BigInt.from(
-                                      (lines[i].startMs!.toInt() + _offsetMs)
-                                          .clamp(0, 0x7FFFFFFF),
+                                      _cueTime(lines[i].startMs!)
+                                          .inMilliseconds,
                                     ),
                                   ),
                                 );

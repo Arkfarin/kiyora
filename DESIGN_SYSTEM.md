@@ -74,7 +74,12 @@ visual shape or state marker as well as color. Icons must have accessible names.
 
 ## Motion and platform behavior
 
-Use `KiyoraMotion` role durations and curves. Reduced motion takes precedence.
+Use `KiyoraMotion` for role durations and curves. Reduced motion takes precedence.
+The `kiyora_ui` package delegates section and detail transitions to Flutter's
+`animations` package (`FadeThroughTransition` and `SharedAxisTransition`).
+The compact fullscreen player keeps its Navigator route and artwork Hero; its
+route uses a vertical shared-axis transition. Desktop keeps its existing panel.
+Do not reimplement the package's transitions with custom opacity/offset tweens.
 No continuous hidden animations; no heavy I/O or work in paint/build.
 Android uses compact navigation and a floating mini player. Linux uses
 independent panels, context tabs and keyboard/focus support. Panel preferences

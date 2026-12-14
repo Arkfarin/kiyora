@@ -1,5 +1,14 @@
 # KIYORA — library migration and compatibility audit (2026-12-14)
 
+**Historical scope:** this report describes the first migration commit
+`e642f52`, before consolidation with the independent
+`feature/library-integration` branch. Several candidates excluded *from that
+first migration* were subsequently integrated on `main`: `desktop_drop`,
+`reactive_forms`, `flutter_slidable`, `nucleo-matcher` and `flutter_lyric`.
+See [the additional integration ledger](LIBRARY_INTEGRATION.md) for their actual
+production consumers. The merged tree retains the bounded `ebur128` analyzer
+from this report, not the alternative continuous meter in that branch.
+
 ## Starting point and constraints
 
 Starting revision: `eeaf047` (`main`, application `0.3.10+15`). This document

@@ -122,13 +122,20 @@ impl Database {
             "SELECT t.track_id FROM {source} WHERE t.vault_id=?1 {search} {filter} {grams} ORDER BY {order} LIMIT 100001"
         );
         let mut statement = self.connection.prepare(&sql)?;
-        statement
+        let ids = statement
             .query_map(
                 params![self.binding.vault_id.to_string(), query, cached, indexed],
                 |row| row.get::<_, String>(0),
             )?
             .map(|row| Uuid::parse_str(&row?).map_err(|_| DbError::Corrupt))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        if ids.is_empty()
+            && matches!(sort, crate::TrackSort::Existing)
+            && let Some(query) = query
+        {
+            return self.fuzzy_library_ids(query, cached_keys);
+        }
+        Ok(ids)
     }
 
     pub fn catalog_track_ids(

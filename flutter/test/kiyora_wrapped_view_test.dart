@@ -1,7 +1,7 @@
 import 'dart:async';
 
+import 'package:fl_chart/fl_chart.dart' as chart;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:fl_chart/fl_chart.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/theme/kiyora_theme.dart';
 import 'package:kiyora/features/stats/kiyora_wrapped_view.dart';
@@ -139,15 +139,22 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.textContaining('последние 366 дней'), findsOneWidget);
-      final chart = tester.widget<BarChart>(find.byType(BarChart));
-      expect(chart.data.barGroups, hasLength(366));
-      expect(chart.data.barGroups.first.barRods.single.toY, 2);
-      expect(chart.data.barGroups.last.barRods.single.toY, 367);
-      await tester.ensureVisible(find.text('Числа по дням'));
-      await tester.tap(find.text('Числа по дням'));
-      await tester.pumpAndSettle();
-      expect(find.text('01.01.2025'), findsNothing);
-      expect(find.text('02.01.2025'), findsOneWidget);
+      expect(
+        find.bySemanticsLabel('01.01.2025 UTC: 1 прослушиваний'),
+        findsNothing,
+      );
+      final rows = tester.widgetList<chart.BarChart>(
+        find.byType(chart.BarChart),
+      );
+      expect(rows.fold(0, (sum, row) => sum + row.data.barGroups.length), 366);
+      final first = rows.first.data;
+      final group = first.barGroups.first;
+      expect(
+        first.barTouchData.touchTooltipData
+            .getTooltipItem(group, 0, group.barRods.first, 0)
+            ?.text,
+        '02.01.2025 · 2',
+      );
       expect(
         find.bySemanticsLabel('02.01.2025 UTC: 2 прослушиваний'),
         findsOneWidget,

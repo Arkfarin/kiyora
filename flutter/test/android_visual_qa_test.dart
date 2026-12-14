@@ -416,15 +416,27 @@ void main() {
     await captureMatrix('03-library');
     await tester.tap(find.byTooltip('Сменить профиль или выйти'));
     await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(PopupMenuItem<String>, 'Основной'),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Настройки'));
     await tester.pumpAndSettle();
-    expect(find.text('Основной'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-search')), findsOneWidget);
     await capture('04-settings');
     await captureMatrix('04-settings');
-    await tester.drag(find.byType(ListView).first, const Offset(0, -550));
+    final storage = find.byKey(const ValueKey('settings-category-storage'));
+    await tester.ensureVisible(storage);
     await tester.pumpAndSettle();
-    expect(find.text('Хранилище и загрузки'), findsOneWidget);
+    await tester.tap(storage);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const PageStorageKey('settings-detail-storage')),
+      findsOneWidget,
+    );
     await capture('05-settings-storage');
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tester.tap(
       find.descendant(
         of: find.byType(PlayerBar),

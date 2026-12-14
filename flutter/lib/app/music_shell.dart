@@ -290,15 +290,9 @@ class _MusicShellState extends State<MusicShell> {
       );
     } else {
       if (_panel != null) setState(() => _panel = null);
-      showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        useSafeArea: true,
-        showDragHandle: true,
-        builder: (context) => SizedBox(
-          height: MediaQuery.sizeOf(context).height * .85,
-          child: _panelContent(panel, mobile: true),
-        ),
+      showKiyoraPlayerSheet<void>(
+        context,
+        builder: (context) => _panelContent(panel, mobile: true),
       );
     }
   }
@@ -311,31 +305,15 @@ class _MusicShellState extends State<MusicShell> {
       return;
     }
     Navigator.of(context).push(
-      PageRouteBuilder<void>(
-        transitionDuration: KiyoraMotion.of(context)
-            .duration(context, KiyoraMotionRole.containerTransform),
-        reverseTransitionDuration: KiyoraMotion.of(context)
-            .duration(context, KiyoraMotionRole.panel),
-        pageBuilder: (_, _, _) => FullscreenPlayer(
+      kiyoraPlayerRoute<void>(
+        context,
+        builder: (_) => FullscreenPlayer(
           backend: b,
           navigation: _navigation,
           musicData: widget.musicDataPreferences,
           cacheDirectory: widget.musicDataCacheDirectory,
           openQueue: () => _openPanel(ContextPanel.queue),
           openLyrics: () => _openPanel(ContextPanel.lyrics),
-        ),
-        transitionsBuilder: (_, animation, _, child) => FadeTransition(
-          opacity: animation,
-          child: SlideTransition(
-            position: Tween(begin: const Offset(0, 0.08), end: Offset.zero)
-                .animate(
-                  CurvedAnimation(
-                    parent: animation,
-                    curve: Curves.easeOutCubic,
-                  ),
-                ),
-            child: child,
-          ),
         ),
       ),
     );

@@ -1,7 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:fl_chart/fl_chart.dart' as chart;
 import 'package:material_ui/material_ui.dart';
-import 'package:fl_chart/fl_chart.dart';
 
 import 'package:kiyora_ui/kiyora_ui.dart';
 
@@ -528,69 +529,7 @@ class _Activity extends StatelessWidget {
           if (days.isEmpty)
             const Text('Нет доступных данных по дням.')
           else ...[
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final chartWidth = (days.length * 16.0 + 8).clamp(
-                  constraints.maxWidth,
-                  double.infinity,
-                );
-                return Semantics(
-                  label: 'График прослушиваний по дням. Точные числа доступны ниже.',
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: SizedBox(
-                      width: chartWidth,
-                      height: 116,
-                      child: BarChart(
-                        BarChartData(
-                          minY: 0,
-                          maxY: maxPlays.toDouble(),
-                          alignment: BarChartAlignment.start,
-                          groupsSpace: 4,
-                          titlesData: const FlTitlesData(show: false),
-                          gridData: const FlGridData(show: false),
-                          borderData: FlBorderData(show: false),
-                          barTouchData: BarTouchData(
-                            touchTooltipData: BarTouchTooltipData(
-                              fitInsideHorizontally: true,
-                              fitInsideVertically: true,
-                              getTooltipColor: (_) => colors.card,
-                              getTooltipItem: (group, _, rod, _) => BarTooltipItem(
-                                '${_date(days[group.x].dayStartMs)} · ${rod.toY.toInt()}',
-                                TextStyle(color: theme.colorScheme.onSurface),
-                              ),
-                            ),
-                          ),
-                          barGroups: [
-                            for (var i = 0; i < days.length; i++)
-                              BarChartGroupData(
-                                x: i,
-                                barRods: [
-                                  BarChartRodData(
-                                    toY: days[i].plays.toDouble(),
-                                    width: 12,
-                                    borderRadius: BorderRadius.circular(3),
-                                    color: Color.lerp(
-                                      colors.card,
-                                      theme.colorScheme.primary,
-                                      (days[i].plays / maxPlays).clamp(
-                                        0.15,
-                                        1.0,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                          ],
-                        ),
-                        duration: KiyoraMotion.of(context)
-                            .duration(context, KiyoraMotionRole.textChange),
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
+            _DayActivityChart(days: days, maxPlays: maxPlays),
             const SizedBox(height: 12),
             Text(
               '${_date(days.first.dayStartMs)} — ${_date(days.last.dayStartMs)} · максимум $maxPlays за день',
@@ -619,6 +558,113 @@ class _Activity extends StatelessWidget {
               ],
             ),
           ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Renders the existing wrapped intensity chart with fl_chart. Each row has a
+/// bounded number of days so even the full year remains legible on a phone.
+class _DayActivityChart extends StatelessWidget {
+  const _DayActivityChart({required this.days, required this.maxPlays});
+
+  final List<WrappedDayUi> days;
+  final int maxPlays;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = KiyoraColors.of(context);
+    const width = KiyoraMetrics.space12;
+    const gap = KiyoraMetrics.space4;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final perRow = math.max(
+          1,
+          ((constraints.maxWidth + gap) / (width + gap)).floor(),
+        );
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: gap,
+          children: [
+            for (var i = 0; i < days.length; i += perRow)
+              _row(
+                days.sublist(i, math.min(i + perRow, days.length)),
+                theme,
+                colors,
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _row(List<WrappedDayUi> days, ThemeData theme, KiyoraColors colors) {
+    const width = KiyoraMetrics.space12;
+    const gap = KiyoraMetrics.space4;
+    return SizedBox(
+      width: (width + gap) * days.length - gap,
+      height: KiyoraMetrics.space24,
+      child: Stack(
+        fit: StackFit.expand,
+        clipBehavior: Clip.none,
+        children: [
+          chart.BarChart(
+            chart.BarChartData(
+              alignment: chart.BarChartAlignment.start,
+              groupsSpace: gap,
+              minY: 0,
+              maxY: 1,
+              titlesData: const chart.FlTitlesData(show: false),
+              gridData: const chart.FlGridData(show: false),
+              borderData: chart.FlBorderData(show: false),
+              barTouchData: chart.BarTouchData(
+                touchTooltipData: chart.BarTouchTooltipData(
+                  getTooltipColor: (_) => colors.raised,
+                  getTooltipItem: (group, _, _, _) {
+                    final day = days[group.x];
+                    return chart.BarTooltipItem(
+                      '${_date(day.dayStartMs)} · ${day.plays}',
+                      theme.textTheme.bodySmall!,
+                    );
+                  },
+                ),
+              ),
+              barGroups: [
+                for (final (index, day) in days.indexed)
+                  chart.BarChartGroupData(
+                    x: index,
+                    barRods: [
+                      chart.BarChartRodData(
+                        toY: 1,
+                        width: width,
+                        color: Color.lerp(
+                          colors.card,
+                          theme.colorScheme.primary,
+                          (day.plays / maxPlays).clamp(0.15, 1.0),
+                        ),
+                        borderRadius: BorderRadius.circular(3),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+            duration: Duration.zero,
+          ),
+          IgnorePointer(
+            child: Row(
+              spacing: gap,
+              children: [
+                for (final day in days)
+                  Semantics(
+                    label:
+                        '${_date(day.dayStartMs)} UTC: ${day.plays} прослушиваний',
+                    child: const SizedBox(width: width),
+                  ),
+              ],
+            ),
+          ),
         ],
       ),
     );

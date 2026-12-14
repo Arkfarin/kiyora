@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
+import 'package:kiyora_ui/kiyora_ui.dart' show KiyoraCodeField;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pinput/pinput.dart';
@@ -663,6 +665,64 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets('a pasted numeric code keeps all digits and submits explicitly', (
+    tester,
+  ) async {
+    await showStep(
+      tester,
+      const auth.Authorization.codeRequired(
+        delivery: 'TelegramMessage',
+        expectedLength: 5,
+      ),
+    );
+    final field = find.byType(KiyoraCodeField);
+    expect(field, findsOneWidget);
+    await tester.tap(
+      find.descendant(of: field, matching: find.byType(EditableText)),
+    );
+    await tester.pump();
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.getData') return {'text': '01234'};
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    final editable = tester.state<EditableTextState>(
+      find.descendant(of: field, matching: find.byType(EditableText)),
+    );
+    await editable.pasteText(SelectionChangedCause.keyboard);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(editable.widget.controller.text, '01234');
+    expect(native.lastInput, isNull);
+    native.loginError = StateError('Invalid code');
+    await tester.tap(find.text('Продолжить'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(native.lastInput, const auth.Login.code('01234'));
+    expect(tester.widget<KiyoraCodeField>(field).controller.text, '01234');
+  });
+
+  testWidgets('Telegram SMS phrases remain free text even with a length', (
+    tester,
+  ) async {
+    await showStep(
+      tester,
+      const auth.Authorization.codeRequired(
+        delivery: 'SmsPhrase',
+        expectedLength: 5,
+      ),
+    );
+    expect(find.byType(KiyoraCodeField), findsNothing);
+    await tester.enterText(find.byType(TextField), 'two words');
+    await tester.tap(find.text('Продолжить'));
+    await tester.pumpAndSettle();
+    expect(native.lastInput, const auth.Login.code('two words'));
+  });
 
   testWidgets(
     'resend respects server delay and a rejected code remains editable',
