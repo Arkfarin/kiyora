@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:kiyora_ui/kiyora_ui.dart' show KiyoraCodeField;
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
@@ -669,26 +670,51 @@ class _OnboardingState extends State<Onboarding> {
           child: const Text('Подключиться снова'),
         ),
       ];
+    // TDLib owns the format. Word/phrase and call-number challenges, and
+    // numeric codes without a known length, still use unrestricted text.
+    final length = switch (authorization) {
+      auth.Authorization_CodeRequired(
+        delivery: 'TelegramMessage' ||
+            'Sms' ||
+            'FirebaseAndroid' ||
+            'FirebaseIos' ||
+            'Call' ||
+            'Fragment',
+        :final expectedLength,
+      ) =>
+        expectedLength,
+      auth.Authorization_EmailCodeRequired(:final expectedLength) =>
+        expectedLength,
+      _ => null,
+    };
     return [
       _heading(title),
       if (authorization is auth.Authorization_CodeRequired)
         Text(_codeHelp(authorization.delivery)),
       const SizedBox(height: KiyoraMetrics.space20),
-      TextField(
-        controller: _input,
-        obscureText: secret,
-        keyboardType: keyboard,
-        enableSuggestions: !secret,
-        autocorrect: false,
-        textInputAction: TextInputAction.done,
-        decoration: InputDecoration(
-          labelText: label,
-          helperText: authorization is auth.Authorization_PhoneRequired
-              ? 'С кодом страны, например +996…'
-              : null,
+      if (length != null && length > 0 && length <= 12)
+        KiyoraCodeField(
+          controller: _input,
+          label: label,
+          length: length,
+          onSubmitted: (_) => _submit(authorization),
+        )
+      else
+        TextField(
+          controller: _input,
+          obscureText: secret,
+          keyboardType: keyboard,
+          enableSuggestions: !secret,
+          autocorrect: false,
+          textInputAction: TextInputAction.done,
+          decoration: InputDecoration(
+            labelText: label,
+            helperText: authorization is auth.Authorization_PhoneRequired
+                ? 'С кодом страны, например +996…'
+                : null,
+          ),
+          onSubmitted: (_) => _submit(authorization),
         ),
-        onSubmitted: (_) => _submit(authorization),
-      ),
       const SizedBox(height: KiyoraMetrics.space20),
       FilledButton(
         onPressed: b.busy ? null : () => _submit(authorization),
