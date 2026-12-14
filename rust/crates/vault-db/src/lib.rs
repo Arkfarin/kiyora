@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod fault_tests;
+mod fuzzy;
 mod listening;
 mod local_intents;
 mod migrations;
@@ -556,6 +557,42 @@ impl Database {
     /// Filter complete cached media against the currently registered sources,
     /// then sort the entire result before paging. None means all tracks.
     pub fn filtered_library(
+        &self,
+        query: Option<&str>,
+        cached_keys: Option<&[String]>,
+        sort: TrackSort,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<Track>, DbError> {
+        let exact = self.exact_filtered_library(query, cached_keys, sort, offset, limit)?;
+        let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) else {
+            return Ok(exact);
+        };
+        if !exact.is_empty()
+            || !matches!(sort, TrackSort::Existing)
+            || !fuzzy::fuzzy_query_eligible(query)
+        {
+            return Ok(exact);
+        }
+        // An empty page at a nonzero offset may be the end of the exact
+        // matches, not an empty search. Never append fuzzy rows to that list.
+        if offset != 0
+            && !self
+                .exact_filtered_library(Some(query), cached_keys, sort, 0, 1)?
+                .is_empty()
+        {
+            return Ok(exact);
+        }
+        let ids = self
+            .fuzzy_library_ids(query, cached_keys)?
+            .into_iter()
+            .skip(offset as usize)
+            .take(limit.clamp(1, 500) as usize)
+            .collect::<Vec<_>>();
+        Ok(self.tracks_by_ids(&ids)?.into_iter().flatten().collect())
+    }
+
+    fn exact_filtered_library(
         &self,
         query: Option<&str>,
         cached_keys: Option<&[String]>,

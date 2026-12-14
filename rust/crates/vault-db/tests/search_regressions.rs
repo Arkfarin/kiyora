@@ -26,6 +26,8 @@ fn library_pages_and_queue_share_search_order() {
         ("Aardvark", "Other", "Angel"),
         ("A distant angel", "Other", "Mix"),
         ("Психопатия", "МУЗЫКАНТ", "Тихий Город"),
+        ("Starboy", "The Weeknd", "Wonders"),
+        ("Starlight", "Other", "Mix"),
         ("Tea & \"Coffee\"", "Other", "Mix"),
     ];
     for (i, (title, performer, album)) in rows.into_iter().enumerate() {
@@ -46,7 +48,7 @@ fn library_pages_and_queue_share_search_order() {
                         ..Default::default()
                     },
                     source: Source {
-                        source_id: Uuid::new_v4(),
+                        source_id: Uuid::from_u128(n + 100),
                         chat_id: binding.chat_id,
                         message_id: MessageId::new(i as i64 + 1).unwrap(),
                         sha256: None,
@@ -62,10 +64,13 @@ fn library_pages_and_queue_share_search_order() {
         ("Psy", vec![4]),
         ("psych", vec![4]),
         ("pathic", vec![4]),
+        ("wknd", vec![8]),
+        ("strby", vec![8]),
+        ("STAR", vec![8, 9]),
         ("ANGEL Night", vec![4, 3]),
         ("хОПаТ", vec![7]),
         ("музык город", vec![7]),
-        ("& \"cof", vec![8]),
+        ("& \"cof", vec![10]),
         ("\" OR *", vec![]),
     ] {
         let expected = expected
@@ -76,7 +81,7 @@ fn library_pages_and_queue_share_search_order() {
             .filtered_library_ids(Some(query), None, TrackSort::Existing)
             .unwrap();
         assert_eq!(queue, expected, "queue {query}");
-        for offset in (0..=expected.len()).step_by(2) {
+        for offset in 0..=expected.len() {
             let page = expected
                 .iter()
                 .skip(offset)
@@ -100,6 +105,30 @@ fn library_pages_and_queue_share_search_order() {
             );
         }
     }
+
+    let cached = |track: u128| {
+        format!(
+            "{}:{}",
+            Uuid::from_u128(track),
+            Uuid::from_u128(track + 100)
+        )
+    };
+    let expected = [Uuid::from_u128(8)];
+    assert_eq!(
+        db.filtered_library_ids(Some("wknd"), Some(&[cached(8)]), TrackSort::Existing)
+            .unwrap(),
+        expected,
+    );
+    assert!(
+        db.filtered_library_ids(Some("wknd"), Some(&[cached(9)]), TrackSort::Existing)
+            .unwrap()
+            .is_empty(),
+    );
+    assert!(
+        db.filtered_library_ids(Some("wknd"), None, TrackSort::Title)
+            .unwrap()
+            .is_empty(),
+    );
 }
 
 #[test]
