@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:kiyora/core/bridge/generated/api.dart' as api;
@@ -105,6 +106,67 @@ void main() {
   tearDown(() async {
     await backend.close();
     RustLib.dispose();
+  });
+
+  testWidgets('mobile swipe reveals favorite without applying it', (
+    tester,
+  ) async {
+    var favorites = 0;
+    var queued = 0;
+    backend.queue.value = queue(1);
+    Widget app({bool selecting = false, bool reducedMotion = false}) =>
+        MaterialApp(
+          home: MediaQuery(
+            data: MediaQueryData(disableAnimations: reducedMotion),
+            child: Scaffold(
+              body: Center(
+                child: SizedBox(
+                  width: 360,
+                  child: TrackRow(
+                    backend: backend,
+                    track: api.Track(
+                      id: 'track',
+                      revision: '1',
+                      title: 'Song',
+                      artist: 'Artist',
+                      album: '',
+                      durationMs: BigInt.zero,
+                    ),
+                    onPlay: () {},
+                    onMenu: (_) {},
+                    ownerSession: session.sessionId,
+                    favorite: false,
+                    onFavorite: () => favorites++,
+                    onQueue: () => queued++,
+                    mobile: true,
+                    selecting: selecting,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    final row = find.byType(Slidable);
+    expect(row, findsOneWidget);
+    await tester.drag(row, const Offset(-180, 0));
+    await tester.pumpAndSettle();
+    expect(favorites, 0);
+    await tester.tap(find.text('В избранное'));
+    await tester.pumpAndSettle();
+    expect(favorites, 1);
+    await tester.drag(row, const Offset(180, 0));
+    await tester.pumpAndSettle();
+    expect(queued, 0);
+    await tester.tap(find.text('В очередь'));
+    await tester.pumpAndSettle();
+    expect(queued, 1);
+    await tester.pumpWidget(app(selecting: true));
+    expect(row, findsNothing);
+    await tester.pumpWidget(app(reducedMotion: true));
+    expect(row, findsNothing);
+    expect(find.byTooltip('Добавить в избранное'), findsOneWidget);
   });
 
   testWidgets(

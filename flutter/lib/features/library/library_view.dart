@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/services.dart';
+import 'package:flutter_slidable/flutter_slidable.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/bridge/generated/api/content.dart' as content;
@@ -1602,6 +1603,15 @@ class _LibraryViewState extends State<LibraryView> {
         ownerSession: _lastSession,
         favorite: _favoriteStates[track.id],
         onFavorite: () => _toggleFavorite(track.id),
+        onQueue: () {
+          if (validRow() && b.queue.value != null) {
+            unawaited(
+              b.editQueue(
+                api.QueueEdit.append(trackIds: [track.id], next: false),
+              ),
+            );
+          }
+        },
         selecting: _selecting,
         selected: _selected.containsKey(_rowIdentity(object)),
         onSelect: _selectionAvailable
@@ -1816,6 +1826,7 @@ class TrackRow extends StatelessWidget {
     this.ownerSession,
     this.favorite,
     this.onFavorite,
+    this.onQueue,
     this.selecting = false,
     this.selected = false,
     this.onSelect,
@@ -1823,7 +1834,7 @@ class TrackRow extends StatelessWidget {
   final BackendController backend;
   final String? ownerSession;
   final bool? favorite;
-  final VoidCallback? onFavorite;
+  final VoidCallback? onFavorite, onQueue;
   final bool selecting, selected;
   final VoidCallback? onSelect;
   final api.Track track;
@@ -1831,69 +1842,127 @@ class TrackRow extends StatelessWidget {
   final void Function(Offset?) onMenu;
   final bool mobile;
   @override
-  Widget build(BuildContext context) => GestureDetector(
-    onSecondaryTapDown: selecting ? null : (d) => onMenu(d.globalPosition),
-    onLongPress: selecting ? onSelect : () => onMenu(null),
-    child: Padding(
-      padding: EdgeInsets.symmetric(
-        horizontal: ObsidianDensity.of(context).pageInset,
-      ),
-      child: KiyoraTrackRow(
-        title: track.title,
-        artist: track.artist,
-        titleLines: 1,
-        artistLines: 1,
-        selected: selected,
-        artwork: selecting
-            ? Checkbox(
-                value: selected,
-                onChanged: onSelect == null ? null : (_) => onSelect!(),
-              )
-            : MusicArtwork(
-                sessionId: backend.sessionId,
-                trackId: track.id,
-                digest: track.artworkDigest,
-              ),
-        trailing: selecting
-            ? null
-            : Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (!mobile && MediaQuery.sizeOf(context).width >= 900)
-                    Text(
-                      musicTime(track.durationMs.toInt()),
-                      style: Theme.of(context).textTheme.bodySmall,
+  Widget build(BuildContext context) {
+    final tile = GestureDetector(
+      onSecondaryTapDown: selecting ? null : (d) => onMenu(d.globalPosition),
+      onLongPress: selecting ? onSelect : () => onMenu(null),
+      child: Padding(
+        padding: EdgeInsets.symmetric(
+          horizontal: ObsidianDensity.of(context).pageInset,
+        ),
+        child: KiyoraTrackRow(
+          title: track.title,
+          artist: track.artist,
+          titleLines: 1,
+          artistLines: 1,
+          selected: selected,
+          artwork: selecting
+              ? Checkbox(
+                  value: selected,
+                  onChanged: onSelect == null ? null : (_) => onSelect!(),
+                )
+              : MusicArtwork(
+                  sessionId: backend.sessionId,
+                  trackId: track.id,
+                  digest: track.artworkDigest,
+                ),
+          trailing: selecting
+              ? null
+              : Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (!mobile && MediaQuery.sizeOf(context).width >= 900)
+                      Text(
+                        musicTime(track.durationMs.toInt()),
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    KiyoraIconButton(
+                      tooltip: favorite == true
+                          ? 'Убрать из избранного'
+                          : 'Добавить в избранное',
+                      icon: favorite == true
+                          ? Icons.favorite_rounded
+                          : Icons.favorite_border_rounded,
+                      selected: favorite == true,
+                      onPressed:
+                          favorite != null &&
+                              onFavorite != null &&
+                              backend.session?.sessionId == ownerSession &&
+                              canEditLocalFavorite(backend)
+                          ? onFavorite
+                          : null,
                     ),
-                  KiyoraIconButton(
-                    tooltip: favorite == true
-                        ? 'Убрать из избранного'
-                        : 'Добавить в избранное',
-                    icon: favorite == true
-                        ? Icons.favorite_rounded
-                        : Icons.favorite_border_rounded,
-                    selected: favorite == true,
-                    onPressed:
-                        favorite != null &&
-                            onFavorite != null &&
-                            backend.session?.sessionId == ownerSession &&
-                            canEditLocalFavorite(backend)
-                        ? onFavorite
-                        : null,
-                  ),
-                  Builder(
-                    builder: (context) => KiyoraIconButton(
-                      tooltip: 'Действия с композицией',
-                      icon: Icons.more_horiz_rounded,
-                      onPressed: () {
-                        final box = context.findRenderObject() as RenderBox?;
-                        onMenu(box?.localToGlobal(Offset.zero));
-                      },
+                    Builder(
+                      builder: (context) => KiyoraIconButton(
+                        tooltip: 'Действия с композицией',
+                        icon: Icons.more_horiz_rounded,
+                        onPressed: () {
+                          final box = context.findRenderObject() as RenderBox?;
+                          onMenu(box?.localToGlobal(Offset.zero));
+                        },
+                      ),
                     ),
-                  ),
-                ],
-              ),
-        onTap: onPlay,
+                  ],
+                ),
+          onTap: onPlay,
+        ),
       ),
-    ),
-  );
+    );
+    // Keep all existing buttons and the context menu for keyboard, mouse,
+    // switch control and reduced-motion users. Swiping only reveals actions.
+    if (!mobile ||
+        selecting ||
+        MediaQuery.disableAnimationsOf(context) ||
+        KiyoraMotion.of(context).intensity == KiyoraMotionIntensity.minimal ||
+        ownerSession == null ||
+        backend.session?.sessionId != ownerSession ||
+        backend.switchingProfile) {
+      return tile;
+    }
+    final allowFavorite =
+        favorite != null && onFavorite != null && canEditLocalFavorite(backend);
+    final allowQueue = onQueue != null && backend.queue.value != null;
+    if (!allowFavorite && !allowQueue) return tile;
+    final colors = KiyoraColors.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    ActionPane pane({
+      required String label,
+      required IconData icon,
+      required VoidCallback action,
+    }) => ActionPane(
+      extentRatio: 0.36,
+      motion: const ScrollMotion(),
+      children: [
+        SlidableAction(
+          onPressed: (_) {
+            if (backend.session?.sessionId == ownerSession &&
+                !backend.switchingProfile) {
+              action();
+            }
+          },
+          label: label,
+          icon: icon,
+          foregroundColor: scheme.onSurface,
+          backgroundColor: colors.raised,
+        ),
+      ],
+    );
+    return Slidable(
+      startActionPane: allowQueue
+          ? pane(label: 'В очередь', icon: Icons.queue_music, action: onQueue!)
+          : null,
+      endActionPane: allowFavorite
+          ? pane(
+              label: favorite == true ? 'Убрать из избранного' : 'В избранное',
+              icon: favorite == true
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_border_rounded,
+              action: () {
+                if (canEditLocalFavorite(backend)) onFavorite!();
+              },
+            )
+          : null,
+      child: tile,
+    );
+  }
 }
