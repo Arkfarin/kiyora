@@ -68,6 +68,10 @@ class _ShortcutSettingsDialogState extends State<ShortcutSettingsDialog> {
                 itemBuilder: (context, index) {
                   final command = commands[index];
                   final custom = _registry.overrides.containsKey(command.name);
+                  final resetConflict = _registry.conflict(
+                    command,
+                    command.defaultChord,
+                  );
                   return ListTile(
                     key: ValueKey('shortcut-${command.name}'),
                     dense: true,
@@ -89,8 +93,10 @@ class _ShortcutSettingsDialogState extends State<ShortcutSettingsDialog> {
                           icon: const Icon(Icons.edit_outlined),
                         ),
                         IconButton(
-                          tooltip: 'Вернуть сочетание по умолчанию',
-                          onPressed: custom
+                          tooltip: resetConflict == null
+                              ? 'Вернуть сочетание по умолчанию'
+                              : 'Сочетание используется: ${resetConflict.label}',
+                          onPressed: custom && resetConflict == null
                               ? () => _update(_registry.reset(command))
                               : null,
                           icon: const Icon(Icons.restart_alt),

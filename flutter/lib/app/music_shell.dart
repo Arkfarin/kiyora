@@ -495,31 +495,6 @@ class _MusicShellState extends State<MusicShell> {
     ),
   );
 
-  KeyEventResult _handleShortcut(KeyEvent event, {required bool mobile}) {
-    final chord = MusicShortcutRegistry.chordFromEvent(event);
-    if (chord == null) return KeyEventResult.ignored;
-    final command = _shortcuts.commandFor(chord);
-    if (command == null) return KeyEventResult.ignored;
-    if (mobile && command != MusicShortcutCommand.search) {
-      return KeyEventResult.ignored;
-    }
-    final editing =
-        FocusManager.instance.primaryFocus?.context
-            ?.findAncestorStateOfType<EditableTextState>() !=
-        null;
-    // Editing takes precedence over desktop commands, especially Ctrl+arrows,
-    // Space, backspace and custom combinations. Search remains explicit.
-    if (editing &&
-        command != MusicShortcutCommand.search &&
-        command != MusicShortcutCommand.back &&
-        command != MusicShortcutCommand.forward &&
-        command != MusicShortcutCommand.escape) {
-      return KeyEventResult.ignored;
-    }
-    _runShortcut(command, mobile: mobile);
-    return KeyEventResult.handled;
-  }
-
   void _runShortcut(MusicShortcutCommand command, {required bool mobile}) {
     final queue = b.queue.value;
     final ready = !b.switchingProfile && b.session != null;
@@ -798,9 +773,10 @@ class _MusicShellState extends State<MusicShell> {
             _navigation.back();
           }
         },
-        child: Focus(
-          autofocus: !mobile,
-          onKeyEvent: (_, event) => _handleShortcut(event, mobile: mobile),
+        child: MusicShortcutScope(
+          registry: _shortcuts,
+          mobile: mobile,
+          onCommand: (command) => _runShortcut(command, mobile: mobile),
           child: Scaffold(
             appBar: mobile
                 ? AppBar(

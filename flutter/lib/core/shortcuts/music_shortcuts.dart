@@ -1,4 +1,5 @@
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 /// Desktop commands and their presentation are defined in one registry. Both
 /// the keyboard dispatcher and the settings help read these exact bindings.
@@ -87,19 +88,35 @@ class MusicShortcutRegistry {
   final Map<String, String> overrides;
 
   static Map<String, String> _validate(Map<String, String> values) {
-    final accepted = <String, String>{};
-    final occupied = MusicShortcutCommand.values
-        .map((command) => command.defaultChord)
-        .toSet();
-    // Resolve conflicts deterministically; one corrupt saved binding cannot
-    // break the navigation or editing of other commands.
-    for (final command in MusicShortcutCommand.values) {
-      final chord = values[command.name];
-      if (chord == null || chord == command.defaultChord) continue;
-      if (!validChord(chord) || occupied.contains(chord)) continue;
-      occupied.remove(command.defaultChord);
-      occupied.add(chord);
-      accepted[command.name] = chord;
+    final accepted = <String, String>{
+      for (final command in MusicShortcutCommand.values)
+        if (values[command.name] case final String chord)
+          if (validChord(chord) &&
+              normalizeChord(chord) != command.defaultChord)
+            command.name: normalizeChord(chord),
+    };
+    // Validate the effective map as a whole. Defaults of remapped commands
+    // are free, irrespective of enum order. A fallback may cause another
+    // conflict, so repeat until no override needs to be discarded.
+    while (true) {
+      final owners = <String, MusicShortcutCommand>{};
+      final rejected = <MusicShortcutCommand>{};
+      for (final command in MusicShortcutCommand.values) {
+        final chord = accepted[command.name] ?? command.defaultChord;
+        final owner = owners[chord];
+        if (owner == null) {
+          owners[chord] = command;
+        } else if (!accepted.containsKey(command.name)) {
+          rejected.add(owner);
+          owners[chord] = command;
+        } else {
+          rejected.add(command);
+        }
+      }
+      if (rejected.isEmpty) break;
+      for (final command in rejected) {
+        accepted.remove(command.name);
+      }
     }
     return Map.unmodifiable(accepted);
   }
@@ -108,6 +125,7 @@ class MusicShortcutRegistry {
       overrides[command.name] ?? command.defaultChord;
 
   MusicShortcutCommand? commandFor(String chord) {
+    chord = normalizeChord(chord);
     for (final command in MusicShortcutCommand.values) {
       if (this.chord(command) == chord) return command;
     }
@@ -118,6 +136,7 @@ class MusicShortcutRegistry {
     MusicShortcutCommand command,
     String proposed,
   ) {
+    proposed = normalizeChord(proposed);
     for (final other in MusicShortcutCommand.values) {
       if (other != command && chord(other) == proposed) return other;
     }
@@ -126,6 +145,7 @@ class MusicShortcutRegistry {
 
   MusicShortcutRegistry? rebind(MusicShortcutCommand command, String chord) {
     if (!validChord(chord) || conflict(command, chord) != null) return null;
+    chord = normalizeChord(chord);
     final next = Map<String, String>.of(overrides);
     if (chord == command.defaultChord) {
       next.remove(command.name);
@@ -136,8 +156,48 @@ class MusicShortcutRegistry {
   }
 
   MusicShortcutRegistry reset(MusicShortcutCommand command) {
-    final next = Map<String, String>.of(overrides)..remove(command.name);
-    return MusicShortcutRegistry(next);
+    return rebind(command, command.defaultChord) ?? this;
+  }
+
+  static String normalizeChord(String chord) {
+    if (!validChord(chord)) return chord;
+    final parts = chord.split('+');
+    return [
+      for (final modifier in ['Ctrl', 'Alt', 'Shift', 'Meta'])
+        if (parts.take(parts.length - 1).contains(modifier)) modifier,
+      parts.last,
+    ].join('+');
+  }
+
+  Map<ShortcutActivator, Intent> activators({required bool mobile}) => {
+    for (final command in MusicShortcutCommand.values)
+      if (!mobile || command == MusicShortcutCommand.search)
+        _activator(chord(command)): MusicCommandIntent(command),
+  };
+
+  static SingleActivator _activator(String chord) {
+    final parts = chord.split('+');
+    final key = switch (parts.last) {
+      'Space' => LogicalKeyboardKey.space,
+      'Left' => LogicalKeyboardKey.arrowLeft,
+      'Right' => LogicalKeyboardKey.arrowRight,
+      'Up' => LogicalKeyboardKey.arrowUp,
+      'Down' => LogicalKeyboardKey.arrowDown,
+      'Comma' => LogicalKeyboardKey.comma,
+      'Slash' => LogicalKeyboardKey.slash,
+      'Escape' => LogicalKeyboardKey.escape,
+      final key => LogicalKeyboardKey.findKeyByKeyId(
+        key.toLowerCase().codeUnitAt(0),
+      )!,
+    };
+    return SingleActivator(
+      key,
+      control: parts.contains('Ctrl'),
+      alt: parts.contains('Alt'),
+      shift: parts.contains('Shift'),
+      meta: parts.contains('Meta'),
+      includeRepeats: false,
+    );
   }
 
   static bool validChord(String value) {
@@ -195,4 +255,61 @@ class MusicShortcutRegistry {
       base,
     ].join('+');
   }
+}
+
+class MusicCommandIntent extends Intent {
+  const MusicCommandIntent(this.command);
+  final MusicShortcutCommand command;
+}
+
+class _MusicCommandAction extends Action<MusicCommandIntent> {
+  _MusicCommandAction(this.run);
+  final ValueChanged<MusicShortcutCommand> run;
+
+  @override
+  bool isEnabled(MusicCommandIntent intent) {
+    final editing =
+        FocusManager.instance.primaryFocus?.context
+            ?.findAncestorStateOfType<EditableTextState>() !=
+        null;
+    return !editing ||
+        const {
+          MusicShortcutCommand.search,
+          MusicShortcutCommand.back,
+          MusicShortcutCommand.forward,
+          MusicShortcutCommand.escape,
+        }.contains(intent.command);
+  }
+
+  @override
+  Object? invoke(MusicCommandIntent intent) {
+    run(intent.command);
+    return null;
+  }
+}
+
+/// Route-local shortcuts: modal routes and editable controls retain their
+/// own focus and standard Flutter keyboard actions.
+class MusicShortcutScope extends StatelessWidget {
+  const MusicShortcutScope({
+    super.key,
+    required this.registry,
+    required this.mobile,
+    required this.onCommand,
+    required this.child,
+  });
+
+  final MusicShortcutRegistry registry;
+  final bool mobile;
+  final ValueChanged<MusicShortcutCommand> onCommand;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Actions(
+    actions: {MusicCommandIntent: _MusicCommandAction(onCommand)},
+    child: Shortcuts(
+      shortcuts: registry.activators(mobile: mobile),
+      child: Focus(autofocus: !mobile, child: child),
+    ),
+  );
 }
