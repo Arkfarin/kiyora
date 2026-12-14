@@ -301,6 +301,71 @@ void main() {
     },
   );
 
+  testWidgets('timed lyrics preserve gaps, duplicate cues and plain rows', (
+    tester,
+  ) async {
+    play('one');
+    await tester.pumpWidget(page());
+    await tester.pump();
+
+    content.LyricLine cue(String text, int start, [int? end]) =>
+        content.LyricLine(
+          text: text,
+          startMs: BigInt.from(start),
+          endMs: end == null ? null : BigInt.from(end),
+        );
+
+    native.reads.single.$2.complete(
+      content.Lyrics(
+        lines: [
+          cue('Later cue', 4000),
+          cue('First cue', 1000),
+          const content.LyricLine(text: 'Untimed note'),
+          cue('Duplicate cue', 1000, 2000),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    bool selected(String text) => tester
+        .widgetList<Semantics>(
+          find.ancestor(of: find.text(text), matching: find.byType(Semantics)),
+        )
+        .any((node) => node.properties.selected == true);
+
+    Future<void> position(int ms) async {
+      native.playbackState = api.Playback.paused(
+        trackId: 'one',
+        positionMs: BigInt.from(ms),
+        durationMs: BigInt.from(10000),
+      );
+      backend.playback.value = native.playbackState;
+      await tester.pumpAndSettle();
+    }
+
+    expect(selected('First cue'), isFalse);
+    expect(selected('Duplicate cue'), isFalse);
+    await position(1000);
+    expect(selected('First cue'), isFalse);
+    expect(selected('Duplicate cue'), isTrue);
+    await position(2000);
+    expect(selected('Duplicate cue'), isFalse);
+    await position(4000);
+    expect(selected('Later cue'), isTrue);
+    await position(1000);
+    expect(selected('Duplicate cue'), isTrue);
+
+    await tester.tap(find.text('Untimed note'));
+    expect(native.seeks, isEmpty);
+    await tester.tap(find.text('Later cue'));
+    await tester.pumpAndSettle();
+    expect(
+      native.seeks.single,
+      api.Transport.seek(milliseconds: BigInt.from(4000)),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'a failed read can be retried and a disposed panel ignores late replies',
     (tester) async {

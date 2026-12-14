@@ -15,12 +15,18 @@ The branch is not a release.
 | ebur128 0.1.10 | Gated LUFS estimation and true-peak measurement on already-decoded PCM | Streaming estimate, not a whole-track or album scan. See [audio normalization](AUDIO_NORMALIZATION.md). |
 | nucleo-matcher 0.3.1 | Bounded fuzzy fallback for the default library search and playback queue | Exact search is unchanged. See [search details](FUZZY_SEARCH.md). |
 | smooth_sheets 1.4.0 | Compact player's queue and lyrics modal panels | The fullscreen player remains a Hero-enabled route; Linux context panels and keyboard actions are unchanged. |
+| flutter_lyric 4.1.0 | Selects the active synchronized lyric in the inline player and lyrics panel | Replaces the local timing index and binary search. The Rust parser, user offset, end-time gaps and seek mapping remain unchanged. |
+
+The existing lyric list remains the renderer. The
+[upstream canvas viewport](https://github.com/ozyl/flutter_lyric)
+exposes the active line as a single accessibility label, not focusable
+per-line seek actions. Keeping Flutter rows preserves keyboard activation,
+screen reader actions, plain rows in mixed documents, and Obsidian motion.
+The package controller uses the existing Rust playback updates; it does not
+sample its own clock or subscribe separately to playback.
 
 ## Still open
 
-- **flutter_lyric**: preserve synchronized playback, seeking, playback following,
-  imported lyrics and the inline/fullscreen surfaces before replacing the current
-  renderer.
 - **rusty-chromaprint**: add acoustic matching without confusing an approximate
   match with an exact file hash or silently replacing media. Validate existing
   catalogues, and bound fingerprint work and storage.
