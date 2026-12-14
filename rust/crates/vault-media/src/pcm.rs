@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
+mod loudness;
 mod opus;
 pub(crate) mod waveform;
 
@@ -34,7 +35,6 @@ const MAX_BLOCKS: usize = MAX_RESERVE_BLOCKS.next_power_of_two();
 fn reserve_blocks(frames: usize) -> usize {
     ((frames.min(MAX_FADE_FRAMES) * CHANNELS as usize).div_ceil(BLOCK_SAMPLES) + 2).max(BLOCKS)
 }
-const RMS_TARGET: f32 = 0.125;
 const GAIN_SLEW: f32 = 1.0 / 4800.0;
 
 #[derive(Default)]
@@ -205,7 +205,8 @@ struct Shared {
     terminal_epoch: AtomicU64,
     terminal_sequence: AtomicUsize,
     terminal_samples: AtomicU64,
-    rms_gain: AtomicU32,
+    loudness_gain: AtomicU32,
+    measure_loudness: AtomicBool,
     clean_end_epoch: AtomicU64,
     consumed_epoch: AtomicU64,
     consumed_samples: AtomicU64,
@@ -235,6 +236,7 @@ pub(crate) struct PcmSource {
     initial_blocks: usize,
     stop_on_drop: bool,
     gain: f32,
+    loudness_requested: bool,
 }
 impl Shared {
     fn position_samples(&self) -> u64 {
@@ -294,7 +296,8 @@ impl PcmController {
             terminal_epoch: AtomicU64::new(u64::MAX),
             terminal_sequence: AtomicUsize::new(0),
             terminal_samples: AtomicU64::new(0),
-            rms_gain: AtomicU32::new(1.0f32.to_bits()),
+            loudness_gain: AtomicU32::new(1.0f32.to_bits()),
+            measure_loudness: AtomicBool::new(false),
             clean_end_epoch: AtomicU64::new(u64::MAX),
             consumed_epoch: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
@@ -578,6 +581,7 @@ impl PcmSource {
             initial_blocks,
             stop_on_drop: true,
             gain: 1.0,
+            loudness_requested: false,
         }
     }
 
@@ -604,8 +608,14 @@ impl PcmSource {
     fn effect_sample(&mut self, normalize: bool) -> Option<f32> {
         // Update gain once per stereo frame. Disabled steady state is bit exact.
         if self.phase == 0 {
+            if normalize != self.loudness_requested {
+                self.loudness_requested = normalize;
+                self.shared
+                    .measure_loudness
+                    .store(normalize, Ordering::Release);
+            }
             let target = if normalize {
-                f32::from_bits(self.shared.rms_gain.load(Ordering::Acquire))
+                f32::from_bits(self.shared.loudness_gain.load(Ordering::Acquire))
             } else {
                 1.0
             };
@@ -1136,6 +1146,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
     let mut lookahead = None;
     let mut block = Vec::with_capacity(BLOCK_SAMPLES);
     let mut produced = 0u64;
+    let mut loudness = None;
     let mut last_consumed = shared.consumed_samples.load(Ordering::Relaxed);
     let mut last_consumption = Instant::now();
     loop {
@@ -1200,6 +1211,7 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
                 failed.store(false, Ordering::Release);
                 lookahead = None;
                 produced = 0;
+                loudness = None;
                 if position_ms != 0 && position_ms == shared.duration_ms {
                     decoder = None;
                     block.clear();
@@ -1269,6 +1281,20 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             }
             Ok(lookahead.is_none())
         })();
+        // Only analyze while the mixer has normalization enabled. Compute
+        // outside the queue mutex; the generation check below fences seeks.
+        let gain = if result.is_ok()
+            && !cancel.is_cancelled()
+            && shared.measure_loudness.load(Ordering::Acquire)
+        {
+            if loudness.is_none() {
+                loudness = loudness::LoudnessMeter::new(u32::from(CHANNELS), RATE);
+            }
+            loudness.as_mut().and_then(|meter| meter.update(&block))
+        } else {
+            loudness = None;
+            None
+        };
         let Ok(mut queue) = shared.queue.lock() else {
             return;
         };
@@ -1276,18 +1302,10 @@ fn produce(input: PlaybackInput, shared: Arc<Shared>) {
             continue;
         }
         if result.is_ok() {
-            // A fixed initial decoded window, not integrated LUFS. Never
-            // amplify near silence or allow nonfinite gain.
-            if produced == 0 && !block.is_empty() && epoch == 0 {
-                let power =
-                    block.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / block.len() as f64;
-                let rms = power.sqrt() as f32;
-                let gain = if rms.is_finite() && rms >= 0.005 {
-                    (RMS_TARGET / rms).clamp(0.25, 2.0)
-                } else {
-                    1.0
-                };
-                shared.rms_gain.store(gain.to_bits(), Ordering::Release);
+            if let Some(gain) = gain {
+                shared
+                    .loudness_gain
+                    .store(gain.to_bits(), Ordering::Release);
             }
             produced = produced.saturating_add(block.len() as u64);
         }
@@ -1907,11 +1925,22 @@ mod tests {
     }
 
     #[test]
-    fn rms_gain_smoothly_reaches_target_without_amplifying_silence() {
+    fn loudness_gain_slews_in_stereo_without_amplifying_silence() {
         for (sample, expected) in [(8192, 0.125), (2048, 0.125), (0, 0.0)] {
             let dir = tempfile::tempdir().unwrap();
             let cache = crate::CacheManager::open(dir.path().join("cache"), 200_000).unwrap();
             let (_controller, source) = effect_tone(&cache, dir.path(), "tone.wav", 6000, sample);
+            // Exercise mixer gain independently of the producer's BS.1770
+            // estimator; these fast, 125 ms fixtures are shorter than its gate.
+            let gain: f32 = if sample > 0 {
+                expected * 32768.0 / f32::from(sample)
+            } else {
+                1.0
+            };
+            source
+                .shared
+                .loudness_gain
+                .store(gain.to_bits(), Ordering::Release);
             let effects = Arc::new(AudioEffects::default());
             let mut seq = PcmSequence::with_effects(
                 source,
